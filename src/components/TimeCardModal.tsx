@@ -20,7 +20,8 @@ import {
   Briefcase,
   Edit2,
   Trash2,
-  Save
+  Save,
+  StickyNote
 } from 'lucide-react';
 import { StaffUser, TimeCardShift, Job } from '../types';
 import { isStaffExemptFromClock, canViewTeamProfiles } from '../data/mockData';
@@ -88,6 +89,9 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
   const [editClockIn, setEditClockIn] = useState('');
   const [editClockOut, setEditClockOut] = useState('');
   const [editBreakMinutes, setEditBreakMinutes] = useState(0);
+  const [originalBreakMinutes, setOriginalBreakMinutes] = useState(0);
+  const [editBreakNotes, setEditBreakNotes] = useState<Record<string, string>>({});
+  const [editManualBreakNote, setEditManualBreakNote] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [editStatus, setEditStatus] = useState<'clocked_in' | 'clocked_out'>('clocked_out');
 
@@ -132,7 +136,17 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
     }
 
     const breakSec = calculateShiftBreakSeconds(shift);
-    setEditBreakMinutes(Math.round(breakSec / 60));
+    const roundedBreakMins = Math.round(breakSec / 60);
+    setEditBreakMinutes(roundedBreakMins);
+    setOriginalBreakMinutes(roundedBreakMins);
+
+    const breakNoteMap: Record<string, string> = {};
+    (shift.breaks || []).forEach((b, idx) => {
+      const key = b.id || `brk-idx-${idx}`;
+      breakNoteMap[key] = b.note || '';
+    });
+    setEditBreakNotes(breakNoteMap);
+    setEditManualBreakNote(shift.breaks?.[0]?.note || '');
     setEditNotes(shift.notes || '');
   };
 
@@ -152,14 +166,40 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
     const breakSec = Math.max(0, editBreakMinutes * 60);
     const netWorkSec = Math.max(0, grossSec - breakSec);
 
-    const updatedBreaks = breakSec > 0 && outDate ? [
-      {
-        id: `brk-${editingShift.id}`,
-        startTime: new Date(inDate.getTime() + Math.floor(grossSec / 2) * 1000 - (breakSec / 2) * 1000).toISOString(),
-        endTime: new Date(inDate.getTime() + Math.floor(grossSec / 2) * 1000 + (breakSec / 2) * 1000).toISOString(),
-        durationSeconds: breakSec
-      }
-    ] : [];
+    const existingBreaks = editingShift.breaks || [];
+    let updatedBreaks = existingBreaks;
+
+    if (breakSec === 0) {
+      updatedBreaks = [];
+    } else if (existingBreaks.length > 0 && editBreakMinutes === originalBreakMinutes) {
+      // Preserve exact recorded break timestamps & durations while applying updated per-break notes
+      updatedBreaks = existingBreaks.map((b, idx) => {
+        const key = b.id || `brk-idx-${idx}`;
+        const trimmed = (editBreakNotes[key] || '').trim().slice(0, 500);
+        const nextBreak = { ...b };
+        if (trimmed) {
+          nextBreak.note = trimmed;
+        } else {
+          delete nextBreak.note;
+        }
+        return nextBreak;
+      });
+    } else if (outDate) {
+      const combinedExistingNote = existingBreaks
+        .map((b, idx) => (editBreakNotes[b.id || `brk-idx-${idx}`] || '').trim())
+        .filter(Boolean)
+        .join('; ');
+      const fallbackNote = (combinedExistingNote || editManualBreakNote || '').trim().slice(0, 500);
+      updatedBreaks = [
+        {
+          id: existingBreaks[0]?.id || `brk-${editingShift.id}`,
+          startTime: new Date(inDate.getTime() + Math.floor(grossSec / 2) * 1000 - (breakSec / 2) * 1000).toISOString(),
+          endTime: new Date(inDate.getTime() + Math.floor(grossSec / 2) * 1000 + (breakSec / 2) * 1000).toISOString(),
+          durationSeconds: breakSec,
+          ...(fallbackNote ? { note: fallbackNote } : {})
+        }
+      ];
+    }
 
     const updatedShift: TimeCardShift = {
       ...editingShift,
@@ -168,7 +208,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
       clockOutTime: outDate ? outDate.toISOString() : undefined,
       status: editStatus,
       breaks: updatedBreaks,
-      totalWorkSeconds: editStatus === 'clocked_in' ? undefined : netWorkSec,
+      totalWorkSeconds: editStatus === 'clocked_in' ? 0 : netWorkSec,
       totalBreakSeconds: breakSec,
       notes: editNotes.trim() || 'Regular Shift',
       missedClockOut: false
@@ -512,22 +552,33 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                                 <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap">
                                   {formatTimeOnly(shift.clockInTime)}
                                 </td>
-                                <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap font-sans">
+                                <td className="py-2.5 px-3 text-slate-600 font-sans">
                                   {shift.breaks && shift.breaks.length > 0 ? (
-                                    <div className="flex flex-col gap-0.5">
+                                    <div className="flex flex-col gap-1.5">
                                       {shift.breaks.map((b, idx) => (
-                                        <span key={idx} className="text-[11px]">
-                                          {formatTimeOnly(b.startTime)} - {formatTimeOnly(b.endTime)}{' '}
-                                          <span className="text-amber-700 font-mono text-[10px]">
-                                            ({b.endTime 
-                                              ? `${Math.round((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m` 
-                                              : 'in progress'})
+                                        <div key={b.id || idx} className="flex flex-col gap-0.5">
+                                          <span className="text-[11px] whitespace-nowrap">
+                                            {formatTimeOnly(b.startTime)} - {formatTimeOnly(b.endTime)}{' '}
+                                            <span className="text-amber-700 font-mono text-[10px]">
+                                              ({b.endTime 
+                                                ? `${Math.round((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m` 
+                                                : 'in progress'})
+                                            </span>
                                           </span>
-                                        </span>
+                                          {b.note && (
+                                            <span
+                                              className="inline-flex items-start gap-1 text-[10px] text-amber-900 bg-amber-50 border border-amber-200/80 rounded px-1.5 py-0.5 max-w-[240px] leading-snug"
+                                              title={b.note}
+                                            >
+                                              <StickyNote className="w-2.5 h-2.5 text-amber-600 shrink-0 mt-0.5" />
+                                              <span className="break-words">{b.note}</span>
+                                            </span>
+                                          )}
+                                        </div>
                                       ))}
                                     </div>
                                   ) : (
-                                    <span className="text-slate-400 italic">No breaks taken</span>
+                                    <span className="text-slate-400 italic whitespace-nowrap">No breaks taken</span>
                                   )}
                                 </td>
                                 <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap">
@@ -641,7 +692,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                         
                         // Check active status
                         const activeShift = timeCards.find(
-                          s => s.staffId === staff.id && (s.status === 'clocked_in' || s.status === 'on_break')
+                          s => isShiftForStaff(s, staff) && (s.status === 'clocked_in' || s.status === 'on_break')
                         );
                         const statusLabel = isThisJason 
                           ? 'Salaried (Exempt)'
@@ -664,17 +715,32 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                               <div className="text-[10px] text-slate-500">{staff.department || 'Drafting'}</div>
                             </td>
                             <td className="py-3 px-3">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                isThisJason
-                                  ? 'bg-blue-100 text-blue-800 border border-blue-200'
-                                  : statusLabel === 'Clocked In'
-                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
-                                  : statusLabel === 'On Break'
-                                  ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}>
-                                {statusLabel}
-                              </span>
+                              <div className="flex flex-col items-start gap-1">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  isThisJason
+                                    ? 'bg-blue-100 text-blue-800 border border-blue-200'
+                                    : statusLabel === 'Clocked In'
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
+                                    : statusLabel === 'On Break'
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}>
+                                  {statusLabel}
+                                </span>
+                                {activeShift?.status === 'on_break' && (() => {
+                                  const openBrk = (activeShift.breaks || []).find(b => !b.endTime);
+                                  if (!openBrk?.note) return null;
+                                  return (
+                                    <span
+                                      className="inline-flex items-center gap-1 text-[10px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 max-w-[180px] truncate"
+                                      title={openBrk.note}
+                                    >
+                                      <StickyNote className="w-2.5 h-2.5 text-amber-600 shrink-0" />
+                                      <span className="truncate">{openBrk.note}</span>
+                                    </span>
+                                  );
+                                })()}
+                              </div>
                             </td>
                             <td className="py-3 px-3 text-right font-mono font-medium text-slate-800">
                               ${staff.hourlyRate || 75}.00
@@ -863,6 +929,50 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                     ))}
                   </div>
                 </div>
+
+                {/* Optional Break Notes Editor */}
+                {editBreakMinutes > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {editingShift.breaks && editingShift.breaks.length > 0 && editBreakMinutes === originalBreakMinutes ? (
+                      editingShift.breaks.map((b, idx) => {
+                        const key = b.id || `brk-idx-${idx}`;
+                        return (
+                          <div key={key} className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-2.5">
+                            <label className="block text-[10px] font-bold text-amber-900 mb-1 flex items-center gap-1">
+                              <StickyNote className="w-3 h-3 text-amber-600" />
+                              <span>
+                                Break #{idx + 1} Note ({formatTimeOnly(b.startTime)} - {formatTimeOnly(b.endTime)}) — Optional
+                              </span>
+                            </label>
+                            <input
+                              type="text"
+                              value={editBreakNotes[key] || ''}
+                              onChange={(e) => setEditBreakNotes(prev => ({ ...prev, [key]: e.target.value }))}
+                              placeholder="Optional note (e.g., Lunch, Errand, Appointment)..."
+                              maxLength={500}
+                              className="w-full px-2.5 py-1.5 bg-white border border-amber-200 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                            />
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-2.5">
+                        <label className="block text-[10px] font-bold text-amber-900 mb-1 flex items-center gap-1">
+                          <StickyNote className="w-3 h-3 text-amber-600" />
+                          <span>Break Note (Optional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={editManualBreakNote}
+                          onChange={(e) => setEditManualBreakNote(e.target.value)}
+                          placeholder="Optional note (e.g., Lunch, Errand, Appointment)..."
+                          maxLength={500}
+                          className="w-full px-2.5 py-1.5 bg-white border border-amber-200 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Shift Hours Preview Calculation */}

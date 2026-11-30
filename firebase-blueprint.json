@@ -204,6 +204,7 @@
         "clockInTime": { "type": "string", "description": "Clock-in ISO timestamp" },
         "clockOutTime": { "type": "string", "description": "Clock-out ISO timestamp (omitted while active)" },
         "status": { "type": "string", "description": "Shift status: clocked_in, on_break, or clocked_out" },
+        "breaks": { "type": "array", "description": "List of break intervals ({ id, startTime, endTime, durationSeconds, note }) taken during the shift" },
         "totalWorkSeconds": { "type": "number", "description": "Total net worked seconds" },
         "totalBreakSeconds": { "type": "number", "description": "Total break seconds" },
         "notes": { "type": "string", "description": "Optional shift notes" },

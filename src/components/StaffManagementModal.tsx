@@ -768,15 +768,25 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
                                   Offline{staff.lastSeenAt ? ` • ${formatRelativeLastSeen(staff.lastSeenAt, nowTimestamp)}` : ''}
                                 </span>
                               )}
-                              {activeShift && (
-                                <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded-full ${
-                                  activeShift.status === 'on_break'
-                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                                    : 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
-                                }`}>
-                                  {activeShift.status === 'on_break' ? 'On Break' : 'Clocked In'}
-                                </span>
-                              )}
+                              {activeShift && (() => {
+                                const openBreakNote = activeShift.status === 'on_break'
+                                  ? (activeShift.breaks || []).find(b => !b.endTime)?.note
+                                  : undefined;
+                                return (
+                                  <span
+                                    className={`text-[9px] font-mono px-1.5 py-0.2 rounded-full max-w-[180px] truncate ${
+                                      activeShift.status === 'on_break'
+                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                        : 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                                    }`}
+                                    title={openBreakNote ? `On Break: ${openBreakNote}` : undefined}
+                                  >
+                                    {activeShift.status === 'on_break'
+                                      ? openBreakNote ? `On Break • ${openBreakNote}` : 'On Break'
+                                      : 'Clocked In'}
+                                  </span>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>

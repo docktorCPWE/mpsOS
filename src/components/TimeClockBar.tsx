@@ -13,7 +13,11 @@ import {
   ShieldCheck,
   ChevronRight,
   Sparkles,
-  ArrowRight
+  ArrowRight,
+  StickyNote,
+  Edit2,
+  Check,
+  X
 } from 'lucide-react';
 import { StaffUser, TimeCardShift, Job, GregDevProjectCard } from '../types';
 import { isStaffExemptFromClock } from '../data/mockData';
@@ -41,7 +45,8 @@ interface TimeClockBarProps {
   jobs: Job[];
   devCards?: GregDevProjectCard[];
   onClockIn: (notes?: string) => void;
-  onStartBreak: () => void;
+  onStartBreak: (breakNote?: string) => void;
+  onUpdateBreakNote?: (note: string) => void;
   onResumeFromBreak: () => void;
   onClockOut: (notes?: string) => void;
   onSignOutCurrentDevice?: () => void;
@@ -60,6 +65,7 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   devCards = [],
   onClockIn,
   onStartBreak,
+  onUpdateBreakNote,
   onResumeFromBreak,
   onClockOut,
   onSignOutCurrentDevice,
@@ -69,6 +75,10 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
 }) => {
   const [nowMs, setNowMs] = useState<number>(Date.now());
   const [confirmClockOut, setConfirmClockOut] = useState(false);
+  const [showBreakNotePrompt, setShowBreakNotePrompt] = useState(false);
+  const [breakNoteInput, setBreakNoteInput] = useState('');
+  const [isEditingActiveBreakNote, setIsEditingActiveBreakNote] = useState(false);
+  const [activeBreakNoteDraft, setActiveBreakNoteDraft] = useState('');
 
   // Live second ticker (snaps immediately when returning to mobile tab)
   useEffect(() => {
@@ -108,6 +118,26 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   const currentBreakElapsedSec = currentOpenBreak 
     ? Math.max(0, Math.floor((nowMs - new Date(currentOpenBreak.startTime).getTime()) / 1000))
     : 0;
+
+  // Reset transient break/clock-out prompts when status or viewed employee changes
+  useEffect(() => {
+    setShowBreakNotePrompt(false);
+    setBreakNoteInput('');
+    setIsEditingActiveBreakNote(false);
+    setConfirmClockOut(false);
+  }, [currentStatus, currentStaff.id]);
+
+  const handleConfirmStartBreak = () => {
+    const trimmed = breakNoteInput.trim();
+    setShowBreakNotePrompt(false);
+    setBreakNoteInput('');
+    onStartBreak(trimmed || undefined);
+  };
+
+  const handleSaveActiveBreakNote = () => {
+    onUpdateBreakNote?.(activeBreakNoteDraft.trim());
+    setIsEditingActiveBreakNote(false);
+  };
 
   // Today's total work seconds
   const todayWorkSec = todayCompletedShifts.reduce((sum, s) => sum + (s.totalWorkSeconds || 0), 0) + activeShiftWorkSec;
@@ -363,6 +393,77 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
                   <span>Paused Timer: <strong>{userPausedJobTimer.job_number}</strong> (Resumes on return)</span>
                 </div>
               )}
+
+              {/* Active Break Note Display & Quick Inline Editor */}
+              {currentStatus === 'on_break' && (
+                isEditingActiveBreakNote && !isInspectingOtherAccount ? (
+                  <div className="flex items-center gap-1.5 bg-amber-950/90 border border-amber-500/60 px-2 py-1 rounded-lg animate-fadeIn">
+                    <StickyNote className="w-3 h-3 text-amber-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={activeBreakNoteDraft}
+                      onChange={(e) => setActiveBreakNoteDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleSaveActiveBreakNote();
+                        if (e.key === 'Escape') setIsEditingActiveBreakNote(false);
+                      }}
+                      placeholder="Optional break note..."
+                      maxLength={500}
+                      autoFocus
+                      className="bg-slate-900/90 border border-amber-500/40 rounded px-2 py-0.5 text-[11px] text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-amber-400 w-44 sm:w-56"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveActiveBreakNote}
+                      className="p-1 bg-amber-600 hover:bg-amber-500 text-white rounded cursor-pointer"
+                      title="Save break note"
+                    >
+                      <Check className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingActiveBreakNote(false)}
+                      className="p-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded cursor-pointer"
+                      title="Cancel"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : currentOpenBreak?.note ? (
+                  <div className="bg-amber-950/60 border border-amber-500/40 text-amber-200 px-2.5 py-1 rounded-lg text-[11px] flex items-center gap-1.5 max-w-xs sm:max-w-sm">
+                    <StickyNote className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span className="truncate" title={currentOpenBreak.note}>
+                      <strong className="text-amber-300">Note:</strong> {currentOpenBreak.note}
+                    </span>
+                    {!isInspectingOtherAccount && onUpdateBreakNote && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveBreakNoteDraft(currentOpenBreak.note || '');
+                          setIsEditingActiveBreakNote(true);
+                        }}
+                        className="ml-0.5 text-amber-300/80 hover:text-white p-0.5 rounded hover:bg-amber-500/20 transition-colors cursor-pointer shrink-0"
+                        title="Edit break note"
+                      >
+                        <Edit2 className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                ) : !isInspectingOtherAccount && onUpdateBreakNote ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveBreakNoteDraft('');
+                      setIsEditingActiveBreakNote(true);
+                    }}
+                    className="bg-slate-800/80 hover:bg-amber-950/70 border border-slate-700 hover:border-amber-500/50 text-slate-300 hover:text-amber-200 px-2.5 py-1 rounded-lg text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer"
+                    title="Add an optional note for this break"
+                  >
+                    <StickyNote className="w-3 h-3 text-amber-400" />
+                    <span>+ Add Break Note</span>
+                  </button>
+                ) : null
+              )}
             </div>
 
           </div>
@@ -428,9 +529,16 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
                   {/* START BREAK BUTTON */}
                   {currentStatus === 'clocked_in' && (
                     <button
-                      onClick={onStartBreak}
-                      className="flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer"
-                      title="Pause shift and any active project timers for break"
+                      onClick={() => {
+                        setConfirmClockOut(false);
+                        setShowBreakNotePrompt(prev => !prev);
+                      }}
+                      className={`flex items-center gap-1.5 px-3.5 py-2 text-white rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer ${
+                        showBreakNotePrompt
+                          ? 'bg-amber-500 ring-2 ring-amber-300/50'
+                          : 'bg-amber-600 hover:bg-amber-500 active:bg-amber-700'
+                      }`}
+                      title="Pause shift and any active project timers for break (optional note)"
                     >
                       <Coffee className="w-3.5 h-3.5" />
                       <span>Start Break</span>
@@ -513,6 +621,79 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
         </div>
 
       </div>
+
+      {/* Optional Break Note Drawer (shown when clicking Start Break — completely optional for all employees) */}
+      {showBreakNotePrompt && currentStatus === 'clocked_in' && !isInspectingOtherAccount && !isJason && (
+        <div className="mt-2 bg-slate-900 text-white rounded-2xl border border-amber-500/50 shadow-lg p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center gap-3 animate-fadeIn">
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400">
+              <Coffee className="w-3.5 h-3.5" />
+            </div>
+            <div>
+              <div className="text-xs font-bold text-amber-300">Start Break</div>
+              <div className="text-[10px] text-slate-400">Optional note (leave blank if none)</div>
+            </div>
+          </div>
+
+          <div className="flex-1 flex flex-col gap-1.5 min-w-0">
+            <input
+              type="text"
+              value={breakNoteInput}
+              onChange={(e) => setBreakNoteInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleConfirmStartBreak();
+                } else if (e.key === 'Escape') {
+                  setShowBreakNotePrompt(false);
+                }
+              }}
+              placeholder="Add an optional note for your break (e.g., Lunch, Errand, Appointment)..."
+              maxLength={500}
+              autoFocus
+              className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 focus:border-amber-500 rounded-xl text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] text-slate-400">Quick tags:</span>
+              {['Lunch', 'Errand', 'Appointment', 'Personal'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setBreakNoteInput(preset)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition-colors cursor-pointer ${
+                    breakNoteInput.trim().toLowerCase() === preset.toLowerCase()
+                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            <button
+              type="button"
+              onClick={() => {
+                setShowBreakNotePrompt(false);
+                setBreakNoteInput('');
+              }}
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmStartBreak}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white rounded-xl text-xs font-bold shadow-sm transition-colors cursor-pointer"
+            >
+              <Coffee className="w-3.5 h-3.5" />
+              <span>Confirm Break</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

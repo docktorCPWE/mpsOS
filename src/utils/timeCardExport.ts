@@ -446,6 +446,7 @@ export function exportSingleEmployeeTimeCardCSV(
     'Status',
     'Clock In',
     'Breaks Detail',
+    'Break Notes',
     'Total Break (Minutes)',
     'Clock Out',
     'Shift Work (Hours)',
@@ -469,15 +470,21 @@ export function exportSingleEmployeeTimeCardCSV(
     sumBreakMins += breakMins;
     sumPay += pay;
 
-    // Format break intervals e.g. "12:00 PM - 12:30 PM (30m)"
+    // Format break intervals e.g. "12:00 PM to 12:30 PM (30m) - Lunch"
     const breakDetails = (shift.breaks || []).map(b => {
       const bStart = formatTimeOnly(b.startTime);
       const bEnd = formatTimeOnly(b.endTime);
       const dur = b.endTime 
         ? `${Math.round((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m`
         : 'In progress';
-      return `${bStart} to ${bEnd} (${dur})`;
+      const trimmedNote = (b.note || '').trim();
+      return trimmedNote ? `${bStart} to ${bEnd} (${dur}) - ${trimmedNote}` : `${bStart} to ${bEnd} (${dur})`;
     }).join('; ') || 'None';
+
+    const breakNotesOnly = (shift.breaks || [])
+      .map(b => (b.note || '').trim())
+      .filter(Boolean)
+      .join('; ');
 
     const dayName = new Date(shift.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' });
 
@@ -489,7 +496,8 @@ export function exportSingleEmployeeTimeCardCSV(
       `"${staff.department || 'Drafting'}"`,
       `"${shift.status === 'clocked_in' ? 'Clocked In' : shift.status === 'on_break' ? 'On Break' : 'Clocked Out'}"`,
       `"${formatTimeOnly(shift.clockInTime)}"`,
-      `"${breakDetails}"`,
+      `"${breakDetails.replace(/"/g, '""')}"`,
+      `"${breakNotesOnly.replace(/"/g, '""')}"`,
       breakMins,
       `"${formatTimeOnly(shift.clockOutTime)}"`,
       workHours.toFixed(2),
@@ -506,6 +514,7 @@ export function exportSingleEmployeeTimeCardCSV(
     `"${staff.name}"`,
     `"${staff.title}"`,
     `"${staff.department || 'Drafting'}"`,
+    '""',
     '""',
     '""',
     '""',

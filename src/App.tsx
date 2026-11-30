@@ -1830,10 +1830,11 @@ export default function App() {
     }
   };
 
-  const handleStartBreak = () => {
+  const handleStartBreak = (breakNote?: string) => {
     if (authenticatedStaff && currentStaff.id !== authenticatedStaff.id) return;
     if (isStaffExemptFromClock(currentStaff)) return;
 
+    const normalizedBreakNote = (breakNote || '').trim().slice(0, 500);
     const curStaffLower = (currentStaff.name || '').toLowerCase().trim();
     const pausedJobNumbers: string[] = [];
     const pausedJobIds: string[] = [];
@@ -1929,7 +1930,7 @@ export default function App() {
                   action: 'Timer Auto-Paused (Break)',
                   performedBy: currentStaff.name,
                   timestamp: breakIso,
-                  details: `Drafting timer on ${j.job_number} auto-paused for employee break. Logged ${Math.round(durationSeconds / 60)} mins pre-break.`
+                  details: `Drafting timer on ${j.job_number} auto-paused for employee break${normalizedBreakNote ? ` ("${normalizedBreakNote}")` : ''}. Logged ${Math.round(durationSeconds / 60)} mins pre-break.`
                 },
                 ...j.audit_logs
               ]
@@ -1951,7 +1952,8 @@ export default function App() {
         if (s.id === existingActiveShift.id) {
           const newBreak: TimeCardBreak = {
             id: `brk-${Date.now()}`,
-            startTime: new Date().toISOString()
+            startTime: new Date().toISOString(),
+            ...(normalizedBreakNote ? { note: normalizedBreakNote } : {})
           };
           modifiedShift = {
             ...s,
@@ -1973,7 +1975,11 @@ export default function App() {
         date: todayStr,
         clockInTime: new Date().toISOString(),
         status: 'on_break',
-        breaks: [{ id: `brk-${Date.now()}`, startTime: new Date().toISOString() }],
+        breaks: [{
+          id: `brk-${Date.now()}`,
+          startTime: new Date().toISOString(),
+          ...(normalizedBreakNote ? { note: normalizedBreakNote } : {})
+        }],
         totalWorkSeconds: 0,
         totalBreakSeconds: 0,
         notes: 'Break started',
@@ -2064,6 +2070,46 @@ export default function App() {
         });
       }
     }
+  };
+
+  const handleUpdateActiveBreakNote = (note: string) => {
+    if (authenticatedStaff && currentStaff.id !== authenticatedStaff.id) return;
+    if (isStaffExemptFromClock(currentStaff)) return;
+
+    const normalizedNote = (note || '').trim().slice(0, 500);
+    const updatedShifts: TimeCardShift[] = [];
+
+    const updatedCards = timeCards.map(s => {
+      if (isShiftForStaff(s, currentStaff) && s.status === 'on_break') {
+        const updatedBreaks = (s.breaks || []).map(b => {
+          if (!b.endTime) {
+            const nextBreak: TimeCardBreak = { ...b };
+            if (normalizedNote) {
+              nextBreak.note = normalizedNote;
+            } else {
+              delete nextBreak.note;
+            }
+            return nextBreak;
+          }
+          return b;
+        });
+        const updatedShift: TimeCardShift = {
+          ...s,
+          breaks: updatedBreaks
+        };
+        updatedShifts.push(updatedShift);
+        return updatedShift;
+      }
+      return s;
+    });
+
+    if (updatedShifts.length === 0) return;
+
+    setTimeCards(updatedCards);
+    saveStoredTimeCards(updatedCards);
+    updatedShifts.forEach(sh => {
+      saveTimeCardToFirestore(sh).catch(err => console.warn('[Firestore] Active break note sync error:', err));
+    });
   };
 
   const handleResumeFromBreak = () => {
@@ -4802,6 +4848,7 @@ export default function App() {
           devCards={devCards}
           onClockIn={handleClockIn}
           onStartBreak={handleStartBreak}
+          onUpdateBreakNote={handleUpdateActiveBreakNote}
           onResumeFromBreak={handleResumeFromBreak}
           onClockOut={handleClockOut}
           onSignOutCurrentDevice={handleSignOut}

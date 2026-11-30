@@ -147,6 +147,7 @@ export interface TimeCardBreak {
   startTime: string; // ISO string
   endTime?: string;  // ISO string
   durationSeconds?: number;
+  note?: string;     // Optional note associated with the break
 }
 
 export interface TimeCardShift {
