@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Plus, Compass, User, Mail, Phone, Home, DollarSign, Calendar, CheckCircle2, Receipt, ShieldCheck } from 'lucide-react';
+import { X, Plus, Compass, User, Mail, Phone, Home, DollarSign, Calendar, CheckCircle2, Receipt, ShieldCheck, MapPin } from 'lucide-react';
 import { Job, JobPhase, StaffUser } from '../types';
 import { STAFF_USERS, canUserCreateJob } from '../data/mockData';
 import { getLocalDateString } from '../utils/timeCardExport';
@@ -35,6 +35,10 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
   const [secondaryEmail, setSecondaryEmail] = useState('');
   const [emailError, setEmailError] = useState<string | null>(null);
   const [customerPhone, setCustomerPhone] = useState('');
+  const [streetAddress, setStreetAddress] = useState('');
+  const [city, setCity] = useState('');
+  const [stateCode, setStateCode] = useState('');
+  const [zipCode, setZipCode] = useState('');
   const [assignedDrafter, setAssignedDrafter] = useState(initialDrafterValue);
   const [sqFt, setSqFt] = useState(2500);
   const [style, setStyle] = useState('Modern Farmhouse');
@@ -122,12 +126,21 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
     const finalJobNumber = jobNumber.trim() || `M26-${Math.floor(210 + Math.random() * 80)}`;
     const effectiveDepositAmount = depositCollected ? Math.max(0, Number(depositAmount || 0)) : 0;
 
+    // Format build site physical address into canonical project_address string
+    const trimmedStreet = streetAddress.trim();
+    const trimmedCity = city.trim();
+    const trimmedState = stateCode.trim().toUpperCase();
+    const trimmedZip = zipCode.trim();
+    const stateZip = [trimmedState, trimmedZip].filter(Boolean).join(' ');
+    const formattedProjectAddress = [trimmedStreet, trimmedCity, stateZip].filter(Boolean).join(', ');
+
     const newJob: Job = {
       id: `job-${Date.now()}`,
       job_number: finalJobNumber,
       customer_name: customerName.trim(),
       customer_email: combinedEmails,
       customer_phone: customerPhone.trim() || '(555) 000-0000',
+      ...(formattedProjectAddress ? { project_address: formattedProjectAddress } : {}),
       assigned_drafter: assignedDrafter,
       sq_ft: Number(sqFt),
       style: style.trim(),
@@ -151,7 +164,9 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
           id: `c-${Date.now()}`,
           author: 'System Intake',
           role: 'system',
-          text: `Intake order created for ${customerName} (${style} - ${sqFt} sq ft). Job Number: ${finalJobNumber} • Billing Rate: $85.00/hr${
+          text: `Intake order created for ${customerName} (${style} - ${sqFt} sq ft). Job Number: ${finalJobNumber}${
+            formattedProjectAddress ? ` • Build Site: ${formattedProjectAddress}` : ''
+          } • Billing Rate: $85.00/hr${
             depositCollected && effectiveDepositAmount > 0 
               ? ` • Upfront Deposit Collected: $${effectiveDepositAmount.toLocaleString()} (credited on final invoice)`
               : ''
@@ -167,6 +182,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
           performedBy: assignedDrafter.split(',')[0],
           timestamp: new Date().toISOString(),
           details: `Registered new job with Job Number ${finalJobNumber} at $85.00/hr standard drafting rate. Assigned to ${assignedDrafter}.${
+            formattedProjectAddress ? ` Build Site Address: ${formattedProjectAddress}.` : ''
+          }${
             depositCollected && effectiveDepositAmount > 0
               ? ` Deposit recorded: $${effectiveDepositAmount.toLocaleString()} via ${depositNotes || 'Retainer'}.`
               : ''
@@ -185,6 +202,10 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
     setSecondaryEmail('');
     setEmailError(null);
     setCustomerPhone('');
+    setStreetAddress('');
+    setCity('');
+    setStateCode('');
+    setZipCode('');
     setLotDetails('');
     setDepositCollected(false);
     setDepositAmount(1000);
@@ -296,6 +317,66 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
                 placeholder="(555) 000-0000"
                 className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2.5 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
+            </div>
+
+            {/* BUILD SITE PHYSICAL ADDRESS */}
+            <div className="bg-slate-50/90 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-bold text-slate-800 flex items-center gap-1.5">
+                  <MapPin className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Build Site Physical Address</span>
+                </label>
+                <span className="text-[10px] text-slate-500 font-normal">Where the home is being built</span>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Street Address / Lot #</label>
+                <input
+                  type="text"
+                  value={streetAddress}
+                  onChange={(e) => setStreetAddress(e.target.value)}
+                  placeholder="e.g. 203 Tom Miller Lane or Lot 14, Oak Ridge Rd"
+                  className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">City</label>
+                  <input
+                    type="text"
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    placeholder="e.g. Little Rock"
+                    className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-1">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">State</label>
+                  <input
+                    type="text"
+                    value={stateCode}
+                    onChange={(e) => setStateCode(e.target.value.toUpperCase().slice(0, 2))}
+                    placeholder="AR"
+                    maxLength={2}
+                    className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs font-mono uppercase focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">ZIP Code</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={zipCode}
+                    onChange={(e) => setZipCode(e.target.value.slice(0, 10))}
+                    placeholder="72211"
+                    maxLength={10}
+                    className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
