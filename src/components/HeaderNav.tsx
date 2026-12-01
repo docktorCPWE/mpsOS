@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown } from 'lucide-react';
 import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard } from '../types';
-import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen } from '../data/mockData';
+import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
 import { getStaffActiveWork, formatSecondsToHHMMSS, isStaffOnlineWithActivity } from '../utils/timeUtils';
 import { doesNotificationMatchStaff } from '../utils/mentionUtils';
@@ -124,7 +124,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
     : STAFF_USERS.filter(s => !isStaffDeleted(s));
   const onlineStaffCount = visibleStaffRoster.filter(s => isStaffOnlineWithActivity(s, jobs, timeCards, devCards, nowTimestamp)).length;
 
-  const isAuthorizedForAdmin = currentStaff.canAccessFinancials || currentStaff.role === 'drafter_lead' || currentStaff.name === 'Kyle' || currentStaff.canAccessPayroll;
+  const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
+  const canSeeFinancials = canUserViewFinancials(currentStaff);
+  const isAuthorizedForAdmin = !isFinRestricted && (canSeeFinancials || currentStaff.role === 'drafter_lead' || currentStaff.name === 'Kyle' || currentStaff.canAccessPayroll);
 
   const handleAdminTabClick = () => {
     if (isAuthorizedForAdmin) {
@@ -146,7 +148,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
       return;
     }
     // If switching to an unauthorized user while in admin view, switch back to drafter view
-    const targetIsAuthorized = staff.canAccessFinancials || staff.role === 'drafter_lead' || staff.name === 'Kyle' || staff.canAccessPayroll;
+    const targetIsAuthorized = !isFinancialRestrictedStaff(staff) && (canUserViewFinancials(staff) || staff.role === 'drafter_lead' || staff.name === 'Kyle' || staff.canAccessPayroll);
     if (!targetIsAuthorized && userRole === 'admin') {
       setUserRole('drafter');
     }
@@ -235,7 +237,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                     </div>
                     <span className="text-slate-700">|</span>
                     
-                    {currentStaff.canAccessFinancials ? (
+                    {canSeeFinancials ? (
                       <>
                         <div className="flex items-center gap-1.5">
                           <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
@@ -301,7 +303,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   }
                 >
                   <div className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs shrink-0 relative ${
-                    currentStaff.canAccessFinancials ? 'bg-amber-500 text-slate-950 font-mono' : 'bg-blue-600 text-white'
+                    canSeeFinancials ? 'bg-amber-500 text-slate-950 font-mono' : 'bg-blue-600 text-white'
                   }`}>
                     {currentStaff.name.split(' ').map(n => n[0]).join('')}
                     {currentStaff.name.toLowerCase().includes('kyle') && waitingForKyleCount > 0 && (
@@ -336,7 +338,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           OWNER
                         </span>
                       )}
-                      {currentStaff.canAccessFinancials && (
+                      {canSeeFinancials && (
                         <span className="text-[8px] bg-amber-400/20 text-amber-300 border border-amber-400/30 px-1 py-0.2 rounded font-mono hidden md:inline">
                           FINANCE
                         </span>
@@ -570,33 +572,35 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   <span className="sm:hidden">Studio</span>
                 </button>
 
-                <button
-                  onClick={handleAdminTabClick}
-                  className={`flex items-center gap-1 text-xs font-semibold px-2 sm:px-2.5 py-1 rounded-md transition cursor-pointer relative ${
-                    userRole === 'admin'
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : !isAuthorizedForAdmin
-                      ? 'text-slate-500 hover:text-amber-300 hover:bg-slate-900/60'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
-                  }`}
-                  title={
-                    isAuthorizedForAdmin
-                      ? (currentStaff.name === 'Kyle' ? 'Admin & Project Management Center' : 'Admin & Billing Center')
-                      : 'Restricted: Financial & Admin Access limited to Jason, Greg Hyatt, Drew Lupkey, and Kyle'
-                  }
-                >
-                  {isAuthorizedForAdmin ? (
-                    <Building2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <Lock className="w-3.5 h-3.5 text-amber-400" />
-                  )}
-                  <span>{currentStaff.name === 'Kyle' ? 'Admin & Ops' : 'Admin & Billing'}</span>
-                  {!isAuthorizedForAdmin && (
-                    <span className="text-[8px] bg-slate-800 text-amber-400 px-1 rounded font-mono">
-                      Locked
-                    </span>
-                  )}
-                </button>
+                {!isFinRestricted && (
+                  <button
+                    onClick={handleAdminTabClick}
+                    className={`flex items-center gap-1 text-xs font-semibold px-2 sm:px-2.5 py-1 rounded-md transition cursor-pointer relative ${
+                      userRole === 'admin'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : !isAuthorizedForAdmin
+                        ? 'text-slate-500 hover:text-amber-300 hover:bg-slate-900/60'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                    }`}
+                    title={
+                      isAuthorizedForAdmin
+                        ? (currentStaff.name === 'Kyle' ? 'Admin & Project Management Center' : 'Admin & Billing Center')
+                        : 'Restricted: Financial & Admin Access limited to Jason, Greg Hyatt, Drew Lupkey, and Kyle'
+                    }
+                  >
+                    {isAuthorizedForAdmin ? (
+                      <Building2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Lock className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    <span>{currentStaff.name === 'Kyle' ? 'Admin & Ops' : 'Admin & Billing'}</span>
+                    {!isAuthorizedForAdmin && (
+                      <span className="text-[8px] bg-slate-800 text-amber-400 px-1 rounded font-mono">
+                        Locked
+                      </span>
+                    )}
+                  </button>
+                )}
 
                 <button
                   onClick={() => setUserRole('customer')}

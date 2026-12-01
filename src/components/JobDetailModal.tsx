@@ -4,7 +4,7 @@ import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnaps
 import { BlueprintCanvas } from './BlueprintCanvas';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
-import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserAddCustomJobCharge } from '../data/mockData';
+import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, isFinancialRestrictedStaff } from '../data/mockData';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
 import { OfficialInvoiceModal } from './OfficialInvoiceModal';
 import { deleteFileFromJobInFirestore } from '../services/firebase';
@@ -64,7 +64,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   onTriggerEmail,
   onStartTimer,
   onStopTimer,
-  canAccessFinancials = true,
+  canAccessFinancials: canAccessFinancialsProp = true,
   canDelegate = false,
   onOpenDelegateModal,
   onOpenCompleteTaskModal,
@@ -79,7 +79,19 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   initialHighlightCommentId,
   nowTimestamp,
 }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time'>(initialTab);
+  const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
+  const canAccessFinancials = !isFinRestricted && Boolean(canAccessFinancialsProp);
+  const [activeTab, setActiveTab] = useState<'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time'>(() =>
+    isFinRestricted && initialTab === 'time' ? 'overview' : initialTab
+  );
+
+  // Ensure James and Aaron can never land on the Time & Invoicing tab even if staff context changes while modal is open
+  useEffect(() => {
+    if (isFinRestricted && activeTab === 'time') {
+      setActiveTab('overview');
+    }
+  }, [isFinRestricted, activeTab]);
+
   const [roadblockNoteInput, setRoadblockNoteInput] = useState(job.roadblock_note || '');
   const [newCommentInput, setNewCommentInput] = useState('');
   const [notesFilter, setNotesFilter] = useState<'job_notes' | 'all'>('job_notes');
@@ -92,7 +104,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   const canDeleteDelegated = canUserDeleteDelegatedItem(currentStaff);
 
   // Custom Dollar Amount Charges (Strictly Kyle, Jason, or Drew ONLY)
-  const canAddCustomCharge = canUserAddCustomJobCharge(currentStaff);
+  const canAddCustomCharge = !isFinRestricted && canUserAddCustomJobCharge(currentStaff);
   const isJobInvoicedOut = job.invoice_status === 'Invoiced' || job.invoice_status === 'Paid';
   const [customChargeAmountInput, setCustomChargeAmountInput] = useState('');
   const [customChargeNoteInput, setCustomChargeNoteInput] = useState('');
@@ -2197,15 +2209,17 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
             Messages & Notes ({displayedJob.comments.filter(c => !isAuditLogDuplicate(c)).length})
           </button>
 
-          <button
-            onClick={() => setActiveTab('time')}
-            className={`py-1.5 px-3 rounded-lg transition shrink-0 flex items-center gap-1 ${
-              activeTab === 'time' ? 'bg-emerald-600 text-white shadow-xs' : 'hover:bg-slate-200 text-slate-700'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            <span>{canAccessFinancials ? 'Time & Invoicing' : 'Logged Time & Sessions'}</span>
-          </button>
+          {!isFinRestricted && (
+            <button
+              onClick={() => setActiveTab('time')}
+              className={`py-1.5 px-3 rounded-lg transition shrink-0 flex items-center gap-1 ${
+                activeTab === 'time' ? 'bg-emerald-600 text-white shadow-xs' : 'hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>{canAccessFinancials ? 'Time & Invoicing' : 'Logged Time & Sessions'}</span>
+            </button>
+          )}
 
           <button
             onClick={() => setActiveTab('audit')}
@@ -5157,8 +5171,8 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
             </div>
           )}
 
-          {/* TAB: TIME & INVOICING */}
-          {activeTab === 'time' && (
+          {/* TAB: TIME & INVOICING (hidden entirely for James and Aaron) */}
+          {!isFinRestricted && activeTab === 'time' && (
             <div className="space-y-6">
               
               {/* Overview Metric Banner */}
@@ -6031,20 +6045,44 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
           )}
 
           {/* TAB 5: AUDIT LOG */}
-          {activeTab === 'audit' && (
-            <div className="space-y-2 font-mono text-xs">
-              {job.audit_logs.map(log => (
-                <div key={log.id} className="bg-slate-900 text-slate-200 p-3 rounded-lg border border-slate-800">
-                  <div className="flex justify-between text-blue-400 font-bold mb-1">
-                    <span>{log.action}</span>
-                    <span className="text-[10px] text-slate-500">{new Date(log.timestamp).toLocaleString()}</span>
+          {activeTab === 'audit' && (() => {
+            const visibleAuditLogs = isFinRestricted
+              ? job.audit_logs.filter(log => {
+                  const actionLower = (log.action || '').toLowerCase();
+                  return !(
+                    actionLower.includes('custom job charge') ||
+                    actionLower.includes('deposit') ||
+                    actionLower.includes('invoice') ||
+                    actionLower.includes('billing') ||
+                    actionLower.includes('hourly rate')
+                  );
+                })
+              : job.audit_logs;
+
+            const sanitizeAuditDetails = (text: string): string => {
+              if (!isFinRestricted || !text) return text;
+              return text
+                .replace(/\s*•?\s*(?:Billing Rate|at)\s*\$[\d,.]+(?:\/hr)?[^.•]*/gi, '')
+                .replace(/\s*•?\s*(?:Upfront\s+)?Deposit[^.•]*/gi, '')
+                .replace(/\$[\d,.]+(?:\s*\/\s*hr)?/gi, '[Restricted]')
+                .trim();
+            };
+
+            return (
+              <div className="space-y-2 font-mono text-xs">
+                {visibleAuditLogs.map(log => (
+                  <div key={log.id} className="bg-slate-900 text-slate-200 p-3 rounded-lg border border-slate-800">
+                    <div className="flex justify-between text-blue-400 font-bold mb-1">
+                      <span>{log.action}</span>
+                      <span className="text-[10px] text-slate-500">{new Date(log.timestamp).toLocaleString()}</span>
+                    </div>
+                    <p className="text-slate-300">{sanitizeAuditDetails(log.details)}</p>
+                    <p className="text-[10px] text-slate-500 mt-1">By: {log.performedBy}</p>
                   </div>
-                  <p className="text-slate-300">{log.details}</p>
-                  <p className="text-[10px] text-slate-500 mt-1">By: {log.performedBy}</p>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            );
+          })()}
 
         </div>
 

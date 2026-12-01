@@ -34,7 +34,7 @@ import {
 } from 'lucide-react';
 import { Job, JobPhase, DelegatedWorkItem, StaffUser } from '../types';
 import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, calculateJobCustomChargesTotal, formatSecondsToHHMMSS, formatSecondsToReadable } from '../utils/timeUtils';
-import { isJobArchived, canUserDeleteDelegatedItem, canUserAddCustomJobCharge } from '../data/mockData';
+import { isJobArchived, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, isFinancialRestrictedStaff } from '../data/mockData';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
 
 interface JobCardProps {
@@ -95,7 +95,7 @@ export const JobCard: React.FC<JobCardProps> = ({
   onStartTimer,
   onStopTimer,
   nowTimestamp = Date.now(),
-  canAccessFinancials = false,
+  canAccessFinancials: canAccessFinancialsProp = false,
   canDelegate = false,
   onOpenDelegateModal,
   onOpenCompleteTaskModal,
@@ -103,6 +103,8 @@ export const JobCard: React.FC<JobCardProps> = ({
   onDeleteJob,
   currentStaff,
 }) => {
+  const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
+  const canAccessFinancials = !isFinRestricted && Boolean(canAccessFinancialsProp);
   const currentPhaseStyle = PHASE_COLORS[job.current_status] || PHASE_COLORS['Customer Inquiry'];
   const [taskInput, setTaskInput] = useState('');
   const [showLogs, setShowLogs] = useState(false);
@@ -112,7 +114,7 @@ export const JobCard: React.FC<JobCardProps> = ({
   const [isDeleting, setIsDeleting] = useState(false);
 
   const canDelete = canUserDeleteDelegatedItem(currentStaff);
-  const canSeeCustomCharge = canUserAddCustomJobCharge(currentStaff);
+  const canSeeCustomCharge = !isFinRestricted && canUserAddCustomJobCharge(currentStaff);
   const isJobInvoicedOut = job.invoice_status === 'Invoiced' || job.invoice_status === 'Paid';
   const customChargesTotal = calculateJobCustomChargesTotal(job);
   const hasPendingCustomCharges = canSeeCustomCharge && !isJobInvoicedOut && customChargesTotal > 0;

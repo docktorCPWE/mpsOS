@@ -24,7 +24,7 @@ import {
   StickyNote
 } from 'lucide-react';
 import { StaffUser, TimeCardShift, Job } from '../types';
-import { isStaffExemptFromClock, canViewTeamProfiles } from '../data/mockData';
+import { isStaffExemptFromClock, canViewTeamProfiles, isFinancialRestrictedStaff } from '../data/mockData';
 import { 
   formatTimeOnly, 
   formatDateOnly, 
@@ -62,12 +62,13 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
   onAddManualShift,
   onUpdateTimeCards
 }) => {
+  const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
   const isJason = isStaffExemptFromClock(currentStaff);
-  const isManagerOrAdmin = isJason || canViewTeamProfiles(currentStaff) || currentStaff.role === 'admin' || currentStaff.canAccessFinancials || currentStaff.canManageStaff;
+  const isManagerOrAdmin = !isFinRestricted && (isJason || canViewTeamProfiles(currentStaff) || currentStaff.role === 'admin' || currentStaff.canAccessFinancials || currentStaff.canManageStaff);
 
   // View tab: 'single_employee' or 'team_matrix' (for managers/Jason)
   const [activeTab, setActiveTab] = useState<'single_employee' | 'team_matrix'>(
-    isJason ? 'team_matrix' : 'single_employee'
+    !isFinRestricted && isJason ? 'team_matrix' : 'single_employee'
   );
 
   // Selected employee for detailed single view
@@ -97,7 +98,10 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
 
   if (!isOpen) return null;
 
-  const targetStaff = staffList.find(s => s.id === selectedStaffId) || currentStaff;
+  const targetStaff = isFinRestricted
+    ? currentStaff
+    : (staffList.find(s => s.id === selectedStaffId) || currentStaff);
+  const effectiveActiveTab = isFinRestricted ? 'single_employee' : activeTab;
   const isTargetJason = isStaffExemptFromClock(targetStaff);
 
   // Shifts for selected employee sorted by date descending
@@ -264,9 +268,9 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
 
           <div className="flex items-center gap-2 self-end sm:self-auto">
             {/* CSV Export Action Button */}
-            {activeTab === 'single_employee' ? (
+            {effectiveActiveTab === 'single_employee' ? (
               <button
-                onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs)}
+                onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinRestricted })}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
                 title="Export this employee's time card to CSV"
               >
@@ -347,7 +351,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
 
           {/* VIEW 1: SINGLE EMPLOYEE DETAILED TIME CARD */}
-          {activeTab === 'single_employee' && (
+          {effectiveActiveTab === 'single_employee' && (
             <div className="space-y-6">
               
               {/* Employee Summary Card */}
@@ -374,14 +378,16 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 text-right">
-                    <div>
-                      <span className="text-[10px] uppercase font-semibold text-slate-500">Base Hourly Rate</span>
-                      <p className="text-base font-bold font-mono text-slate-900">
-                        ${targetStaff.hourlyRate || 75}.00<span className="text-xs text-slate-500 font-normal">/hr</span>
-                      </p>
+                  {!isFinRestricted && (
+                    <div className="flex items-center gap-3 text-right">
+                      <div>
+                        <span className="text-[10px] uppercase font-semibold text-slate-500">Base Hourly Rate</span>
+                        <p className="text-base font-bold font-mono text-slate-900">
+                          ${targetStaff.hourlyRate || 75}.00<span className="text-xs text-slate-500 font-normal">/hr</span>
+                        </p>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* 4 Metrics Metric Strip with Scope Toggle */}
@@ -407,7 +413,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className={`grid grid-cols-2 ${isFinRestricted ? 'sm:grid-cols-3' : 'sm:grid-cols-4'} gap-3`}>
                   <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
                     <div className="flex items-center justify-between text-slate-500 text-xs">
                       <span>Total Shift Work</span>
@@ -432,7 +438,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                       {displayBreakHours.toFixed(1)} <span className="text-xs font-normal text-slate-500">hrs</span>
                     </p>
                     <span className="text-[10px] text-slate-500">
-                      Unpaid meal/rest periods
+                      Meal & rest periods
                     </span>
                   </div>
 
@@ -449,18 +455,20 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                     </span>
                   </div>
 
-                  <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
-                    <div className="flex items-center justify-between text-slate-500 text-xs">
-                      <span>Estimated Gross</span>
-                      <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                  {!isFinRestricted && (
+                    <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
+                      <div className="flex items-center justify-between text-slate-500 text-xs">
+                        <span>Estimated Gross</span>
+                        <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                      </div>
+                      <p className="text-lg font-bold font-mono text-emerald-700 mt-1">
+                        ${displayGrossPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                      </p>
+                      <span className="text-[10px] text-slate-500">
+                        Pay period accrual
+                      </span>
                     </div>
-                    <p className="text-lg font-bold font-mono text-emerald-700 mt-1">
-                      ${displayGrossPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                    </p>
-                    <span className="text-[10px] text-slate-500">
-                      Pay period accrual
-                    </span>
-                  </div>
+                  )}
                 </div>
               </div>
 
@@ -475,7 +483,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   </h4>
 
                   <button
-                    onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs)}
+                    onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinRestricted })}
                     className="text-xs text-blue-600 hover:text-blue-800 font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -509,7 +517,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                             <th className="py-2.5 px-3">Breaks & Meals</th>
                             <th className="py-2.5 px-3">Clock Out</th>
                             <th className="py-2.5 px-3 text-right">Work Hours</th>
-                            <th className="py-2.5 px-3 text-right">Pay Est.</th>
+                            {!isFinRestricted && <th className="py-2.5 px-3 text-right">Pay Est.</th>}
                             <th className="py-2.5 px-3">Shift Notes</th>
                             <th className="py-2.5 px-3 text-center">Action</th>
                           </tr>
@@ -587,9 +595,11 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                                 <td className="py-2.5 px-3 text-right font-bold text-slate-900 whitespace-nowrap">
                                   {workHours} <span className="text-[10px] font-normal text-slate-500 font-sans">hrs</span>
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-bold text-emerald-700 whitespace-nowrap">
-                                  ${pay}
-                                </td>
+                                {!isFinRestricted && (
+                                  <td className="py-2.5 px-3 text-right font-bold text-emerald-700 whitespace-nowrap">
+                                    ${pay}
+                                  </td>
+                                )}
                                 <td className="py-2.5 px-3 font-sans text-slate-600 max-w-xs truncate text-[11px]">
                                   {shift.notes || '--'}
                                 </td>
@@ -643,7 +653,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
           )}
 
           {/* VIEW 2: TEAM WEEKLY HOURS MATRIX (For Jason, Greg Hyatt, Admins) */}
-          {activeTab === 'team_matrix' && (
+          {effectiveActiveTab === 'team_matrix' && !isFinRestricted && (
             <div className="space-y-6">
               
               {/* Manager Header Banner */}
@@ -820,7 +830,9 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold">Edit Shift Punch Record</h3>
-                  <p className="text-[11px] text-slate-400">{targetStaff.name} • ${targetStaff.hourlyRate || 75}/hr</p>
+                  <p className="text-[11px] text-slate-400">
+                    {isFinRestricted ? targetStaff.name : `${targetStaff.name} • $${targetStaff.hourlyRate || 75}/hr`}
+                  </p>
                 </div>
               </div>
               <button
@@ -981,7 +993,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   <span className="text-[10px] uppercase font-bold text-blue-800 tracking-wider">
                     Calculated Shift Summary
                   </span>
-                  <div className="grid grid-cols-3 gap-2 mt-1 text-xs">
+                  <div className={`grid ${isFinRestricted ? 'grid-cols-2' : 'grid-cols-3'} gap-2 mt-1 text-xs`}>
                     <div>
                       <span className="text-[10px] text-slate-500 block">Gross Span</span>
                       <span className="font-mono font-bold text-slate-800">
@@ -1005,19 +1017,21 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                         })()}
                       </span>
                     </div>
-                    <div>
-                      <span className="text-[10px] text-slate-500 block">Est. Earnings</span>
-                      <span className="font-mono font-bold text-emerald-700">
-                        {(() => {
-                          const [ih, im] = editClockIn.split(':').map(Number);
-                          const [oh, om] = editClockOut.split(':').map(Number);
-                          const totalMins = Math.max(0, (oh * 60 + om) - (ih * 60 + im));
-                          const netMins = Math.max(0, totalMins - editBreakMinutes);
-                          const rate = targetStaff.hourlyRate || 75;
-                          return `$${((netMins / 60) * rate).toFixed(2)}`;
-                        })()}
-                      </span>
-                    </div>
+                    {!isFinRestricted && (
+                      <div>
+                        <span className="text-[10px] text-slate-500 block">Est. Earnings</span>
+                        <span className="font-mono font-bold text-emerald-700">
+                          {(() => {
+                            const [ih, im] = editClockIn.split(':').map(Number);
+                            const [oh, om] = editClockOut.split(':').map(Number);
+                            const totalMins = Math.max(0, (oh * 60 + om) - (ih * 60 + im));
+                            const netMins = Math.max(0, totalMins - editBreakMinutes);
+                            const rate = targetStaff.hourlyRate || 75;
+                            return `$${((netMins / 60) * rate).toFixed(2)}`;
+                          })()}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

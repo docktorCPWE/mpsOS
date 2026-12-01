@@ -20,7 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { StaffUser, TimeCardShift, Job, GregDevProjectCard } from '../types';
-import { isStaffExemptFromClock } from '../data/mockData';
+import { isStaffExemptFromClock, isFinancialRestrictedStaff } from '../data/mockData';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
 import { 
   calculateShiftWorkSeconds, 
@@ -608,7 +608,7 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
 
               {/* QUICK CSV EXPORT */}
               <button
-                onClick={() => exportSingleEmployeeTimeCardCSV(currentStaff, timeCards, jobs)}
+                onClick={() => exportSingleEmployeeTimeCardCSV(currentStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinancialRestrictedStaff(currentStaff) })}
                 className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-emerald-600/90 text-slate-200 hover:text-white rounded-xl text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
                 title="Export personal time card to CSV"
               >

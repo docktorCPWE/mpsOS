@@ -3,7 +3,7 @@ import { Kanban, Grid, List, Search, Filter, AlertTriangle, Layers, Plus, CheckC
 import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDevTimeEntry, TaskAttachment } from '../types';
 import { JobCard } from './JobCard';
 import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
-import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, isJobArchived, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted } from '../data/mockData';
+import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, isJobArchived, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, canUserViewFinancials } from '../data/mockData';
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
@@ -352,7 +352,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
     }
   }, [currentStaff.id, currentStaff.name, isAllCardsAuthorized, isInspectingOtherAccount]);
 
-  const canAccessFinancials = Boolean(currentStaff.canAccessFinancials || authenticatedStaff?.canAccessFinancials);
+  const canAccessFinancials = canUserViewFinancials(currentStaff);
   const canDelegate = Boolean(currentStaff.canDelegate || authenticatedStaff?.canDelegate);
   const canMarkProjectCompleted = Boolean(
     currentStaff &&

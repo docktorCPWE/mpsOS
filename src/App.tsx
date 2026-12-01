@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile } from './types';
-import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen } from './data/mockData';
+import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff } from './utils/mentionUtils';
 import { 
   isUserGregHyatt, 
@@ -5127,7 +5127,7 @@ export default function App() {
       {/* Main OS View Switcher */}
       <main className="flex-1">
         <ErrorBoundary fallbackTitle="Workspace View Error">
-          {userRole === 'drafter' ? (
+          {userRole === 'drafter' || (userRole === 'admin' && isFinancialRestrictedStaff(currentStaff)) ? (
             <DrafterDashboard
               jobs={jobs}
               currentStaff={currentStaff}
@@ -5208,7 +5208,7 @@ export default function App() {
           onTriggerEmail={(email) => setEmailModalData(email)}
           onStartTimer={handleStartTimer}
           onStopTimer={handleStopTimer}
-          canAccessFinancials={Boolean(currentStaff.canAccessFinancials || authenticatedStaff?.canAccessFinancials)}
+          canAccessFinancials={canUserViewFinancials(currentStaff)}
           canDelegate={Boolean(currentStaff.canDelegate || authenticatedStaff?.canDelegate)}
           onOpenDelegateModal={(job) => setJobToDelegate(job)}
           onOpenCompleteTaskModal={(task, job) => setTaskToComplete({ task, job })}

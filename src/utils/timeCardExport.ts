@@ -432,9 +432,11 @@ export function exportSingleEmployeeTimeCardCSV(
   jobs: Job[],
   weekStart?: Date,
   weekEnd?: Date,
-  periodLabel?: string
+  periodLabel?: string,
+  options?: { excludeFinancials?: boolean }
 ) {
-  let staffShifts = allShifts.filter(s => s.staffId === staff.id);
+  const excludeFinancials = Boolean(options?.excludeFinancials);
+  let staffShifts = allShifts.filter(s => isShiftForStaff(s, staff));
 
   if (weekStart && weekEnd) {
     staffShifts = staffShifts.filter(s => isDateInWeek(s.date, weekStart, weekEnd));
@@ -443,23 +445,39 @@ export function exportSingleEmployeeTimeCardCSV(
   staffShifts.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
   const rate = staff.hourlyRate || 75;
-  const headers = [
-    'Date',
-    'Day',
-    'Employee Name',
-    'Job Title',
-    'Department',
-    'Status',
-    'Clock In',
-    'Breaks Detail',
-    'Break Notes',
-    'Total Break (Minutes)',
-    'Clock Out',
-    'Shift Work (Hours)',
-    'Hourly Rate ($)',
-    'Estimated Gross Pay ($)',
-    'Notes'
-  ];
+  const headers = excludeFinancials
+    ? [
+        'Date',
+        'Day',
+        'Employee Name',
+        'Job Title',
+        'Department',
+        'Status',
+        'Clock In',
+        'Breaks Detail',
+        'Break Notes',
+        'Total Break (Minutes)',
+        'Clock Out',
+        'Shift Work (Hours)',
+        'Notes'
+      ]
+    : [
+        'Date',
+        'Day',
+        'Employee Name',
+        'Job Title',
+        'Department',
+        'Status',
+        'Clock In',
+        'Breaks Detail',
+        'Break Notes',
+        'Total Break (Minutes)',
+        'Clock Out',
+        'Shift Work (Hours)',
+        'Hourly Rate ($)',
+        'Estimated Gross Pay ($)',
+        'Notes'
+      ];
 
   let sumWorkHours = 0;
   let sumBreakMins = 0;
@@ -494,7 +512,7 @@ export function exportSingleEmployeeTimeCardCSV(
 
     const dayName = new Date(shift.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' });
 
-    return [
+    const baseRow = [
       `"${shift.date}"`,
       `"${dayName}"`,
       `"${staff.name}"`,
@@ -506,7 +524,15 @@ export function exportSingleEmployeeTimeCardCSV(
       `"${breakNotesOnly.replace(/"/g, '""')}"`,
       breakMins,
       `"${formatTimeOnly(shift.clockOutTime)}"`,
-      workHours.toFixed(2),
+      workHours.toFixed(2)
+    ];
+
+    if (excludeFinancials) {
+      return [...baseRow, `"${(shift.notes || '').replace(/"/g, '""')}"`];
+    }
+
+    return [
+      ...baseRow,
       rate.toFixed(2),
       pay.toFixed(2),
       `"${(shift.notes || '').replace(/"/g, '""')}"`
@@ -514,7 +540,7 @@ export function exportSingleEmployeeTimeCardCSV(
   });
 
   // Add Totals row
-  rows.push([
+  const totalsBase = [
     '"TOTALS / SUMMARY"',
     '""',
     `"${staff.name}"`,
@@ -526,18 +552,26 @@ export function exportSingleEmployeeTimeCardCSV(
     '""',
     sumBreakMins,
     '""',
-    sumWorkHours.toFixed(2),
-    rate.toFixed(2),
-    sumPay.toFixed(2),
-    `"Total Sessions: ${staffShifts.length}"`
-  ]);
+    sumWorkHours.toFixed(2)
+  ];
+  rows.push(
+    excludeFinancials
+      ? [...totalsBase, `"Total Sessions: ${staffShifts.length}"`]
+      : [...totalsBase, rate.toFixed(2), sumPay.toFixed(2), `"Total Sessions: ${staffShifts.length}"`]
+  );
 
-  const csvContent = [
+  const metaLines = [
     `# MY PLAN STORE OS - EMPLOYEE TIME CARD REPORT`,
     `# Employee: ${staff.name} (${staff.title})`,
     `# Period: ${periodLabel || (weekStart ? getWeekDateRangeLabel(weekStart) : 'All History')}`,
-    `# Export Date: ${new Date().toLocaleString()}`,
-    `# Base Hourly Rate: $${rate}/hr`,
+    `# Export Date: ${new Date().toLocaleString()}`
+  ];
+  if (!excludeFinancials) {
+    metaLines.push(`# Base Hourly Rate: $${rate}/hr`);
+  }
+
+  const csvContent = [
+    ...metaLines,
     '',
     headers.join(','),
     ...rows.map(r => r.join(','))

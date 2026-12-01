@@ -114,8 +114,44 @@ export const AUTHORIZED_DELEGATOR_NAMES = ['Greg Hyatt', 'Kyle', 'Jason'];
 export const AUTHORIZED_ALL_PROJECTS_NAMES = ['Greg Hyatt', 'Kyle', 'Jason', 'Drew Lupkey', 'Ethan Pierce', 'Ethan'];
 export const AUTHORIZED_PAYROLL_NAMES = ['Greg Hyatt', 'Jason', 'Drew Lupkey'];
 
+/**
+ * Strictly restricts James and Aaron from viewing any money, rates, billing, invoices,
+ * deposits, pay estimates, or the "Time & Invoicing" card feature across the entire OS.
+ */
+export function isFinancialRestrictedStaff(userNameOrStaff?: string | StaffUser | null): boolean {
+  if (!userNameOrStaff) return false;
+  if (typeof userNameOrStaff === 'object') {
+    const id = (userNameOrStaff.id || '').toLowerCase().trim();
+    const name = (userNameOrStaff.name || '').toLowerCase().trim();
+    const first = name.split(/\s+/)[0] || '';
+    const email = (userNameOrStaff.email || '').toLowerCase().trim();
+    return Boolean(
+      first === 'james' ||
+      first === 'aaron' ||
+      id === 'staff-james' ||
+      id.startsWith('staff-james-') ||
+      id === 'staff-aaron' ||
+      id.startsWith('staff-aaron-') ||
+      email.startsWith('james@') ||
+      email.startsWith('james.') ||
+      email.startsWith('aaron@') ||
+      email.startsWith('aaron.')
+    );
+  }
+  const lower = String(userNameOrStaff).toLowerCase().trim();
+  const first = lower.split(/\s+/)[0] || '';
+  return first === 'james' || first === 'aaron';
+}
+
+export function canUserViewFinancials(staff?: StaffUser | null): boolean {
+  if (!staff) return false;
+  if (isFinancialRestrictedStaff(staff)) return false;
+  return Boolean(staff.canAccessFinancials);
+}
+
 export function canUserAccessPayroll(userNameOrStaff?: string | StaffUser): boolean {
   if (!userNameOrStaff) return false;
+  if (isFinancialRestrictedStaff(userNameOrStaff)) return false;
   if (typeof userNameOrStaff === 'object') {
     if (typeof userNameOrStaff.canAccessPayroll === 'boolean') {
       return userNameOrStaff.canAccessPayroll;
@@ -236,6 +272,7 @@ export function canSwitchStaffAccounts(userNameOrStaff?: string | StaffUser | nu
  */
 export function canUserAddCustomJobCharge(userNameOrStaff?: string | StaffUser | null): boolean {
   if (!userNameOrStaff) return false;
+  if (isFinancialRestrictedStaff(userNameOrStaff)) return false;
   if (typeof userNameOrStaff === 'object') {
     const id = (userNameOrStaff.id || '').toLowerCase().trim();
     const email = (userNameOrStaff.email || '').toLowerCase().trim();
