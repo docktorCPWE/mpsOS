@@ -100,5 +100,12 @@ service cloud.firestore {
         allow delete: if isValidId(fileId) && isValidId(chunkId);
       }
     }
+
+    // Real-time Cross-Device Notifications (Chat @Mentions, Job Note Tags, Delegations)
+    match /notifications/{notificationId} {
+      allow read: if true;
+      allow create, update: if isValidId(notificationId);
+      allow delete: if isValidId(notificationId);
+    }
   }
 }

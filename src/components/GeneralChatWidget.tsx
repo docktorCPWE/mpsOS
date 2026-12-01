@@ -23,6 +23,9 @@ import {
 } from 'lucide-react';
 import { ChatMessage, Job, StaffUser } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser } from '../data/mockData';
+import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
+
+const MAX_CHAT_MESSAGE_LENGTH = 2500;
 
 interface GeneralChatWidgetProps {
   isOpen: boolean;
@@ -116,6 +119,16 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
       }, 50);
     }
   }, [showMentionPicker]);
+
+  // Auto-expand message textarea to comfortably fit multiple paragraphs without turning into an unbounded box
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 84), 220);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 220 ? 'auto' : 'hidden';
+  }, [inputText, isOpen, isExpanded]);
 
   // Filter messages visible to current staff user (passes full messages list so nested thread chains stay intact)
   const userRelevantMessages = useMemo(
@@ -224,57 +237,91 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     }
   };
 
-  // Insert a staff mention
+  // Insert a staff mention cleanly (supports tagging multiple drafters in a row, even after searching in picker)
   const handleInsertMention = (staffName: string) => {
-    if (!inputRef.current) return;
-    const cursorPos = inputRef.current.selectionStart;
+    const el = inputRef.current;
+    const rawCursor = el && typeof el.selectionStart === 'number' ? el.selectionStart : inputText.length;
+    const cursorPos = Math.min(Math.max(rawCursor, 0), inputText.length);
     const textBeforeCursor = inputText.slice(0, cursorPos);
     const textAfterCursor = inputText.slice(cursorPos);
 
-    // Replace the trailing @query with @StaffName
-    const updatedBefore = textBeforeCursor.replace(/@[^@\s]*$/, `@${staffName} `);
-    setInputText(updatedBefore + textAfterCursor);
+    let nextText: string;
+    let nextCursorPos: number;
+
+    if (/@[^@\s]*$/.test(textBeforeCursor)) {
+      const updatedBefore = textBeforeCursor.replace(/@[^@\s]*$/, `@${staffName} `);
+      nextText = updatedBefore + textAfterCursor;
+      nextCursorPos = updatedBefore.length;
+    } else if (/@[^@\s]*$/.test(inputText)) {
+      const updated = inputText.replace(/@[^@\s]*$/, `@${staffName} `);
+      nextText = updated;
+      nextCursorPos = updated.length;
+    } else {
+      const needsSpace = textBeforeCursor.length > 0 && !/\s$/.test(textBeforeCursor);
+      const insertion = `${needsSpace ? ' ' : ''}@${staffName} `;
+      nextText = textBeforeCursor + insertion + textAfterCursor;
+      nextCursorPos = textBeforeCursor.length + insertion.length;
+    }
+
+    setInputText(nextText.slice(0, MAX_CHAT_MESSAGE_LENGTH));
     setShowMentionPicker(false);
-    
+    setMentionQuery('');
+
     setTimeout(() => {
-      inputRef.current?.focus();
-    }, 50);
+      if (inputRef.current) {
+        inputRef.current.focus();
+        const clamped = Math.min(nextCursorPos, MAX_CHAT_MESSAGE_LENGTH);
+        inputRef.current.setSelectionRange(clamped, clamped);
+      }
+    }, 30);
   };
 
   // Insert an MPS Job link
   const handleInsertJob = (jobNumber: string) => {
-    if (!inputRef.current) return;
-    const cursorPos = inputRef.current.selectionStart;
+    const el = inputRef.current;
+    const rawCursor = el && typeof el.selectionStart === 'number' ? el.selectionStart : inputText.length;
+    const cursorPos = Math.min(Math.max(rawCursor, 0), inputText.length);
     const textBeforeCursor = inputText.slice(0, cursorPos);
     const textAfterCursor = inputText.slice(cursorPos);
 
-    const updatedBefore = textBeforeCursor.replace(/#[^#\s]*$/, `#${jobNumber} `);
-    setInputText(updatedBefore + textAfterCursor);
+    let nextText: string;
+    let nextCursorPos: number;
+
+    if (/#[^#\s]*$/.test(textBeforeCursor)) {
+      const updatedBefore = textBeforeCursor.replace(/#[^#\s]*$/, `#${jobNumber} `);
+      nextText = updatedBefore + textAfterCursor;
+      nextCursorPos = updatedBefore.length;
+    } else if (/#[^#\s]*$/.test(inputText)) {
+      const updated = inputText.replace(/#[^#\s]*$/, `#${jobNumber} `);
+      nextText = updated;
+      nextCursorPos = updated.length;
+    } else {
+      const needsSpace = textBeforeCursor.length > 0 && !/\s$/.test(textBeforeCursor);
+      const insertion = `${needsSpace ? ' ' : ''}#${jobNumber} `;
+      nextText = textBeforeCursor + insertion + textAfterCursor;
+      nextCursorPos = textBeforeCursor.length + insertion.length;
+    }
+
+    setInputText(nextText.slice(0, MAX_CHAT_MESSAGE_LENGTH));
     setShowJobPicker(false);
+    setJobQuery('');
 
     setTimeout(() => {
-      inputRef.current?.focus();
-    }, 50);
+      if (inputRef.current) {
+        inputRef.current.focus();
+        const clamped = Math.min(nextCursorPos, MAX_CHAT_MESSAGE_LENGTH);
+        inputRef.current.setSelectionRange(clamped, clamped);
+      }
+    }, 30);
   };
 
   // Submit message
   const handleSend = () => {
     if (!inputText.trim()) return;
 
-    // Detect mentions from text (matches full name OR first name e.g. @Kyle or @Kyle Edmonson)
-    const foundMentions: string[] = [];
-    effectiveStaffList.forEach(s => {
-      const escapedFull = s.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const firstName = s.name.trim().split(/\s+/)[0];
-      const escapedFirst = firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const fullRegex = new RegExp(`@${escapedFull}\\b`, 'i');
-      const firstRegex = firstName.length >= 3 ? new RegExp(`@${escapedFirst}\\b`, 'i') : null;
-      if (fullRegex.test(inputText) || (firstRegex && firstRegex.test(inputText))) {
-        if (!foundMentions.includes(s.name)) {
-          foundMentions.push(s.name);
-        }
-      }
-    });
+    // Detect ALL mentioned staff from text (handles multiple @Full Name and @FirstName tags cleanly)
+    const matchedStaffMembers = extractMentionedStaff(inputText, effectiveStaffList);
+    const foundMentions = matchedStaffMembers.map(s => s.name);
 
     // Detect referenced jobs from text (supports both #M26-314 and M26-314 case-insensitively)
     const foundJobNumbers: string[] = [];
@@ -486,62 +533,73 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     );
   });
 
-  // Render message text with interactive @ mentions and clickable #MPS-numbers
+  // Render message text with deterministic multi-drafter @mention highlights and clickable #MPS-numbers
   const renderMessageContent = (text: string) => {
-    // Regex matches either @Name or #MPS-... or #101
-    const parts = text.split(/(@[A-Za-z\s]+|#?[A-Za-z0-9_-]+)/g);
+    const mentionSegments = splitTextWithStaffMentions(text, effectiveStaffList);
 
-    return parts.map((part, index) => {
-      // Check if this part matches an @Staff
-      if (part.startsWith('@')) {
-        const staffNameTrimmed = part.slice(1).trim();
-        const isMatchedStaff = effectiveStaffList.some(s => s.name.toLowerCase() === staffNameTrimmed.toLowerCase());
-        const isMe = staffNameTrimmed.toLowerCase() === currentStaff.name.toLowerCase();
+    return mentionSegments.map((seg, segIdx) => {
+      if (seg.type === 'mention' && seg.staff) {
+        const matchedStaff = seg.staff;
+        const isMe =
+          matchedStaff.id === currentStaff.id ||
+          matchedStaff.name.trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
 
-        if (isMatchedStaff) {
-          return (
-            <span
-              key={index}
-              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-xs font-bold border transition ${
-                isMe 
-                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 ring-1 ring-amber-500/30' 
-                  : 'bg-blue-500/20 text-blue-300 border-blue-500/30'
-              }`}
-            >
-              <AtSign className="w-2.5 h-2.5 inline" />
-              {staffNameTrimmed}
-            </span>
-          );
-        }
-      }
-
-      // Check if this part matches an existing Job Number
-      const normalizedPart = part.replace(/^#/, '');
-      const matchedJob = jobs.find(j => {
-        const jNum = j.job_number.replace(/^#/, '');
-        return jNum.toLowerCase() === normalizedPart.toLowerCase() || j.job_number.toLowerCase() === part.toLowerCase();
-      });
-
-      if (matchedJob) {
         return (
-          <button
-            key={index}
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectJob(matchedJob);
-            }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 my-0.5 bg-blue-950/80 hover:bg-blue-900 text-blue-300 hover:text-blue-200 border border-blue-500/40 hover:border-blue-400 rounded-md text-xs font-mono font-bold transition shadow-xs cursor-pointer group"
-            title={`Click to open Plan ${matchedJob.job_number} (${matchedJob.customer_name})`}
+          <span
+            key={`mention-${segIdx}`}
+            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 mx-0.5 rounded-md text-xs font-bold border align-baseline transition ${
+              isMe
+                ? 'bg-amber-500/25 text-amber-200 border-amber-400/60 ring-1 ring-amber-400/35 shadow-2xs'
+                : 'bg-blue-500/25 text-blue-200 border-blue-400/50 ring-1 ring-blue-500/20'
+            }`}
+            title={`Tagged: ${matchedStaff.name}${matchedStaff.title ? ` (${matchedStaff.title})` : ''}`}
           >
-            <FileText className="w-3 h-3 text-blue-400 group-hover:scale-110 transition-transform" />
-            <span>{matchedJob.job_number}</span>
-            <ExternalLink className="w-2.5 h-2.5 text-blue-400 opacity-70 group-hover:opacity-100" />
-          </button>
+            <AtSign className="w-2.5 h-2.5 inline shrink-0" />
+            <span>{matchedStaff.name}</span>
+          </span>
         );
       }
 
-      return <span key={index}>{part}</span>;
+      // Split plain text segments on potential job numbers (#M26-314 or M26-314)
+      const parts = seg.text.split(/(#?[A-Za-z0-9_-]+)/g);
+      return (
+        <React.Fragment key={`seg-${segIdx}`}>
+          {parts.map((part, index) => {
+            if (!part) return null;
+            const normalizedPart = part.replace(/^#/, '');
+            const matchedJob = normalizedPart.length >= 3
+              ? jobs.find(j => {
+                  const jNum = j.job_number.replace(/^#/, '');
+                  return (
+                    jNum.toLowerCase() === normalizedPart.toLowerCase() ||
+                    j.job_number.toLowerCase() === part.toLowerCase()
+                  );
+                })
+              : undefined;
+
+            if (matchedJob) {
+              return (
+                <button
+                  key={`job-${segIdx}-${index}`}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectJob(matchedJob);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 my-0.5 bg-blue-950/80 hover:bg-blue-900 text-blue-300 hover:text-blue-200 border border-blue-500/40 hover:border-blue-400 rounded-md text-xs font-mono font-bold transition shadow-xs cursor-pointer group"
+                  title={`Click to open Plan ${matchedJob.job_number} (${matchedJob.customer_name})`}
+                >
+                  <FileText className="w-3 h-3 text-blue-400 group-hover:scale-110 transition-transform" />
+                  <span>{matchedJob.job_number}</span>
+                  <ExternalLink className="w-2.5 h-2.5 text-blue-400 opacity-70 group-hover:opacity-100" />
+                </button>
+              );
+            }
+
+            return <React.Fragment key={`txt-${segIdx}-${index}`}>{part}</React.Fragment>;
+          })}
+        </React.Fragment>
+      );
     });
   };
 
@@ -1061,10 +1119,39 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                     </div>
                   </div>
 
-                  {/* Message Body */}
-                  <div className={`text-xs text-slate-300 leading-relaxed ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} break-words`}>
+                  {/* Message Body (preserves multi-paragraph line breaks) */}
+                  <div className={`text-xs text-slate-200 leading-relaxed whitespace-pre-wrap ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} break-words`}>
                     {renderMessageContent(msg.text)}
                   </div>
+
+                  {/* Highlighted Tagged Drafters Summary (confirms all tagged team members) */}
+                  {(() => {
+                    const taggedInMsg = extractMentionedStaff(msg.text, effectiveStaffList, msg.mentions);
+                    if (taggedInMsg.length === 0) return null;
+                    return (
+                      <div className={`flex flex-wrap items-center gap-1 pt-0.5 ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'}`}>
+                        <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Tagged:</span>
+                        {taggedInMsg.map(tagged => {
+                          const isCurrent =
+                            tagged.id === currentStaff.id ||
+                            tagged.name.trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
+                          return (
+                            <span
+                              key={tagged.id}
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] font-bold border ${
+                                isCurrent
+                                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                                  : 'bg-blue-500/15 text-blue-300 border-blue-400/35'
+                              }`}
+                            >
+                              <AtSign className="w-2.5 h-2.5" />
+                              {tagged.name}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
 
                   {/* Root Footer Bar: Nested Replies Toggle + Thread Mark Read */}
                   {!isNestedReply && (replies.length > 0 || hasUnread) && (
@@ -1379,11 +1466,18 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           <button
             type="button"
             onClick={() => {
-              setShowMentionPicker(!showMentionPicker);
+              const opening = !showMentionPicker;
+              setShowMentionPicker(opening);
               setShowJobPicker(false);
               setMentionQuery('');
-              setInputText(prev => prev + '@');
-              inputRef.current?.focus();
+              if (opening) {
+                setInputText(prev => {
+                  const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+                  return prev.endsWith('@') ? prev : `${prev}${needsSpace ? ' ' : ''}@`;
+                });
+              } else {
+                inputRef.current?.focus();
+              }
             }}
             className="flex items-center gap-1 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-semibold rounded-md border border-slate-700 transition cursor-pointer"
           >
@@ -1394,11 +1488,18 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           <button
             type="button"
             onClick={() => {
-              setShowJobPicker(!showJobPicker);
+              const opening = !showJobPicker;
+              setShowJobPicker(opening);
               setShowMentionPicker(false);
               setJobQuery('');
-              setInputText(prev => prev + '#');
-              inputRef.current?.focus();
+              if (opening) {
+                setInputText(prev => {
+                  const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+                  return prev.endsWith('#') ? prev : `${prev}${needsSpace ? ' ' : ''}#`;
+                });
+              } else {
+                inputRef.current?.focus();
+              }
             }}
             className="flex items-center gap-1 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-semibold rounded-md border border-slate-700 transition cursor-pointer"
           >
@@ -1407,21 +1508,59 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </button>
 
           <span className="text-[10px] text-slate-500 ml-auto font-mono hidden sm:inline">
-            Enter ↵ to send
+            Enter ↵ send • Shift+Enter new line
           </span>
         </div>
 
-        {/* Message Textarea & Send Button */}
+        {/* Live preview of tagged drafters detected in current draft */}
+        {(() => {
+          const draftTagged = inputText.includes('@')
+            ? extractMentionedStaff(inputText, effectiveStaffList)
+            : [];
+          if (draftTagged.length === 0) return null;
+          return (
+            <div className="flex flex-wrap items-center gap-1 mb-2 px-2 py-1 bg-slate-900/90 border border-slate-800 rounded-lg">
+              <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Will notify:</span>
+              {draftTagged.map(s => (
+                <span
+                  key={s.id}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200 border border-blue-400/40 text-[10px] font-bold"
+                >
+                  <AtSign className="w-2.5 h-2.5" />
+                  {s.name}
+                </span>
+              ))}
+            </div>
+          );
+        })()}
+
+        {/* Auto-Expanding Multi-Paragraph Message Textarea & Send Button */}
         <div className="flex items-end gap-2">
-          <textarea
-            ref={inputRef}
-            rows={2}
-            value={inputText}
-            onChange={handleInputChange}
-            onKeyDown={handleKeyDown}
-            placeholder={`Message team (type @ to tag, # for plan)...`}
-            className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 resize-none"
-          />
+          <div className="flex-1 flex flex-col">
+            <textarea
+              ref={inputRef}
+              rows={3}
+              maxLength={MAX_CHAT_MESSAGE_LENGTH}
+              value={inputText}
+              onChange={handleInputChange}
+              onKeyDown={handleKeyDown}
+              placeholder="Message team (type @ to tag one or more drafters, # for plan, Shift+Enter for new paragraph)..."
+              className="w-full min-h-[84px] max-h-[220px] bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 leading-relaxed focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 resize-none"
+            />
+            {inputText.length > 1600 && (
+              <div className="flex justify-end mt-1 pr-1">
+                <span
+                  className={`text-[10px] font-mono ${
+                    inputText.length >= MAX_CHAT_MESSAGE_LENGTH - 150
+                      ? 'text-amber-400 font-bold'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {inputText.length.toLocaleString()} / {MAX_CHAT_MESSAGE_LENGTH.toLocaleString()}
+                </span>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"

@@ -237,6 +237,27 @@
         "data": { "type": "string", "description": "Base64 payload segment for this chunk" }
       },
       "required": ["index", "data"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Real-time cross-device notification dispatched to a tagged drafter or team member for mentions, replies, delegations, or job updates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique notification ID" },
+        "recipientName": { "type": "string", "description": "Full name of the recipient staff member" },
+        "recipientEmail": { "type": "string", "description": "Email address of the recipient staff member" },
+        "title": { "type": "string", "description": "Short notification headline" },
+        "message": { "type": "string", "description": "Notification body preview" },
+        "timestamp": { "type": "string", "description": "Creation ISO timestamp" },
+        "read": { "type": "boolean", "description": "Whether the recipient has read this notification" },
+        "type": { "type": "string", "description": "Notification category such as tag_mention, tag_reply, delegation, comment, status_change, roadblock" },
+        "jobId": { "type": "string", "description": "Optional related job document ID" },
+        "jobNumber": { "type": "string", "description": "Optional related job number" },
+        "taskId": { "type": "string", "description": "Optional related delegated task ID" },
+        "senderName": { "type": "string", "description": "Name of staff member who triggered the notification" },
+        "commentId": { "type": "string", "description": "Optional related job comment ID" }
+      },
+      "required": ["id", "recipientName", "title", "message", "timestamp", "read", "type"]
     }
   },
   "firestore": {
@@ -287,6 +308,10 @@
     "/job_attachments/{fileId}/chunks/{chunkId}": {
       "schema": "JobAttachmentChunk",
       "description": "Chunked base64 payload documents for offloaded job attachments"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "AppNotification",
+      "description": "Real-time notifications for @mentions, chat tags, job notes, and delegations synced across all devices"
     }
   }
 }

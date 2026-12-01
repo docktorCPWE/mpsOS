@@ -11,6 +11,7 @@ import { deleteFileFromJobInFirestore } from '../services/firebase';
 import { downloadFileFromUrl, createBlobUrlFromDataUrl, openFileInNewTab, processFileForAttachment, isCloudFileUrl } from '../utils/attachmentUtils';
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
 import { FileThumbnailPreview } from './FileThumbnailPreview';
+import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
 
 interface FileToDeleteInfo {
   type: 'task_attachment' | 'deliverable';
@@ -241,7 +242,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   const [mentionCursorPos, setMentionCursorPos] = useState<number | null>(null);
 
   const availableStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
-  const commentInputRef = useRef<HTMLInputElement>(null);
+  const commentInputRef = useRef<HTMLTextAreaElement>(null);
   const commentListEndRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to highlighted comment if opened from notification
@@ -1527,20 +1528,26 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     } else {
       setSelectedTaggedStaff(prev => [...prev, staff]);
       const shortName = staff.name.split(' ')[0];
-      if (!newCommentInput.includes(`@${shortName}`) && !newCommentInput.includes(`@${staff.name}`)) {
+      if (!newCommentInput.toLowerCase().includes(`@${staff.name.toLowerCase()}`) && !newCommentInput.toLowerCase().includes(`@${shortName.toLowerCase()}`)) {
         setNewCommentInput(prev => {
           const trimmed = prev.trim();
-          return trimmed ? `${trimmed} @${shortName} ` : `@${shortName} `;
+          return trimmed ? `${trimmed} @${staff.name} ` : `@${staff.name} `;
         });
       }
     }
   };
 
   // Handle comment input changes with inline @mention autocomplete detection
-  const handleCommentInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleCommentInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     const cursorPos = e.target.selectionStart || value.length;
     setNewCommentInput(value);
+
+    // Auto-resize job note textarea smoothly for multi-paragraph notes
+    e.target.style.height = 'auto';
+    const nextH = Math.min(Math.max(e.target.scrollHeight, 56), 190);
+    e.target.style.height = `${nextH}px`;
+    e.target.style.overflowY = e.target.scrollHeight > 190 ? 'auto' : 'hidden';
 
     // Look for @word pattern before current cursor
     const textBeforeCursor = value.slice(0, cursorPos);
@@ -1561,12 +1568,11 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     const textAfterCursor = newCommentInput.slice(cursorPos);
     const lastAtIdx = textBeforeCursor.lastIndexOf('@');
 
-    const shortName = staff.name.split(' ')[0];
     if (lastAtIdx !== -1) {
-      const updated = textBeforeCursor.slice(0, lastAtIdx) + `@${shortName} ` + textAfterCursor;
+      const updated = textBeforeCursor.slice(0, lastAtIdx) + `@${staff.name} ` + textAfterCursor;
       setNewCommentInput(updated);
     } else {
-      setNewCommentInput(prev => `${prev.trim()} @${shortName} `);
+      setNewCommentInput(prev => `${prev.trim()} @${staff.name} `);
     }
 
     if (!selectedTaggedStaff.some(s => s.id === staff.id)) {
@@ -1587,24 +1593,15 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     const senderName = currentStaff?.name || job.assigned_drafter.split(',')[0] || 'Drafter Studio';
     const commentText = newCommentInput.trim() || (commentAttachmentName ? `Attached file: ${commentAttachmentName}` : 'Attached image');
 
-    // 1. Gather all tagged staff (from selectedTaggedStaff AND @Name regex in text)
-    const taggedStaffList: StaffUser[] = [...selectedTaggedStaff];
-    
-    // Parse @Name tokens from comment text
-    const words = commentText.split(/\s+/);
-    words.forEach(w => {
-      if (w.startsWith('@')) {
-        const cleanName = w.replace(/^@/, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-        if (cleanName) {
-          const match = availableStaff.find(s => 
-            s.name.toLowerCase() === cleanName ||
-            s.name.toLowerCase().startsWith(cleanName) ||
-            s.name.split(' ')[0].toLowerCase() === cleanName
-          );
-          if (match && !taggedStaffList.some(s => s.id === match.id)) {
-            taggedStaffList.push(match);
-          }
-        }
+    // 1. Gather ALL tagged staff (from selectedTaggedStaff AND @Full Name / @FirstName tokens in text)
+    const taggedStaffList: StaffUser[] = extractMentionedStaff(
+      commentText,
+      availableStaff,
+      selectedTaggedStaff.map(s => s.name)
+    );
+    selectedTaggedStaff.forEach(s => {
+      if (!taggedStaffList.some(existing => existing.id === s.id)) {
+        taggedStaffList.push(s);
       }
     });
 
@@ -1699,6 +1696,9 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
     // Reset input state
     setNewCommentInput('');
+    if (commentInputRef.current) {
+      commentInputRef.current.style.height = '';
+    }
     setCommentAttachmentUrl('');
     setCommentAttachmentName('');
     setSelectedTaggedStaff([]);
@@ -2249,8 +2249,8 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 </div>
               )}
 
-              <div className="flex gap-2 items-center">
-                <label className="cursor-pointer p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg transition shrink-0" title="Attach Image or CAD snippet">
+              <div className="flex gap-2 items-end">
+                <label className="cursor-pointer p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg transition shrink-0" title="Attach Image or CAD snippet">
                   <Paperclip className="w-4 h-4" />
                   <input
                     type="file"
@@ -2260,14 +2260,21 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   />
                 </label>
 
-                <input
+                <textarea
                   ref={commentInputRef}
                   id="new-drafter-comment-input"
-                  type="text"
+                  rows={2}
+                  maxLength={2500}
                   value={newCommentInput}
                   onChange={handleCommentInputChange}
-                  placeholder="Add specific job note, CAD feedback, or type @ to tag Jason, Drew, Kyle, or another drafter..."
-                  className="flex-1 border border-slate-300 bg-white rounded-lg p-2.5 text-xs focus:bg-white focus:border-blue-500 focus:outline-hidden transition shadow-2xs"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleAddComment(e as unknown as React.FormEvent);
+                    }
+                  }}
+                  placeholder="Add specific job note, CAD feedback, or type @ to tag one or more drafters (Shift+Enter for new paragraph)..."
+                  className="flex-1 min-h-[56px] max-h-[190px] border border-slate-300 bg-white rounded-lg p-2.5 text-xs leading-relaxed focus:bg-white focus:border-blue-500 focus:outline-hidden transition shadow-2xs resize-none"
                 />
 
                 <button
@@ -4561,21 +4568,29 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   const isTimerLog = c.text.includes('⏱️ Drafting Session Completed') || c.text.includes('⏱️ Drafting Time Logged') || c.text.startsWith('⏱️');
                   const isHighlighted = highlightedCommentId === c.id;
 
-                  // Render text with highlighted @mentions
+                  // Render text with deterministic multi-drafter @mention highlights (supports full names & first names)
                   const renderTextWithMentions = (text: string) => {
-                    const parts = text.split(/(@[a-zA-Z0-9_]+)/g);
-                    return parts.map((part, idx) => {
-                      if (part.startsWith('@')) {
+                    const segments = splitTextWithStaffMentions(text, availableStaff);
+                    return segments.map((seg, idx) => {
+                      if (seg.type === 'mention' && seg.staff) {
+                        const isMe =
+                          currentStaff &&
+                          (seg.staff.id === currentStaff.id ||
+                            seg.staff.name.trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase());
                         return (
                           <span
                             key={idx}
-                            className="inline-flex items-center font-bold text-blue-700 bg-blue-100/90 border border-blue-200 px-1.5 py-0.5 rounded text-[11px] font-mono mx-0.5"
+                            className={`inline-flex items-center font-bold border px-1.5 py-0.5 rounded text-[11px] font-mono mx-0.5 ${
+                              isMe
+                                ? 'text-amber-900 bg-amber-100 border-amber-300 ring-1 ring-amber-300/60'
+                                : 'text-blue-700 bg-blue-100/90 border-blue-200'
+                            }`}
                           >
-                            {part}
+                            @{seg.staff.name}
                           </span>
                         );
                       }
-                      return part;
+                      return <React.Fragment key={idx}>{seg.text}</React.Fragment>;
                     });
                   };
 

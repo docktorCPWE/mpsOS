@@ -4,6 +4,7 @@ import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard } fr
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
 import { getStaffActiveWork, formatSecondsToHHMMSS, isStaffOnlineWithActivity } from '../utils/timeUtils';
+import { doesNotificationMatchStaff } from '../utils/mentionUtils';
 import { User as FirebaseUser } from 'firebase/auth';
 
 interface HeaderNavProps {
@@ -104,11 +105,8 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   );
   const waitingForKyleCount = tasksWaitingForKyle.length;
 
-  // Filter notifications for the current active staff user
-  const userNotifications = notifications.filter(
-    n => n.recipientName.toLowerCase().includes(currentStaff.name.toLowerCase()) ||
-         currentStaff.name.toLowerCase().includes(n.recipientName.toLowerCase())
-  );
+  // Filter notifications for the current active staff user (matches by email OR name)
+  const userNotifications = notifications.filter(n => doesNotificationMatchStaff(n, currentStaff));
   const unreadNotifications = userNotifications.filter(n => !n.read);
   const readNotifications = userNotifications.filter(n => n.read);
   const unreadCount = unreadNotifications.length;
@@ -156,7 +154,20 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
 
   const handleNotificationClick = (notif: AppNotification) => {
     onMarkNotificationRead(notif.id);
+    const isStudioChatNotif =
+      notif.id.startsWith('notif-chat-') ||
+      notif.id.startsWith('notif-reply-') ||
+      (notif.title || '').toLowerCase().includes('studio chat');
+
     const targetJob = jobs.find(j => (notif.jobId && j.id === notif.jobId) || (notif.jobNumber && j.job_number === notif.jobNumber));
+    if (isStudioChatNotif && !targetJob) {
+      if (!isChatOpen && onToggleChat) {
+        onToggleChat();
+      }
+      setShowNotifDropdown(false);
+      return;
+    }
+
     if (targetJob) {
       const targetTab = (notif.type === 'tag_mention' || notif.type === 'tag_reply' || notif.type === 'comment')
         ? 'comments'
@@ -164,6 +175,11 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
         ? 'deliverables'
         : 'overview';
       onSelectJob(targetJob, { initialTab: targetTab, highlightCommentId: notif.commentId });
+      setShowNotifDropdown(false);
+    } else if (onToggleChat) {
+      if (!isChatOpen) {
+        onToggleChat();
+      }
       setShowNotifDropdown(false);
     }
   };

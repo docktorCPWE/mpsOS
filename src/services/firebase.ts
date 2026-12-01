@@ -31,7 +31,7 @@ import {
   deleteField
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { Job, StaffUser, ChatMessage, GregDevTimeEntry, GregDevProjectCard, PayrollEntry, TimeCardShift } from '../types';
+import { Job, StaffUser, ChatMessage, GregDevTimeEntry, GregDevProjectCard, PayrollEntry, TimeCardShift, AppNotification } from '../types';
 import { isTestJob, isTestDelegatedTask, isTestDeliverable, isTestComment, STAFF_USERS, isStaffDeleted, removeDeletedStaffId, sanitizeAndReconcileTimeCards } from '../data/mockData';
 
 // Root owner accounts with master system privileges
@@ -2275,5 +2275,125 @@ export async function seedTimeCardsToFirestore(shifts: TimeCardShift[]): Promise
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 }
+
+// ----------------------------------------------------
+// REAL-TIME CROSS-DEVICE NOTIFICATIONS SYNCHRONIZATION
+// ----------------------------------------------------
+
+function sanitizeNotificationDocId(rawId: string): string {
+  const cleaned = String(rawId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_\-#]/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 120);
+  return cleaned || `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function subscribeToNotifications(
+  onUpdate: (notifications: AppNotification[]) => void
+): () => void {
+  const path = 'notifications';
+  try {
+    return onSnapshot(
+      collection(db, path),
+      (snapshot) => {
+        const loaded: AppNotification[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, any>;
+          const rawTs = data.timestamp;
+          const normalizedTs =
+            rawTs && typeof rawTs === 'object' && typeof rawTs.toDate === 'function'
+              ? rawTs.toDate().toISOString()
+              : typeof rawTs === 'string' && rawTs
+              ? rawTs
+              : new Date(0).toISOString();
+
+          loaded.push({
+            ...(data as AppNotification),
+            id: docSnap.id,
+            recipientName: typeof data.recipientName === 'string' ? data.recipientName : '',
+            recipientEmail: typeof data.recipientEmail === 'string' ? data.recipientEmail : '',
+            title: typeof data.title === 'string' ? data.title : 'Notification',
+            message: typeof data.message === 'string' ? data.message : '',
+            timestamp: normalizedTs,
+            read: Boolean(data.read),
+            type: (data.type as AppNotification['type']) || 'comment'
+          });
+        });
+
+        loaded.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+        onUpdate(loaded);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+    return () => {};
+  }
+}
+
+export async function saveNotificationsToFirestore(notifs: AppNotification[]): Promise<void> {
+  if (!db || !notifs || notifs.length === 0) return;
+  const path = 'notifications';
+  try {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < notifs.length; i += CHUNK_SIZE) {
+      const chunk = notifs.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const notif of chunk) {
+        const safeId = sanitizeNotificationDocId(notif.id);
+        const sanitized = JSON.parse(JSON.stringify({ ...notif, id: safeId }));
+        batch.set(doc(db, 'notifications', safeId), sanitized, { merge: true });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateNotificationsReadInFirestore(
+  notificationIds: string[],
+  read: boolean
+): Promise<void> {
+  if (!db || !notificationIds || notificationIds.length === 0) return;
+  const path = 'notifications';
+  try {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < notificationIds.length; i += CHUNK_SIZE) {
+      const chunk = notificationIds.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        if (!id) continue;
+        batch.set(doc(db, 'notifications', sanitizeNotificationDocId(id)), { read }, { merge: true });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('[Firestore] Update notification read notice:', err);
+  }
+}
+
+export async function deleteNotificationsFromFirestore(notificationIds: string[]): Promise<void> {
+  if (!db || !notificationIds || notificationIds.length === 0) return;
+  const path = 'notifications';
+  try {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < notificationIds.length; i += CHUNK_SIZE) {
+      const chunk = notificationIds.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        if (!id) continue;
+        batch.delete(doc(db, 'notifications', sanitizeNotificationDocId(id)));
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('[Firestore] Delete notifications notice:', err);
+  }
+}
+
 
 
