@@ -1230,20 +1230,7 @@ export async function updateStaffPresenceInFirestore(
 }
 
 export async function purgeRemovedMockStaff(): Promise<void> {
-  // Purge ONLY deprecated mock placeholder staff documents (staff-aaron, staff-james, staff-james-barnett)
-  // that have never authenticated. NEVER delete real accounts by email!
-  try {
-    const legacyIds = ['staff-aaron', 'staff-james', 'staff-james-barnett'];
-    for (const legacyId of legacyIds) {
-      const snap = await getDoc(doc(db, 'staff', legacyId)).catch(() => null);
-      if (snap && snap.exists() && !snap.data()?.lastLoginAt) {
-        await deleteDoc(doc(db, 'staff', legacyId)).catch(() => {});
-        console.log(`[Firestore] Purged obsolete mock staff doc: ${legacyId}`);
-      }
-    }
-  } catch (err) {
-    console.warn('[Firestore] Notice during mock staff purge:', err);
-  }
+  // No-op: never auto-delete staff documents from Firestore (prevents accidentally removing real drafters like James or Aaron).
 }
 
 // ----------------------------------------------------
@@ -1413,19 +1400,9 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
       }
     }
 
-    // 2. Preserve and verify real staff users (core + all real authenticated accounts)
+    // 2. Preserve and verify real staff users (core + all real accounts, plus auto-recover any
+    // previously purged real drafter like James or Aaron whose real activity exists in Firestore)
     try {
-      // Purge ONLY obsolete legacy placeholder docs (staff-aaron, staff-james, staff-james-barnett)
-      // that have never authenticated. NEVER delete real accounts by email!
-      const legacyIds = ['staff-aaron', 'staff-james', 'staff-james-barnett'];
-      for (const legacyId of legacyIds) {
-        const snap = await getDoc(doc(db, 'staff', legacyId)).catch(() => null);
-        if (snap && snap.exists() && !snap.data()?.lastLoginAt) {
-          await deleteDoc(doc(db, 'staff', legacyId)).catch(() => {});
-          console.log(`[Firestore] Purged obsolete mock staff doc: ${legacyId}`);
-        }
-      }
-
       // Ensure valid active core staff exist in Firestore if needed
       for (const core of STAFF_USERS) {
         if (isStaffDeleted(core)) continue;
@@ -1433,6 +1410,160 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
         const snap = await getDoc(staffRef).catch(() => null);
         if (!snap || !snap.exists()) {
           await setDoc(staffRef, core, { merge: true }).catch(() => {});
+        }
+      }
+
+      // Recover James (or Aaron) ONLY if their staff doc was previously wiped by the legacy purge
+      // AND they have real activity in time_cards, jobs (delegations/assignments/time_logs), or discussions.
+      const existingStaffSnap = await getDocs(collection(db, 'staff')).catch(() => null);
+      if (existingStaffSnap) {
+        const existingDocs = existingStaffSnap.docs.map(d => ({ ...(d.data() as StaffUser), id: d.id }));
+        const recoveryTargets = ['james', 'aaron'];
+        const missingTargets = recoveryTargets.filter(targetFirst =>
+          !existingDocs.some(s => {
+            const sName = (s.name || '').toLowerCase().trim();
+            const sId = (s.id || '').toLowerCase().trim();
+            const sEmail = (s.email || '').toLowerCase().trim();
+            return (
+              sName === targetFirst ||
+              sName.startsWith(`${targetFirst} `) ||
+              sId === `staff-${targetFirst}` ||
+              sId.startsWith(`staff-${targetFirst}-`) ||
+              sEmail.startsWith(`${targetFirst}@`)
+            );
+          })
+        );
+
+        if (missingTargets.length > 0) {
+          const [timeCardsSnap, jobsActivitySnap, chatActivitySnap] = await Promise.all([
+            getDocs(collection(db, 'time_cards')).catch(() => null),
+            getDocs(collection(db, 'jobs')).catch(() => null),
+            getDocs(collection(db, 'discussions')).catch(() => null)
+          ]);
+
+          for (const targetFirst of missingTargets) {
+            let recoveredId = '';
+            let recoveredName = '';
+            let recoveredEmail = '';
+            let recoveredRate = 75;
+            let foundActivity = false;
+
+            const isMatchingPerson = (rawName?: string, rawId?: string) => {
+              const n = (rawName || '').toLowerCase().trim();
+              const id = (rawId || '').toLowerCase().trim();
+              return (
+                n === targetFirst ||
+                n.startsWith(`${targetFirst} `) ||
+                id === `staff-${targetFirst}` ||
+                id.startsWith(`staff-${targetFirst}-`)
+              );
+            };
+
+            const adoptBetterName = (candidate?: string) => {
+              const clean = (candidate || '').trim();
+              if (!clean) return;
+              if (!recoveredName || clean.length > recoveredName.length) {
+                recoveredName = clean;
+              }
+            };
+
+            const adoptValidId = (candidate?: string) => {
+              const clean = (candidate || '').trim();
+              if (!clean) return;
+              if (/^[a-zA-Z0-9_\-#]+$/.test(clean) && clean.length <= 120) {
+                if (!recoveredId || clean.startsWith('staff-')) {
+                  recoveredId = clean;
+                }
+              }
+            };
+
+            if (timeCardsSnap) {
+              timeCardsSnap.forEach(d => {
+                const shift = d.data() as Record<string, any>;
+                if (isMatchingPerson(shift.staffName, shift.staffId)) {
+                  foundActivity = true;
+                  adoptBetterName(shift.staffName);
+                  adoptValidId(shift.staffId);
+                  if (typeof shift.hourlyRate === 'number' && shift.hourlyRate > 0) {
+                    recoveredRate = shift.hourlyRate;
+                  }
+                }
+              });
+            }
+
+            if (jobsActivitySnap) {
+              jobsActivitySnap.forEach(d => {
+                const job = d.data() as Job;
+                if (isTestJob(job) || explicitTestIds.includes(d.id)) return;
+
+                if (job.assigned_drafter) {
+                  job.assigned_drafter.split(',').forEach(part => {
+                    if (isMatchingPerson(part)) {
+                      foundActivity = true;
+                      adoptBetterName(part);
+                    }
+                  });
+                }
+
+                (job.delegated_tasks || []).forEach(t => {
+                  if (isTestDelegatedTask(t)) return;
+                  if (isMatchingPerson(t.assignedTo)) {
+                    foundActivity = true;
+                    adoptBetterName(t.assignedTo);
+                    if (t.assignedToEmail && t.assignedToEmail.includes('@') && !recoveredEmail) {
+                      recoveredEmail = t.assignedToEmail.trim().toLowerCase();
+                    }
+                  }
+                });
+
+                (job.time_logs || []).forEach(tl => {
+                  if (isMatchingPerson(tl.drafterName)) {
+                    foundActivity = true;
+                    adoptBetterName(tl.drafterName);
+                  }
+                });
+              });
+            }
+
+            if (chatActivitySnap) {
+              chatActivitySnap.forEach(d => {
+                const msg = d.data() as Record<string, any>;
+                if (isMatchingPerson(msg.senderName, msg.senderId)) {
+                  foundActivity = true;
+                  adoptBetterName(msg.senderName);
+                  adoptValidId(msg.senderId);
+                }
+              });
+            }
+
+            if (foundActivity) {
+              const displayCap = targetFirst.charAt(0).toUpperCase() + targetFirst.slice(1);
+              const finalName = recoveredName || displayCap;
+              const finalId = recoveredId || `staff-${targetFirst}`;
+              const restoredProfile: StaffUser = {
+                id: finalId,
+                name: finalName,
+                email: recoveredEmail || '',
+                title: 'Architectural Drafter',
+                role: 'drafter',
+                department: 'Drafting',
+                hourlyRate: recoveredRate,
+                status: 'active',
+                joinedDate: new Date().toISOString().split('T')[0],
+                canAccessFinancials: false,
+                canDelegate: false,
+                canViewAllProjects: false,
+                canManageStaff: false,
+                canManageInvoices: false,
+                canEditJobPhases: false,
+                canManageRoadblocks: false,
+                canAccessPayroll: false
+              };
+              removeDeletedStaffId({ id: finalId, email: restoredProfile.email });
+              await setDoc(doc(db, 'staff', finalId), restoredProfile, { merge: true }).catch(() => {});
+              console.log(`[Firestore] Auto-recovered staff profile from activity records: ${finalName} (${finalId})`);
+            }
+          }
         }
       }
     } catch (err) {
@@ -1844,6 +1975,7 @@ export async function syncAuthToStaffUser(
       let emailMatch: StaffUser | undefined;
       let directIdMatch: StaffUser | undefined;
       let roleFallbackMatch: StaffUser | undefined;
+      let unlinkedNameMatch: StaffUser | undefined;
 
       staffSnap.forEach((d) => {
         const s = { ...(d.data() as StaffUser), id: d.id };
@@ -1872,9 +2004,17 @@ export async function syncAuthToStaffUser(
             roleFallbackMatch = s;
           }
         }
+        // Safely link an unlinked/recovered staff profile whose email is empty when name matches closely
+        if (!unlinkedNameMatch && !s.authUid && !sEmail && userName && sName) {
+          const sFirst = sName.split(/\s+/)[0];
+          const uFirst = userName.split(/\s+/)[0];
+          if (sName === userName || (sFirst.length >= 3 && sFirst === uFirst && (sName === sFirst || userName === uFirst))) {
+            unlinkedNameMatch = s;
+          }
+        }
       });
 
-      matched = uidMatch || emailMatch || directIdMatch || roleFallbackMatch;
+      matched = uidMatch || emailMatch || directIdMatch || roleFallbackMatch || unlinkedNameMatch;
       checkedFirestore = true;
     } catch (err) {
       console.warn('[Firestore] Error looking up staff for auth user:', err);

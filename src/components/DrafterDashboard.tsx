@@ -44,6 +44,7 @@ interface DrafterDashboardProps {
   onOpenDevReviewModal?: () => void;
   onAddJobNote?: (jobId: string, text: string, timestamp?: string) => void;
   isInspectingOtherAccount?: boolean;
+  authenticatedStaff?: StaffUser | null;
 }
 
 const PHASES: JobPhase[] = [
@@ -83,6 +84,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   onOpenDevReviewModal,
   onAddJobNote,
   isInspectingOtherAccount = false,
+  authenticatedStaff = null,
 }) => {
   const effectiveStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const canDelete = canUserDeleteDelegatedItem(currentStaff);
@@ -166,8 +168,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   // Authorization for team workload matrix: Greg, Kyle, Jason, Drew, Ethan, and delegated leads
   const canViewWorkloadMatrix = Boolean(
     currentStaff?.canDelegate || 
+    authenticatedStaff?.canDelegate ||
     isAllCardsAuthorized || 
     canViewTeamProfiles(currentStaff) ||
+    canViewTeamProfiles(authenticatedStaff) ||
     currentStaff?.canAccessFinancials || 
     currentStaff?.name.toLowerCase().includes('drew') ||
     currentStaff?.name.toLowerCase().includes('jason') ||
@@ -348,8 +352,8 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
     }
   }, [currentStaff.id, currentStaff.name, isAllCardsAuthorized, isInspectingOtherAccount]);
 
-  const canAccessFinancials = currentStaff.canAccessFinancials;
-  const canDelegate = currentStaff.canDelegate;
+  const canAccessFinancials = Boolean(currentStaff.canAccessFinancials || authenticatedStaff?.canAccessFinancials);
+  const canDelegate = Boolean(currentStaff.canDelegate || authenticatedStaff?.canDelegate);
   const canMarkProjectCompleted = Boolean(
     currentStaff &&
     (currentStaff.name.toLowerCase().includes('kyle') || currentStaff.name.toLowerCase().includes('jason'))

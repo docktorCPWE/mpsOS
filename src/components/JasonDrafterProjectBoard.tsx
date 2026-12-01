@@ -114,15 +114,36 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
 
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
 
-  // Filter staff list to drafter & project lead personnel, PLUS Greg Hyatt (lead dev & owner)
-  const drafterStaffList = effectiveStaffList.filter(
-    s => s.role === 'drafter' || 
-         s.role === 'drafter_lead' || 
-         s.name.toLowerCase().includes('kyle') || 
-         s.name.toLowerCase().includes('jason') ||
-         isUserGregHyatt(s) ||
-         s.name.toLowerCase().includes('greg')
-  );
+  // Include all active drafters, leads, operations/drafting staff, plus any staff with jobs/delegations/time logs (never drop a team member due to role edits)
+  const drafterStaffList = effectiveStaffList.filter(s => {
+    if (s.status === 'inactive') return false;
+    const lowerName = (s.name || '').toLowerCase();
+    const lowerTitle = (s.title || '').toLowerCase();
+    const lowerDept = (s.department || '').toLowerCase();
+    return (
+      s.role === 'drafter' ||
+      s.role === 'drafter_lead' ||
+      lowerDept.includes('draft') ||
+      lowerDept.includes('architect') ||
+      lowerDept.includes('engineer') ||
+      lowerTitle.includes('draft') ||
+      lowerTitle.includes('cad') ||
+      lowerTitle.includes('architect') ||
+      lowerTitle.includes('design') ||
+      lowerName.includes('kyle') ||
+      lowerName.includes('jason') ||
+      lowerName.includes('greg') ||
+      isUserGregHyatt(s) ||
+      jobs.some(j =>
+        (j.assigned_drafter || '').toLowerCase().includes(lowerName) ||
+        (j.delegated_tasks || []).some(t =>
+          (t.assignedTo || '').toLowerCase().includes(lowerName) ||
+          (Boolean(s.email) && Boolean(t.assignedToEmail) && t.assignedToEmail!.toLowerCase().trim() === s.email.toLowerCase().trim())
+        ) ||
+        (j.time_logs || []).some(tl => (tl.drafterName || '').toLowerCase().includes(lowerName))
+      )
+    );
+  });
 
   // Guarantee Greg Hyatt is present if not already in effectiveStaffList
   const gregFromStaff = effectiveStaffList.find(s => isUserGregHyatt(s) || s.name.toLowerCase().includes('greg'));
@@ -165,13 +186,12 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
     });
   };
 
-  // Find additional unique drafters named in jobs that are not already in staff list
+  // Find additional unique drafters named in jobs (lead assignments or delegated tasks) that are not already in staff list
   const uniqueAdditionalNames: string[] = Array.from(
-    new Set<string>(
-      jobs
-        .map(j => j.assigned_drafter.split(',')[0].trim())
-        .filter(name => Boolean(name) && !isRepresentedInStaff(name))
-    )
+    new Set<string>([
+      ...jobs.map(j => (j.assigned_drafter || '').split(',')[0].trim()),
+      ...jobs.flatMap(j => (j.delegated_tasks || []).map(t => (t.assignedTo || '').trim()))
+    ].filter(name => Boolean(name) && !isRepresentedInStaff(name)))
   );
 
   // Build canonical, strictly unique drafters list using a Map
@@ -261,7 +281,8 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
     const delegatedProjectsWithTasks: { job: Job; tasks: any[] }[] = [];
     activeJobs.forEach(j => {
       const matchingTasks = (j.delegated_tasks || []).filter(t => 
-        matchesThisDrafter(t.assignedTo)
+        matchesThisDrafter(t.assignedTo) ||
+        (Boolean(drafter.email) && Boolean(t.assignedToEmail) && t.assignedToEmail!.toLowerCase().trim() === drafter.email.toLowerCase().trim())
       );
       if (matchingTasks.length > 0) {
         delegatedProjectsWithTasks.push({ job: j, tasks: matchingTasks });

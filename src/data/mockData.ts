@@ -1382,30 +1382,33 @@ export function saveStoredDelegatedLayout(staffId: string | undefined, layout: D
 
 export const DELETED_STAFF_STORAGE_KEY = 'my_plan_store_os_deleted_staff_ids_v2';
 
-// Strictly exclude ONLY legacy hardcoded mock placeholder IDs that have never logged in,
-// NEVER block real authenticated accounts or emails from re-creating their profiles.
-export const PERMANENTLY_EXCLUDED_STAFF_IDS = new Set([
+// Legacy exclusion sets kept empty so real team members (e.g. James, Aaron) are never hidden or purged.
+export const PERMANENTLY_EXCLUDED_STAFF_IDS = new Set<string>([]);
+
+export const PERMANENTLY_EXCLUDED_STAFF_EMAILS = new Set<string>([]);
+
+const LEGACY_REINSTATED_STAFF_IDS = new Set<string>([
   'staff-aaron',
   'staff-james',
   'staff-james-barnett'
 ]);
 
-export const PERMANENTLY_EXCLUDED_STAFF_EMAILS = new Set<string>([]);
-
-export function isLegacyMockStaffDoc(staff?: { id?: string; lastLoginAt?: string } | null): boolean {
-  if (!staff?.id) return false;
-  const id = staff.id.toLowerCase().trim();
-  return PERMANENTLY_EXCLUDED_STAFF_IDS.has(id) && !staff.lastLoginAt;
+export function isLegacyMockStaffDoc(_staff?: { id?: string; lastLoginAt?: string } | null): boolean {
+  return false;
 }
 
 export function getDeletedStaffIds(): string[] {
   try {
     const raw = localStorage.getItem(DELETED_STAFF_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
-    const set = new Set<string>([...PERMANENTLY_EXCLUDED_STAFF_IDS, ...(Array.isArray(parsed) ? parsed : [])]);
-    return Array.from(set);
+    const list = Array.isArray(parsed) ? parsed : [];
+    const cleaned = list.filter((item: string) => !LEGACY_REINSTATED_STAFF_IDS.has(String(item || '').toLowerCase().trim()));
+    if (cleaned.length !== list.length) {
+      localStorage.setItem(DELETED_STAFF_STORAGE_KEY, JSON.stringify(cleaned));
+    }
+    return Array.from(new Set<string>(cleaned));
   } catch {
-    return Array.from(PERMANENTLY_EXCLUDED_STAFF_IDS);
+    return [];
   }
 }
 
@@ -2001,27 +2004,8 @@ export function sanitizeAndReconcileTimeCards(shifts: TimeCardShift[], nowMs: nu
   const todayStr = getLocalDateString(new Date(nowMs));
   let wasReconciled = false;
 
-  // 0. Remove only legacy mock shifts (never real authenticated drafter shifts by name)
-  const isDummyShift = (s: TimeCardShift) => {
-    const id = (s.id || '').toLowerCase();
-    const staffId = (s.staffId || '').toLowerCase();
-    return staffId === 'staff-aaron' ||
-           staffId === 'staff-james' ||
-           staffId === 'staff-james-barnett' ||
-           id.startsWith('shift-aaron-') ||
-           id.startsWith('shift-james-') ||
-           id.startsWith('shift-staff-james-barnett-');
-  };
-
-  const nonDummyShifts = shifts.filter(s => {
-    if (isDummyShift(s)) {
-      wasReconciled = true;
-      return false;
-    }
-    return true;
-  });
-
-  const reconciled = nonDummyShifts.map(shift => {
+  // Preserve all real employee shifts (never drop shifts for James, Aaron, or any active drafter)
+  const reconciled = shifts.map(shift => {
     // 1. Repair previously auto-closed shift for Greg Hyatt (clock-in ~6:27 AM, actual clock out 3:10 PM)
     if (
       (shift.staffId === 'staff-greg' || (shift.staffName && shift.staffName.toLowerCase().includes('greg'))) &&

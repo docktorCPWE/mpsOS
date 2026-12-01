@@ -9,6 +9,7 @@ interface DelegateWorkModalProps {
   onClose: () => void;
   job: Job;
   currentStaff: StaffUser;
+  authenticatedStaff?: StaffUser | null;
   staffList?: StaffUser[];
   onDelegateTask: (task: DelegatedWorkItem, notifyDrafter: boolean) => void;
 }
@@ -53,9 +54,11 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
   onClose,
   job,
   currentStaff,
+  authenticatedStaff = null,
   staffList,
   onDelegateTask,
 }) => {
+  const delegatorStaff = authenticatedStaff && authenticatedStaff.canDelegate ? authenticatedStaff : currentStaff;
   const availableStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
 
   // Categorize staff: Drafters & CAD Specialists vs Management & Operations
@@ -80,9 +83,12 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
     return staff.name.trim().toLowerCase() === other.name.trim().toLowerCase();
   };
 
-  // Determine initial drafter assignment (preferring a drafter other than the delegator when delegating from one's own job)
+  // Determine initial drafter assignment (preferring the inspected drafter or another drafter when delegating from one's own job)
   const getInitialDrafter = () => {
-    const otherDrafters = drafters.filter(s => !isSameStaffMember(s, currentStaff));
+    if (authenticatedStaff && currentStaff.id !== authenticatedStaff.id) {
+      return currentStaff.name;
+    }
+    const otherDrafters = drafters.filter(s => !isSameStaffMember(s, delegatorStaff));
 
     if (job?.assigned_drafter) {
       const assignedLower = job.assigned_drafter.toLowerCase();
@@ -92,7 +98,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
           assignedLower.includes(s.name.toLowerCase()) ||
           s.name.toLowerCase().includes(assignedLower)
         );
-      if (match && !isSameStaffMember(match, currentStaff)) {
+      if (match && !isSameStaffMember(match, delegatorStaff)) {
         return match.name;
       }
       // If the job's lead drafter is the delegator themselves (e.g., Kyle delegating his own job),
@@ -337,7 +343,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
         type: a.type,
         url: a.url,
         uploadedAt: a.uploadedAt || new Date().toISOString(),
-        uploadedBy: a.uploadedBy || currentStaff.name
+        uploadedBy: a.uploadedBy || delegatorStaff.name
       }));
 
     const newTask: DelegatedWorkItem = {
@@ -350,7 +356,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
       priority,
       assignedTo: assignedTo.trim(),
       assignedToEmail: assignedStaff?.email || `${assignedTo.trim().toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
-      delegatedBy: currentStaff.name,
+      delegatedBy: delegatorStaff.name,
       delegatedAt: delegatedDate ? new Date(delegatedDate + 'T12:00:00').toISOString() : new Date().toISOString(),
       dueDate,
       neededWorkDescription: neededWorkDescription.trim() || undefined,
@@ -381,7 +387,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                {job.customer_name} • Delegator: <strong className="text-blue-300">{currentStaff.name}</strong> ({currentStaff.title})
+                {job.customer_name} • Delegator: <strong className="text-blue-300">{delegatorStaff.name}</strong> ({delegatorStaff.title})
               </p>
             </div>
           </div>

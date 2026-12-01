@@ -5155,6 +5155,7 @@ export default function App() {
               onOpenDevReviewModal={() => setIsDevReviewModalOpen(true)}
               onAddJobNote={handleAddJobNote}
               isInspectingOtherAccount={Boolean(authenticatedStaff && currentStaff.id !== authenticatedStaff.id)}
+              authenticatedStaff={authenticatedStaff}
             />
           ) : userRole === 'admin' ? (
             <AdminBillingDashboard
@@ -5207,8 +5208,8 @@ export default function App() {
           onTriggerEmail={(email) => setEmailModalData(email)}
           onStartTimer={handleStartTimer}
           onStopTimer={handleStopTimer}
-          canAccessFinancials={currentStaff.canAccessFinancials}
-          canDelegate={currentStaff.canDelegate}
+          canAccessFinancials={Boolean(currentStaff.canAccessFinancials || authenticatedStaff?.canAccessFinancials)}
+          canDelegate={Boolean(currentStaff.canDelegate || authenticatedStaff?.canDelegate)}
           onOpenDelegateModal={(job) => setJobToDelegate(job)}
           onOpenCompleteTaskModal={(task, job) => setTaskToComplete({ task, job })}
           onUpdateTaskStatus={handleUpdateTaskStatus}
@@ -5250,6 +5251,7 @@ export default function App() {
           onClose={() => setJobToDelegate(null)}
           job={jobToDelegate}
           currentStaff={currentStaff}
+          authenticatedStaff={authenticatedStaff}
           staffList={staffList}
           onDelegateTask={handleDelegateTask}
         />

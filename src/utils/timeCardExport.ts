@@ -14,11 +14,17 @@ export function isShiftForStaff(shift: TimeCardShift, staff?: StaffUser | null):
   if (shift.staffId && staff.id && shift.staffId === staff.id) return true;
   const shiftName = (shift.staffName || '').trim().toLowerCase();
   const staffName = (staff.name || '').trim().toLowerCase();
-  if (shiftName && staffName && shiftName === staffName) return true;
-  // Handle shorthand first-name legacy records like "Kyle" -> "Kyle Edmonson"
-  if (shiftName && staffName) {
-    const staffFirst = staffName.split(' ')[0];
-    if (shiftName === staffFirst && staffFirst.length >= 3) return true;
+  if (!shiftName || !staffName) return false;
+  if (shiftName === staffName) return true;
+  // Handle shorthand first-name records in either direction (e.g. "James" <-> "James Smith")
+  // while never colliding two different people who both have different last names.
+  const shiftParts = shiftName.split(/\s+/).filter(Boolean);
+  const staffParts = staffName.split(/\s+/).filter(Boolean);
+  if (shiftParts.length === 1 && staffParts.length >= 1 && shiftParts[0].length >= 3 && shiftParts[0] === staffParts[0]) {
+    return true;
+  }
+  if (staffParts.length === 1 && shiftParts.length >= 1 && staffParts[0].length >= 3 && staffParts[0] === shiftParts[0]) {
+    return true;
   }
   return false;
 }
