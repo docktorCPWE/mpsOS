@@ -178,6 +178,7 @@ export default function App() {
   }>>({});
   const pendingJobTaskMutationRef = useRef<Record<string, Record<string, { atMs: number; task: DelegatedWorkItem; retryAttempted?: boolean }>>>({});
   const pendingJobCommentMutationRef = useRef<Record<string, Record<string, { atMs: number; comment: JobComment; retryAttempted?: boolean }>>>({});
+  const pendingJobDeliverableMutationRef = useRef<Record<string, Record<string, { atMs: number; deliverable: DeliverableFile; retryAttempted?: boolean }>>>({});
   const pendingChatSendRef = useRef<Record<string, { atMs: number; message: ChatMessage; retryCount: number; lastRetryAtMs: number; failed?: boolean }>>({});
   const pendingChatDeleteRef = useRef<Record<string, number>>({});
   const pendingChatHideRef = useRef<Record<string, { atMs: number; staffId: string }>>({});
@@ -515,6 +516,12 @@ export default function App() {
               const cloudTask = idx >= 0 ? existingTasks[idx] : undefined;
               const expected = entry.task;
 
+              const expectedAttachments = expected.attachments || [];
+              const cloudAttachments = cloudTask?.attachments || [];
+              const cloudHasAllExpectedAttachments = expectedAttachments.every(expAtt =>
+                cloudAttachments.some(cAtt => cAtt.id === expAtt.id && (!expAtt.url || Boolean(cAtt.url)))
+              );
+
               const cloudMatchesTask = Boolean(
                 cloudTask &&
                 cloudTask.status === expected.status &&
@@ -522,10 +529,11 @@ export default function App() {
                 Boolean(cloudTask.isReviewed) === Boolean(expected.isReviewed) &&
                 Boolean(cloudTask.revisionRequested) === Boolean(expected.revisionRequested) &&
                 (cloudTask.assignedTo || '') === (expected.assignedTo || '') &&
-                (cloudTask.completionNotes || '') === (expected.completionNotes || '')
+                (cloudTask.completionNotes || '') === (expected.completionNotes || '') &&
+                cloudHasAllExpectedAttachments
               );
 
-              if (cloudMatchesTask || now - entry.atMs > 60000) {
+              if (cloudMatchesTask || now - entry.atMs > 120000) {
                 delete pendingTasksForJob[taskId];
               } else {
                 if (idx >= 0) {
@@ -566,7 +574,7 @@ export default function App() {
               const entry = pendingCommentsForJob[commentId];
               if (!entry) continue;
               const existsInCloud = existingComments.some(c => c.id === commentId);
-              if (existsInCloud || now - entry.atMs > 60000) {
+              if (existsInCloud || now - entry.atMs > 120000) {
                 delete pendingCommentsForJob[commentId];
               } else {
                 existingComments.push(entry.comment);
@@ -589,6 +597,50 @@ export default function App() {
               protectedJob = {
                 ...protectedJob,
                 comments: existingComments
+              };
+            }
+          }
+        }
+
+        // 4. Protect in-flight job deliverables so newly uploaded DWG/PDF sheets are NEVER dropped by stale snapshots
+        const pendingDeliverablesForJob = pendingJobDeliverableMutationRef.current[job.id];
+        if (pendingDeliverablesForJob) {
+          const pendingDelIds = Object.keys(pendingDeliverablesForJob);
+          if (pendingDelIds.length > 0) {
+            const existingDeliverables = [...(protectedJob.deliverables || [])];
+            let didMergeDeliverable = false;
+
+            for (const delId of pendingDelIds) {
+              const entry = pendingDeliverablesForJob[delId];
+              if (!entry) continue;
+              const existsInCloud = existingDeliverables.some(
+                d => d.id === delId && (!entry.deliverable.fileUrl || Boolean(d.fileUrl))
+              );
+              if (existsInCloud || now - entry.atMs > 120000) {
+                delete pendingDeliverablesForJob[delId];
+              } else {
+                const existingIdx = existingDeliverables.findIndex(d => d.id === delId);
+                if (existingIdx >= 0) {
+                  existingDeliverables[existingIdx] = entry.deliverable;
+                } else {
+                  existingDeliverables.unshift(entry.deliverable);
+                }
+                didMergeDeliverable = true;
+                if (now - entry.atMs > 4000 && !entry.retryAttempted) {
+                  entry.retryAttempted = true;
+                  shouldRetryProtectedJobSave = true;
+                }
+              }
+            }
+
+            if (Object.keys(pendingDeliverablesForJob).length === 0) {
+              delete pendingJobDeliverableMutationRef.current[job.id];
+            }
+
+            if (didMergeDeliverable) {
+              protectedJob = {
+                ...protectedJob,
+                deliverables: existingDeliverables
               };
             }
           }
@@ -1382,8 +1434,19 @@ export default function App() {
     };
   };
 
+  // Record an in-flight deliverable sheet so out-of-order Firestore snapshots cannot overwrite it
+  const recordPendingDeliverableMutation = (jobId: string, deliverable: DeliverableFile) => {
+    if (!pendingJobDeliverableMutationRef.current[jobId]) {
+      pendingJobDeliverableMutationRef.current[jobId] = {};
+    }
+    pendingJobDeliverableMutationRef.current[jobId][deliverable.id] = {
+      atMs: Date.now(),
+      deliverable
+    };
+  };
+
   // Safe direct job update handler (used by JobDetailModal & AdminBillingDashboard) that registers
-  // in-flight task/comment/timer mutation guards automatically before syncing to Firestore
+  // in-flight task/comment/deliverable/timer mutation guards automatically before syncing to Firestore
   const handleDirectJobUpdate = (updatedJob: Job) => {
     const prevJob = jobsRef.current.find(j => j.id === updatedJob.id);
     let safeJob = updatedJob;
@@ -1400,7 +1463,8 @@ export default function App() {
           (oldTask.completedAt || '') !== (nextTask.completedAt || '') ||
           Boolean(oldTask.isReviewed) !== Boolean(nextTask.isReviewed) ||
           Boolean(oldTask.revisionRequested) !== Boolean(nextTask.revisionRequested) ||
-          (oldTask.completionNotes || '') !== (nextTask.completionNotes || '')
+          (oldTask.completionNotes || '') !== (nextTask.completionNotes || '') ||
+          (oldTask.attachments?.length || 0) !== (nextTask.attachments?.length || 0)
         ) {
           recordPendingTaskMutation(safeJob.id, nextTask);
         }
@@ -1411,6 +1475,14 @@ export default function App() {
       for (const nextComment of safeJob.comments || []) {
         if (!prevCommentIds.has(nextComment.id)) {
           recordPendingCommentMutation(safeJob.id, nextComment);
+        }
+      }
+
+      // Guard any newly added deliverables against stale snapshots
+      const prevDeliverableIds = new Set((prevJob.deliverables || []).map(d => d.id));
+      for (const nextDeliverable of safeJob.deliverables || []) {
+        if (!prevDeliverableIds.has(nextDeliverable.id)) {
+          recordPendingDeliverableMutation(safeJob.id, nextDeliverable);
         }
       }
 
@@ -4049,13 +4121,15 @@ export default function App() {
 
   // 9. Handle Comprehensive Task Completion Submission (Modal with Notes, Files, Time Log, and Notification)
   const handleCompleteTask = async (payload: CompleteTaskPayload): Promise<boolean> => {
-    // Resilient job discovery from live jobsRef (never stale React closure!)
+    // Resilient job discovery from live jobsRef (ALWAYS match by exact taskId FIRST so another job can never shadow it!)
     const currentJobs = jobsRef.current;
-    const targetJob = currentJobs.find(j =>
-      (j.delegated_tasks && j.delegated_tasks.some(t => String(t.id).trim() === String(payload.taskId).trim())) ||
-      (payload.jobId && isTargetJob(j, payload.jobId)) ||
-      (payload.jobId && j.id === payload.jobId)
-    );
+    const cleanTaskId = String(payload.taskId || '').trim();
+    const targetJob =
+      currentJobs.find(j =>
+        Array.isArray(j.delegated_tasks) &&
+        j.delegated_tasks.some(t => String(t.id).trim() === cleanTaskId)
+      ) ||
+      currentJobs.find(j => Boolean(payload.jobId && (j.id === payload.jobId || isTargetJob(j, payload.jobId))));
 
     if (!targetJob) {
       console.warn('handleCompleteTask: Target job not found for payload', payload);
@@ -4135,10 +4209,16 @@ export default function App() {
             recordPendingTaskMutation(j.id, completedTaskRecord);
           }
 
-          // If user wants deliverables added to project sheet gallery
+          // If user wants deliverables added to project sheet gallery, guard each new sheet against stale snapshots
           const updatedDeliverables = payload.addToJobDeliverables && payload.deliverableSheets.length > 0
             ? [...payload.deliverableSheets, ...(j.deliverables || [])]
             : (j.deliverables || []);
+
+          if (payload.addToJobDeliverables && payload.deliverableSheets.length > 0) {
+            for (const delSheet of payload.deliverableSheets) {
+              recordPendingDeliverableMutation(j.id, delSheet);
+            }
+          }
 
           // If user logged time spent during completion or had active timer running
           const effectiveCompRate = j.hourly_rate || 85;
@@ -4253,11 +4333,12 @@ export default function App() {
     const newNotifs: AppNotification[] = [];
 
     // 1. Send Notification to delegator (Kyle / Jason / Greg)
+    const activeRoster = staffListRef.current.length > 0 ? staffListRef.current : STAFF_USERS;
     if (payload.notifyDelegator && payload.delegatorName) {
-      const delegatorStaff = STAFF_USERS.find(s => s.name.toLowerCase().includes(payload.delegatorName.toLowerCase()));
+      const delegatorStaff = activeRoster.find(s => s.name.toLowerCase().includes(payload.delegatorName.toLowerCase()));
       const newCompletionNotif: AppNotification = {
-        id: `notif-${Date.now()}`,
-        recipientName: payload.delegatorName,
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        recipientName: delegatorStaff?.name || payload.delegatorName,
         recipientEmail: payload.delegatorEmail || delegatorStaff?.email || `${payload.delegatorName.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
         senderName: currentStaff.name,
         title: `Task Completed for Review: ${targetTaskTitle}`,
@@ -4272,12 +4353,12 @@ export default function App() {
     }
 
     // 2. Always CC Jason on completed delegated tasks
-    const jasonStaff = STAFF_USERS.find(s => s.name.toLowerCase().includes('jason'));
+    const jasonStaff = activeRoster.find(s => s.name.toLowerCase().includes('jason'));
     const isAlreadyJason = payload.delegatorName.toLowerCase().includes('jason');
     if (!isAlreadyJason) {
       const ccJasonNotif: AppNotification = {
-        id: `notif-cc-jason-${Date.now()}`,
-        recipientName: 'Jason',
+        id: `notif-cc-jason-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        recipientName: jasonStaff?.name || 'Jason',
         recipientEmail: jasonStaff?.email || 'jason@myplanstore.com',
         senderName: currentStaff.name,
         title: `[CC] Task Completed for Review: ${targetTaskTitle}`,
@@ -4297,7 +4378,7 @@ export default function App() {
     }
 
     if (newNotifs.length > 0) {
-      updateNotificationsState(prev => [...newNotifs, ...prev]);
+      handleDispatchNotifications(newNotifs);
     }
 
     setTaskToComplete(null);

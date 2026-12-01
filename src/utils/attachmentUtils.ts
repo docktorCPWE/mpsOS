@@ -3,12 +3,32 @@
  * file attachments and project deliverables across all browsers and iframes.
  */
 import {
-  uploadAttachmentToFirestoreCloud,
+  uploadAttachmentToFirestoreCloudDetailed,
   fetchCloudAttachmentDataUrl,
-  isCloudFileUrl
+  isCloudFileUrl,
+  MAX_CLOUD_ATTACHMENT_RAW_BYTES
 } from '../services/firebase';
 
-export { isCloudFileUrl };
+export { isCloudFileUrl, MAX_CLOUD_ATTACHMENT_RAW_BYTES };
+
+export function inferAttachmentMimeType(fileName: string, rawType?: string): string {
+  const cleanType = (rawType || '').trim();
+  if (cleanType && cleanType !== 'application/octet-stream') {
+    return cleanType;
+  }
+  const lower = (fileName || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.dwg')) return 'application/acad';
+  if (lower.endsWith('.dxf')) return 'application/dxf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  return cleanType || 'application/octet-stream';
+}
 
 /**
  * Resolves any attachment URL (including `mps-cloud-file://<id>` cloud pointers) into a usable
@@ -81,22 +101,32 @@ function readFileAsDataUrl(file: File): Promise<string> {
 /**
  * Prepares an uploaded file for reliable cloud persistence without ever bloating `jobs/{jobId}`:
  * - Images: compressed to crisp JPEG; if > 45 KB, uploaded to chunked cloud attachment storage.
- * - PDFs, CAD/DWGs, documents (up to 15 MB): uploaded directly to chunked `job_attachments`
+ * - PDFs, CAD/DWGs, documents (up to 35 MB): uploaded directly to chunked `job_attachments`
  *   so the parent job document only stores a tiny `mps-cloud-file://<id>` pointer (~45 bytes).
  */
 export async function processFileForAttachment(
   file: File,
-  options?: { jobId?: string; uploadedBy?: string }
+  options?: {
+    jobId?: string;
+    uploadedBy?: string;
+    onProgress?: (percent: number) => void;
+  }
 ): Promise<{
   url: string;
   name: string;
   size: string;
   type: string;
+  uploadError?: string;
 }> {
-  const isImage = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(file.name);
+  const inferredMime = inferAttachmentMimeType(file.name, file.type);
+  const isImage =
+    inferredMime.startsWith('image/') ||
+    /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(file.name);
   const formattedSize = file.size < 1024 * 1024
     ? `${Math.max(1, Math.round(file.size / 1024))} KB`
     : `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+
+  options?.onProgress?.(2);
 
   if (isImage) {
     try {
@@ -109,24 +139,37 @@ export async function processFileForAttachment(
 
         // Offload larger images to cloud attachment storage so job docs stay tiny
         let finalUrl = compressedUrl;
+        let uploadError: string | undefined;
         if (compressedUrl.length > 45_000) {
-          const cloudPointer = await uploadAttachmentToFirestoreCloud(compressedUrl, {
-            name: file.name,
-            mimeType: 'image/jpeg',
-            sizeBytes: approxBytes,
-            jobId: options?.jobId,
-            uploadedBy: options?.uploadedBy
-          });
-          if (cloudPointer) {
-            finalUrl = cloudPointer;
+          const uploadRes = await uploadAttachmentToFirestoreCloudDetailed(
+            compressedUrl,
+            {
+              name: file.name,
+              mimeType: 'image/jpeg',
+              sizeBytes: approxBytes,
+              jobId: options?.jobId,
+              uploadedBy: options?.uploadedBy
+            },
+            options?.onProgress
+          );
+          if (uploadRes.url) {
+            finalUrl = uploadRes.url;
+          } else {
+            uploadError = uploadRes.error;
+            if (compressedUrl.length > 110_000) {
+              finalUrl = '';
+            }
           }
+        } else {
+          options?.onProgress?.(100);
         }
 
         return {
           url: finalUrl,
           name: file.name,
           size: compFormattedSize,
-          type: 'image/jpeg'
+          type: 'image/jpeg',
+          uploadError: finalUrl ? undefined : uploadError
         };
       }
     } catch (err) {
@@ -134,15 +177,16 @@ export async function processFileForAttachment(
     }
   }
 
-  // Non-image files (PDFs, CAD DWG, DOCX, TXT, etc.) or image fallback — up to 15 MB
-  const MAX_CLOUD_FILE_BYTES = 15 * 1024 * 1024;
-  if (file.size > MAX_CLOUD_FILE_BYTES) {
-    console.warn(`File "${file.name}" (${formattedSize}) exceeds 15 MB cloud limit; saving metadata only.`);
+  // Non-image files (PDFs, CAD DWG, DXF, ZIP, DOCX, etc.) or image fallback — up to 35 MB
+  if (file.size > MAX_CLOUD_ATTACHMENT_RAW_BYTES) {
+    const maxMb = Math.round(MAX_CLOUD_ATTACHMENT_RAW_BYTES / (1024 * 1024));
+    console.warn(`File "${file.name}" (${formattedSize}) exceeds ${maxMb} MB cloud limit.`);
     return {
       url: '',
       name: file.name,
       size: formattedSize,
-      type: file.type || 'application/octet-stream'
+      type: inferredMime,
+      uploadError: `File (${formattedSize}) exceeds the ${maxMb} MB cloud upload limit.`
     };
   }
 
@@ -152,36 +196,44 @@ export async function processFileForAttachment(
       url: '',
       name: file.name,
       size: formattedSize,
-      type: file.type || 'application/octet-stream'
+      type: inferredMime,
+      uploadError: 'Browser could not read this file. Make sure it is not locked by AutoCAD or another program.'
     };
   }
 
   // Always offload PDFs / CAD / binary files to `job_attachments` so `jobs/{jobId}` NEVER hits 1 MiB
-  const cloudPointer = await uploadAttachmentToFirestoreCloud(rawDataUrl, {
-    name: file.name,
-    mimeType: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
-    sizeBytes: file.size,
-    jobId: options?.jobId,
-    uploadedBy: options?.uploadedBy
-  });
+  const uploadRes = await uploadAttachmentToFirestoreCloudDetailed(
+    rawDataUrl,
+    {
+      name: file.name,
+      mimeType: inferredMime,
+      sizeBytes: file.size,
+      jobId: options?.jobId,
+      uploadedBy: options?.uploadedBy
+    },
+    options?.onProgress
+  );
 
-  if (cloudPointer) {
+  if (uploadRes.url) {
     return {
-      url: cloudPointer,
+      url: uploadRes.url,
       name: file.name,
       size: formattedSize,
-      type: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream')
+      type: inferredMime
     };
   }
 
   // Fallback only for very small files (< 80 KB) if cloud upload was momentarily unreachable;
-  // larger files omit inline data so task completion ALWAYS succeeds instead of failing a 1 MiB write!
+  // larger files report explicit uploadError so the user can retry instead of silently losing the file!
   const safeInlineFallback = rawDataUrl.length <= 110_000 ? rawDataUrl : '';
   return {
     url: safeInlineFallback,
     name: file.name,
     size: formattedSize,
-    type: file.type || 'application/octet-stream'
+    type: inferredMime,
+    uploadError: safeInlineFallback
+      ? undefined
+      : uploadRes.error || 'Cloud upload did not complete. Click Retry to upload this file.'
   };
 }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   CheckCircle2, 
@@ -6,25 +6,19 @@ import {
   FileText, 
   Paperclip, 
   Trash2, 
-  Send, 
   Clock, 
   AlertCircle, 
   Sparkles, 
-  Eye, 
-  Download, 
-  Layers, 
-  UserCheck, 
   BellRing,
-  ArrowRight,
-  ShieldCheck,
   Calendar,
   Mail,
-  RotateCcw,
-  RefreshCw
+  RefreshCw,
+  Loader2,
+  CloudCheck
 } from 'lucide-react';
 import { Job, DelegatedWorkItem, DeliverableFile, TaskAttachment, StaffUser } from '../types';
 import { STAFF_USERS } from '../data/mockData';
-import { DELEGATION_COMPLETION_TEMPLATES, DelegationEmailTemplate } from '../data/delegationEmailTemplates';
+import { DELEGATION_COMPLETION_TEMPLATES } from '../data/delegationEmailTemplates';
 import { processFileForAttachment } from '../utils/attachmentUtils';
 
 export interface CompleteTaskPayload {
@@ -51,6 +45,13 @@ interface CompleteTaskModalProps {
   onCompleteTask: (payload: CompleteTaskPayload) => void | Promise<boolean>;
 }
 
+interface StagedReviewFile extends TaskAttachment {
+  uploadStatus: 'uploading' | 'ready' | 'error';
+  uploadProgress: number;
+  uploadError?: string;
+  rawFile?: File;
+}
+
 const SAMPLE_REVIEW_FILES: { name: string; size: string; type: string; category: DeliverableFile['category']; url: string }[] = [
   {
     name: 'Foundation_Slab_Structural_Rev2.pdf',
@@ -75,6 +76,24 @@ const SAMPLE_REVIEW_FILES: { name: string; size: string; type: string; category:
   }
 ];
 
+function detectDeliverableCategory(fileName: string): DeliverableFile['category'] {
+  const lower = (fileName || '').toLowerCase();
+  if (lower.endsWith('.dwg') || lower.endsWith('.dxf')) return 'CAD / DWG File';
+  if (lower.includes('foundation')) return 'Foundation Plan';
+  if (lower.includes('elevation')) return 'Exterior Elevations';
+  if (lower.includes('render')) return '3D Render';
+  if (lower.includes('electrical') || lower.includes('rcp')) return 'Electrical & Reflected Ceiling';
+  if (lower.endsWith('.pdf') && lower.includes('spec')) return 'PDF Specs';
+  return 'Floor Plan';
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '1 KB';
+  return bytes < 1024 * 1024
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
   isOpen,
   onClose,
@@ -85,26 +104,30 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
 }) => {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('preliminary_plan_completed');
   const [completionNotes, setCompletionNotes] = useState('');
-  const [reviewFiles, setReviewFiles] = useState<TaskAttachment[]>([]);
+  const [reviewFiles, setReviewFiles] = useState<StagedReviewFile[]>([]);
   const [fileCategories, setFileCategories] = useState<Record<string, DeliverableFile['category']>>({});
   const [addToDeliverables, setAddToDeliverables] = useState(true);
   const [loggedHours, setLoggedHours] = useState('');
   const [timeTaskDescription, setTimeTaskDescription] = useState('');
   const [completionDate, setCompletionDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [notifyDelegator, setNotifyDelegator] = useState(true);
-  const [isUploading, setIsUploading] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const modalSessionRef = useRef<number>(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Pre-populate template and reset stale fields only when opening the modal for a specific task
   useEffect(() => {
     if (!isOpen || !task) return;
 
+    modalSessionRef.current += 1;
     setReviewFiles([]);
     setFileCategories({});
     setLoggedHours('');
     setTimeTaskDescription('');
     setCompletionDate(new Date().toISOString().split('T')[0]);
+    setIsDraggingOver(false);
     setIsSubmitting(false);
     setErrorMsg('');
 
@@ -145,7 +168,10 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
   if (!isOpen || !task) return null;
 
   const delegator = task.delegatedBy || 'Kyle';
-  const isDelegatedByKyle = delegator.toLowerCase().includes('kyle');
+  const uploadingCount = reviewFiles.filter(f => f.uploadStatus === 'uploading').length;
+  const failedCount = reviewFiles.filter(f => f.uploadStatus === 'error').length;
+  const readyFiles = reviewFiles.filter(f => f.uploadStatus === 'ready');
+  const isUploading = uploadingCount > 0;
 
   const handleTemplateSelect = (templateId: string) => {
     setSelectedTemplateId(templateId);
@@ -175,7 +201,6 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     const fileListText = reviewFiles.map(f => `• ${f.name} (${f.size})`).join('\n');
     
     if (completionNotes.includes('Files:\n')) {
-      // Replace between Files:\n and next section
       const regex = /Files:\n([\s\S]*?)(\n\n[A-Z]|\nDrafter|\nItems|\nPlease|\n\[DRAFTER)/;
       if (regex.test(completionNotes)) {
         setCompletionNotes(prev => prev.replace(regex, `Files:\n${fileListText}\n$2`));
@@ -183,7 +208,6 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
       }
     }
     
-    // Append or replace generic placeholder
     if (completionNotes.includes('[FILE LINKS OR ATTACHMENTS]') || completionNotes.includes('[UPDATED FILE LINKS OR ATTACHMENTS]') || completionNotes.includes('[FINAL PDF LINKS OR ATTACHMENTS]') || completionNotes.includes('[REVISED FILE LINKS OR ATTACHMENTS]')) {
       setCompletionNotes(prev => 
         prev.replace(/\[(FILE LINKS OR ATTACHMENTS|UPDATED FILE LINKS OR ATTACHMENTS|FINAL PDF LINKS OR ATTACHMENTS|REVISED FILE LINKS OR ATTACHMENTS)\]/g, fileListText)
@@ -191,62 +215,171 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     }
   };
 
-  // Handle local file uploads (offloaded to cloud attachment storage so PDFs never bloat the job doc)
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const uploadSingleStagedFile = async (fileId: string, file: File, sessionToken: number) => {
+    try {
+      const res = await processFileForAttachment(file, {
+        jobId: job?.id || task.jobId || task.jobNumber,
+        uploadedBy: currentStaff.name,
+        onProgress: (percent) => {
+          if (modalSessionRef.current !== sessionToken) return;
+          setReviewFiles(prev =>
+            prev.map(item =>
+              item.id === fileId
+                ? { ...item, uploadProgress: Math.max(item.uploadProgress, percent) }
+                : item
+            )
+          );
+        }
+      });
+
+      if (modalSessionRef.current !== sessionToken) return;
+
+      if (!res.url) {
+        setReviewFiles(prev =>
+          prev.map(item =>
+            item.id === fileId
+              ? {
+                  ...item,
+                  name: res.name,
+                  size: res.size,
+                  type: res.type,
+                  url: '',
+                  uploadStatus: 'error',
+                  uploadProgress: 0,
+                  uploadError: res.uploadError || 'Cloud upload did not finish. Click Retry to try again.'
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      setReviewFiles(prev =>
+        prev.map(item =>
+          item.id === fileId
+            ? {
+                ...item,
+                name: res.name,
+                size: res.size,
+                type: res.type,
+                url: res.url,
+                uploadedAt: new Date().toISOString(),
+                uploadStatus: 'ready',
+                uploadProgress: 100,
+                uploadError: undefined
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      console.warn(`Error processing review file "${file.name}":`, err);
+      if (modalSessionRef.current !== sessionToken) return;
+      setReviewFiles(prev =>
+        prev.map(item =>
+          item.id === fileId
+            ? {
+                ...item,
+                uploadStatus: 'error',
+                uploadProgress: 0,
+                uploadError: 'Unexpected error while uploading this file. Click Retry to try again.'
+              }
+            : item
+        )
+      );
+    }
+  };
+
+  const queueFilesForUpload = (incomingFiles: File[]) => {
+    if (!incomingFiles || incomingFiles.length === 0) return;
+    setErrorMsg('');
+    const sessionToken = modalSessionRef.current;
+    const baseTs = Date.now();
+    const stagedBatch: StagedReviewFile[] = [];
+    const batchCategories: Record<string, DeliverableFile['category']> = {};
+
+    incomingFiles.forEach((file, idx) => {
+      const rand = Math.random().toString(36).slice(2, 6);
+      const fileId = `att-comp-${baseTs}-${idx}-${rand}`;
+      const defaultCat = detectDeliverableCategory(file.name);
+      batchCategories[fileId] = defaultCat;
+
+      stagedBatch.push({
+        id: fileId,
+        name: file.name,
+        size: formatBytes(file.size),
+        type: file.type || 'application/octet-stream',
+        url: '',
+        uploadedAt: new Date().toISOString(),
+        uploadedBy: currentStaff.name,
+        category: defaultCat,
+        uploadStatus: 'uploading',
+        uploadProgress: 5,
+        rawFile: file
+      });
+    });
+
+    // Show every selected/dropped file IMMEDIATELY with live upload progress
+    setReviewFiles(prev => [...prev, ...stagedBatch]);
+    setFileCategories(prev => ({ ...prev, ...batchCategories }));
+
+    // Upload all queued files concurrently (each tracks its own progress & error independently)
+    stagedBatch.forEach(staged => {
+      if (staged.rawFile) {
+        void uploadSingleStagedFile(staged.id, staged.rawFile, sessionToken);
+      }
+    });
+  };
+
+  // Handle file picker selection (supports selecting DWG + PDF together or in multiple rounds)
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    queueFilesForUpload(Array.from(files));
+    // Reset input so re-selecting or adding another batch always triggers onChange
+    e.target.value = '';
+  };
 
-    setIsUploading(true);
-    setErrorMsg('');
-    const newCats: Record<string, DeliverableFile['category']> = { ...fileCategories };
+  // Handle real Drag & Drop onto the upload zone
+  const handleDragOver = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDraggingOver) setIsDraggingOver(true);
+  };
 
-    try {
-      const fileList = Array.from(files) as File[];
-      const processed = await Promise.all(
-        fileList.map(async (file: File, index: number) => {
-          const fileId = `att-comp-${Date.now()}-${index}`;
-          const res = await processFileForAttachment(file, {
-            jobId: job?.id || task.jobId || task.jobNumber,
-            uploadedBy: currentStaff.name
-          });
-          const defaultCat: DeliverableFile['category'] = 
-            file.name.toLowerCase().endsWith('.dwg') ? 'CAD / DWG File' :
-            file.name.toLowerCase().includes('foundation') ? 'Foundation Plan' :
-            file.name.toLowerCase().includes('elevation') ? 'Exterior Elevations' :
-            file.name.toLowerCase().includes('render') ? '3D Render' :
-            file.name.toLowerCase().includes('electrical') ? 'Electrical & Reflected Ceiling' :
-            'Floor Plan';
+  const handleDragLeave = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+  };
 
-          newCats[fileId] = defaultCat;
-
-          return {
-            id: fileId,
-            name: res.name,
-            size: res.size,
-            type: res.type,
-            url: res.url,
-            uploadedAt: new Date().toISOString(),
-            uploadedBy: currentStaff.name,
-            category: defaultCat
-          };
-        })
-      );
-
-      setReviewFiles(prev => [...prev, ...processed]);
-      setFileCategories({ ...newCats });
-    } catch (err) {
-      console.warn('Error processing review files:', err);
-      setErrorMsg('There was a problem preparing one of the files. Please try attaching it again.');
-    } finally {
-      setIsUploading(false);
-      // Allow re-selecting the same file if needed
-      e.target.value = '';
+  const handleDrop = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+    const droppedFiles = e.dataTransfer?.files;
+    if (droppedFiles && droppedFiles.length > 0) {
+      queueFilesForUpload(Array.from(droppedFiles));
     }
+  };
+
+  const handleRetryFile = (fileId: string) => {
+    const target = reviewFiles.find(f => f.id === fileId);
+    if (!target?.rawFile) return;
+    setErrorMsg('');
+    const sessionToken = modalSessionRef.current;
+    setReviewFiles(prev =>
+      prev.map(item =>
+        item.id === fileId
+          ? { ...item, uploadStatus: 'uploading', uploadProgress: 5, uploadError: undefined }
+          : item
+      )
+    );
+    void uploadSingleStagedFile(fileId, target.rawFile, sessionToken);
   };
 
   // Add preset sample file
   const handleAddSampleFile = (sample: typeof SAMPLE_REVIEW_FILES[0]) => {
-    const fileId = `att-sample-${Date.now()}-${Math.random()}`;
+    const fileId = `att-sample-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     if (!reviewFiles.some(f => f.name === sample.name)) {
       setReviewFiles(prev => [
         ...prev,
@@ -258,7 +391,9 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
           url: sample.url,
           uploadedAt: new Date().toISOString(),
           uploadedBy: currentStaff.name,
-          category: sample.category
+          category: sample.category,
+          uploadStatus: 'ready',
+          uploadProgress: 100
         }
       ]);
       setFileCategories(prev => ({
@@ -270,16 +405,30 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
 
   const handleRemoveFile = (fileId: string) => {
     setReviewFiles(prev => prev.filter(f => f.id !== fileId));
-    const nextCats = { ...fileCategories };
-    delete nextCats[fileId];
-    setFileCategories(nextCats);
+    setFileCategories(prev => {
+      const next = { ...prev };
+      delete next[fileId];
+      return next;
+    });
+    setErrorMsg('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isUploading || isSubmitting) return;
+    if (isSubmitting) return;
+
+    if (isUploading) {
+      setErrorMsg(`Please wait for ${uploadingCount} file${uploadingCount === 1 ? '' : 's'} to finish uploading to the cloud before submitting.`);
+      return;
+    }
+
+    if (failedCount > 0) {
+      setErrorMsg(`${failedCount} file${failedCount === 1 ? '' : 's'} failed to upload to the cloud. Click "Retry" on the highlighted file${failedCount === 1 ? '' : 's'} or remove ${failedCount === 1 ? 'it' : 'them'} before submitting.`);
+      return;
+    }
+
     if (!completionNotes.trim()) {
-      setErrorMsg('Please enter a brief completion note or review summary for Kyle.');
+      setErrorMsg(`Please enter a brief completion note or review summary for ${delegator}.`);
       return;
     }
 
@@ -289,16 +438,20 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     const delegatorStaff = STAFF_USERS.find(s => s.name.toLowerCase().includes(delegator.toLowerCase()));
     const effectiveCompletionDate = completionDate ? new Date(completionDate + 'T12:00:00').toISOString() : new Date().toISOString();
 
-    // Ensure all review files have uploadedAt and uploadedBy
-    const enrichedReviewFiles = reviewFiles.map(f => ({
-      ...f,
+    // Strip transient staged UI fields (uploadStatus, uploadProgress, rawFile) before saving to Firestore
+    const enrichedReviewFiles: TaskAttachment[] = readyFiles.map(f => ({
+      id: f.id,
+      name: f.name,
+      size: f.size,
+      type: f.type,
+      url: f.url,
       uploadedAt: f.uploadedAt || effectiveCompletionDate,
       uploadedBy: f.uploadedBy || currentStaff.name,
-      category: f.category || fileCategories[f.id] || 'Floor Plan'
+      category: fileCategories[f.id] || f.category || 'Floor Plan'
     }));
 
     // Create DeliverableFile objects for project gallery if option selected
-    const deliverableSheets: DeliverableFile[] = enrichedReviewFiles.map(f => {
+    const deliverableSheets: DeliverableFile[] = enrichedReviewFiles.map((f, idx) => {
       const cat = fileCategories[f.id] || f.category || 'Floor Plan';
       const isImg = f.name.match(/\.(jpg|jpeg|png|webp|gif|svg|bmp)$/i) !== null || 
                     Boolean(f.type?.startsWith('image/')) || 
@@ -317,7 +470,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
         : 'pdf_spec';
 
       return {
-        id: `deliv-${Date.now()}-${f.id}`,
+        id: `deliv-${Date.now()}-${idx}-${f.id}`,
         title: f.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " "),
         category: cat as DeliverableFile['category'],
         version: `v2.${Date.now().toString().slice(-2)} (Review)`,
@@ -349,7 +502,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     try {
       const result = await onCompleteTask(payload);
       if (result === false) {
-        setErrorMsg('Could not confirm cloud save yet. Please check your internet connection and click submit again.');
+        setErrorMsg('Could not confirm cloud save yet. Please check your internet connection and click Submit again.');
         setIsSubmitting(false);
         return;
       }
@@ -467,7 +620,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
             )}
           </div>
 
-          {/* Email Composer & Review Summary for Kyle */}
+          {/* Email Composer & Review Summary */}
           <div className="space-y-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div className="flex items-center gap-2">
@@ -535,7 +688,10 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
               <div className="flex items-center justify-between bg-blue-50/70 border border-blue-200 p-2 rounded-lg text-xs text-blue-950">
                 <div className="flex items-center gap-1.5">
                   <Paperclip className="w-3.5 h-3.5 text-blue-600" />
-                  <span>{reviewFiles.length} file(s) attached ready to include in notice.</span>
+                  <span>
+                    {readyFiles.length} of {reviewFiles.length} file(s) attached
+                    {isUploading ? ` (${uploadingCount} uploading...)` : ' and ready for notice.'}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -556,7 +712,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
                   setCompletionNotes(e.target.value);
                   if (e.target.value.trim()) setErrorMsg('');
                 }}
-                placeholder="Compose completion email notes for Kyle..."
+                placeholder="Compose completion email notes..."
                 className="w-full bg-white border border-slate-300 rounded-xl p-3.5 text-xs text-slate-900 font-mono h-48 focus:ring-2 focus:ring-blue-500 focus:outline-none resize-y leading-relaxed"
                 required
               />
@@ -564,47 +720,62 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
                 Tip: Replace bracketed text like [MAIN FLOOR] or [NOTES] with project details.
               </p>
             </div>
-
-            {errorMsg && (
-              <p className="text-[11px] font-semibold text-red-600 flex items-center gap-1">
-                <AlertCircle className="w-3.5 h-3.5" />
-                <span>{errorMsg}</span>
-              </p>
-            )}
           </div>
 
           {/* Upload Deliverables & Review Files */}
           <div className="space-y-3 pt-2 border-t border-slate-100">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
                 <label className="block font-bold text-slate-900 text-xs flex items-center gap-1.5">
                   <Paperclip className="w-4 h-4 text-blue-600" />
                   <span>Upload Files / Deliverables for {delegator}'s Review</span>
                 </label>
                 <p className="text-[11px] text-slate-500">
-                  Attach revised CAD sheets (.dwg), high-res floor plans (.pdf), or 3D renderings (.jpg)
+                  Attach multiple files at once or in batches — CAD (.dwg, .dxf), PDFs (.pdf), images, or ZIP archives (up to 35 MB each)
                 </p>
               </div>
-              <span className="text-[10px] font-mono bg-blue-50 text-blue-700 px-2 py-0.5 rounded border border-blue-200">
-                {reviewFiles.length} file{reviewFiles.length === 1 ? '' : 's'} attached
-              </span>
+              <div className="flex items-center gap-1.5">
+                {isUploading && (
+                  <span className="text-[10px] font-mono bg-amber-50 text-amber-800 px-2 py-0.5 rounded border border-amber-300 flex items-center gap-1">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Uploading {uploadingCount}...</span>
+                  </span>
+                )}
+                <span className="text-[10px] font-mono bg-blue-50 text-blue-700 px-2 py-0.5 rounded border border-blue-200">
+                  {readyFiles.length} attached
+                </span>
+              </div>
             </div>
 
-            {/* Drag & Drop Upload Zone */}
-            <label className="border-2 border-dashed border-slate-300 hover:border-emerald-500 bg-slate-50 hover:bg-emerald-50/40 rounded-xl p-4 flex flex-col items-center justify-center gap-1.5 cursor-pointer transition text-center group">
-              <Upload className="w-6 h-6 text-slate-400 group-hover:text-emerald-600 transition" />
+            {/* Real Drag & Drop + Multi-File Picker Zone */}
+            <label
+              onDragOver={handleDragOver}
+              onDragEnter={handleDragOver}
+              onDragLeave={handleDragLeave}
+              onDrop={handleDrop}
+              className={`border-2 border-dashed rounded-xl p-4 flex flex-col items-center justify-center gap-1.5 cursor-pointer transition text-center group ${
+                isDraggingOver
+                  ? 'border-emerald-600 bg-emerald-50 ring-2 ring-emerald-300/60 scale-[1.005]'
+                  : 'border-slate-300 hover:border-emerald-500 bg-slate-50 hover:bg-emerald-50/40'
+              }`}
+            >
+              <Upload className={`w-6 h-6 transition ${isDraggingOver ? 'text-emerald-600 scale-110' : 'text-slate-400 group-hover:text-emerald-600'}`} />
               <span className="font-bold text-slate-800 text-xs">
-                Click to browse or drop completed drawing files here
+                {isDraggingOver
+                  ? 'Drop files here to attach to this task'
+                  : reviewFiles.length > 0
+                  ? 'Click to add more files or drag & drop here (e.g. DWG + PDF)'
+                  : 'Click to browse or drag & drop completed drawing files here'}
               </span>
-              <span className="text-[10px] text-slate-400">
-                Supports PDF, DWG, DXF, PNG, JPG, ZIP (multi-file selection enabled)
+              <span className="text-[10px] text-slate-500">
+                Select multiple files at once (DWG, DXF, PDF, PNG, JPG, ZIP — up to 35 MB per file)
               </span>
               <input
+                ref={fileInputRef}
                 type="file"
                 multiple
                 onChange={handleFileUpload}
                 className="hidden"
-                accept=".pdf,.dwg,.dxf,.png,.jpg,.jpeg,.zip"
               />
             </label>
 
@@ -627,62 +798,118 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
               ))}
             </div>
 
-            {/* Attached Files List */}
+            {/* Attached Files List with Live Progress & Retry */}
             {reviewFiles.length > 0 && (
-              <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                {reviewFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    className="flex items-center justify-between p-2.5 bg-slate-50 rounded-xl border border-slate-200 text-xs shadow-2xs"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
-                        <FileText className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <p className="font-bold text-slate-900 truncate">{file.name}</p>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[10px] text-slate-400 font-mono">{file.size}</span>
-                          {!file.url && (
-                            <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded font-medium">
-                              Logged as reference (file &gt; 400KB — share link in notes if needed)
-                            </span>
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {reviewFiles.map((file) => {
+                  const isFileUploading = file.uploadStatus === 'uploading';
+                  const isFileError = file.uploadStatus === 'error';
+                  return (
+                    <div
+                      key={file.id}
+                      className={`p-2.5 rounded-xl border text-xs shadow-2xs transition ${
+                        isFileError
+                          ? 'bg-red-50/70 border-red-300'
+                          : isFileUploading
+                          ? 'bg-blue-50/50 border-blue-200'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                            isFileError
+                              ? 'bg-red-100 text-red-700'
+                              : isFileUploading
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}>
+                            {isFileUploading ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : isFileError ? (
+                              <AlertCircle className="w-4 h-4" />
+                            ) : (
+                              <FileText className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-slate-900 truncate">{file.name}</p>
+                            <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                              <span className="text-[10px] text-slate-500 font-mono">{file.size}</span>
+                              {isFileUploading && (
+                                <span className="text-[10px] text-blue-700 bg-blue-100 px-1.5 py-0.2 rounded font-semibold">
+                                  Uploading to cloud ({file.uploadProgress}%)...
+                                </span>
+                              )}
+                              {file.uploadStatus === 'ready' && (
+                                <span className="text-[10px] text-emerald-700 bg-emerald-100 px-1.5 py-0.2 rounded font-semibold inline-flex items-center gap-0.5">
+                                  <CloudCheck className="w-3 h-3" />
+                                  <span>Attached</span>
+                                </span>
+                              )}
+                              {isFileError && (
+                                <span className="text-[10px] text-red-700 bg-red-100 border border-red-200 px-1.5 py-0.2 rounded font-semibold">
+                                  {file.uploadError || 'Upload failed'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isFileError && file.rawFile && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetryFile(file.id)}
+                              className="bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
                           )}
+
+                          <select
+                            value={fileCategories[file.id] || file.category || 'Floor Plan'}
+                            onChange={(e) => {
+                              const nextCat = e.target.value as DeliverableFile['category'];
+                              setFileCategories(prev => ({
+                                ...prev,
+                                [file.id]: nextCat
+                              }));
+                            }}
+                            className="bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold rounded-lg px-2 py-1 focus:ring-1 focus:ring-emerald-500 cursor-pointer"
+                          >
+                            <option value="Floor Plan">Floor Plan</option>
+                            <option value="Foundation Plan">Foundation Plan</option>
+                            <option value="Exterior Elevations">Exterior Elevations</option>
+                            <option value="Electrical & Reflected Ceiling">Electrical & Reflected Ceiling</option>
+                            <option value="CAD / DWG File">CAD / DWG File</option>
+                            <option value="PDF Specs">PDF Specs</option>
+                            <option value="3D Render">3D Render</option>
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFile(file.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 rounded transition cursor-pointer"
+                            title="Remove attached file"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      <select
-                        value={fileCategories[file.id] || 'Floor Plan'}
-                        onChange={(e) => {
-                          setFileCategories({
-                            ...fileCategories,
-                            [file.id]: e.target.value as DeliverableFile['category']
-                          });
-                        }}
-                        className="bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold rounded-lg px-2 py-1 focus:ring-1 focus:ring-emerald-500 cursor-pointer"
-                      >
-                        <option value="Floor Plan">Floor Plan</option>
-                        <option value="Foundation Plan">Foundation Plan</option>
-                        <option value="Exterior Elevations">Exterior Elevations</option>
-                        <option value="Electrical & Reflected Ceiling">Electrical & Reflected Ceiling</option>
-                        <option value="CAD / DWG File">CAD / DWG File</option>
-                        <option value="PDF Specs">PDF Specs</option>
-                        <option value="3D Render">3D Render</option>
-                      </select>
-
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveFile(file.id)}
-                        className="p-1 text-slate-400 hover:text-red-600 rounded transition cursor-pointer"
-                        title="Remove attached file"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {isFileUploading && (
+                        <div className="mt-2 w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 rounded-full transition-all duration-200"
+                            style={{ width: `${Math.max(8, file.uploadProgress)}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -790,7 +1017,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
                 <span className="font-mono font-black text-xs bg-black text-white px-2 py-0.5 rounded shadow-xs">#{task.jobNumber.replace(/^#/, '')}</span> ({task.customerName}).
               </p>
               <div className="text-[10px] text-slate-500 font-mono flex items-center gap-3 pt-1">
-                <span>📁 {reviewFiles.length} file(s) attached</span>
+                <span>📁 {readyFiles.length} file(s) attached</span>
                 <span>👤 Drafter: {currentStaff.name}</span>
                 <span>📅 {new Date().toLocaleDateString()}</span>
               </div>
@@ -799,32 +1026,45 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
 
         </form>
 
-        {/* Modal Footer */}
-        <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex items-center justify-between shrink-0">
-          <button
-            type="button"
-            disabled={isSubmitting}
-            onClick={onClose}
-            className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition cursor-pointer"
-          >
-            Cancel
-          </button>
+        {/* Modal Footer (always displays upload or save errors clearly) */}
+        <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 shrink-0 space-y-2.5">
+          {errorMsg && (
+            <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
 
-          <button
-            type="button"
-            disabled={isUploading || isSubmitting}
-            onClick={handleSubmit}
-            className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs px-5 py-2.5 rounded-xl transition shadow-xs flex items-center gap-2 cursor-pointer active:scale-95"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>
-              {isUploading
-                ? 'Uploading File(s) to Cloud...'
-                : isSubmitting
-                ? 'Saving Completion...'
-                : `Mark Task Completed & Submit to ${delegator}`}
-            </span>
-          </button>
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition cursor-pointer"
+            >
+              Cancel
+            </button>
+
+            <button
+              type="button"
+              disabled={isUploading || isSubmitting}
+              onClick={handleSubmit}
+              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs px-5 py-2.5 rounded-xl transition shadow-xs flex items-center gap-2 cursor-pointer active:scale-95"
+            >
+              {isUploading || isSubmitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+              <span>
+                {isUploading
+                  ? `Uploading ${uploadingCount} File${uploadingCount === 1 ? '' : 's'} to Cloud...`
+                  : isSubmitting
+                  ? 'Saving Completion...'
+                  : `Mark Task Completed & Submit to ${delegator}`}
+              </span>
+            </button>
+          </div>
         </div>
 
       </div>

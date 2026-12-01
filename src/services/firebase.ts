@@ -242,7 +242,8 @@ export function subscribeToJobs(
 
 export const CLOUD_FILE_URL_PREFIX = 'mps-cloud-file://';
 const CLOUD_ATTACHMENT_CHUNK_CHARS = 380_000; // ~380 KB UTF-8 per chunk doc (well below Firestore's 1 MiB limit)
-const MAX_CLOUD_ATTACHMENT_RAW_BYTES = 15 * 1024 * 1024; // 15 MB max per file
+export const MAX_CLOUD_ATTACHMENT_RAW_BYTES = 35 * 1024 * 1024; // 35 MB max per file (supports large DWG + multi-sheet PDF sets)
+const CLOUD_CHUNK_CONCURRENCY = 4;
 
 const cloudFileMemoryCache = new Map<string, string>();
 const cloudFileInflightFetches = new Map<string, Promise<string>>();
@@ -257,6 +258,25 @@ export function extractCloudFileId(url?: string | null): string | null {
   return id || null;
 }
 
+function inferMimeTypeFromFileName(name?: string, fallback?: string): string {
+  const cleanFallback = (fallback || '').trim();
+  if (cleanFallback && cleanFallback !== 'application/octet-stream') {
+    return cleanFallback;
+  }
+  const lower = (name || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.dwg')) return 'application/acad';
+  if (lower.endsWith('.dxf')) return 'application/dxf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  return cleanFallback || 'application/octet-stream';
+}
+
 function cacheCloudFileDataUrl(fileId: string, dataUrl: string): void {
   if (!fileId || !dataUrl) return;
   // Cap in-memory cache to 30 files to keep browser memory tidy
@@ -268,11 +288,11 @@ function cacheCloudFileDataUrl(fileId: string, dataUrl: string): void {
 }
 
 /**
- * Uploads a data: URL (PDF, CAD/DWG, image, doc — up to 15 MB) into the dedicated
- * `job_attachments/{fileId}/chunks/*` collection and returns a tiny `mps-cloud-file://<fileId>` pointer.
- * This ensures attaching PDFs NEVER pushes a `jobs/{jobId}` document near Firestore's 1 MiB limit.
+ * Uploads a data: URL (PDF, CAD/DWG, image, doc — up to 35 MB) into the dedicated
+ * `job_attachments/{fileId}/chunks/*` collection using parallel batches with per-chunk retry
+ * and progress reporting, returning `{ url, error }`.
  */
-export async function uploadAttachmentToFirestoreCloud(
+export async function uploadAttachmentToFirestoreCloudDetailed(
   dataUrl: string,
   meta: {
     name: string;
@@ -280,24 +300,38 @@ export async function uploadAttachmentToFirestoreCloud(
     sizeBytes?: number;
     jobId?: string;
     uploadedBy?: string;
+  },
+  onProgress?: (percent: number) => void
+): Promise<{ url: string; error?: string }> {
+  if (!dataUrl) return { url: '', error: 'File data was empty.' };
+  if (isCloudFileUrl(dataUrl)) {
+    onProgress?.(100);
+    return { url: dataUrl };
   }
-): Promise<string> {
-  if (!dataUrl) return '';
-  if (isCloudFileUrl(dataUrl)) return dataUrl;
-  if (!dataUrl.startsWith('data:')) return dataUrl;
+  if (!dataUrl.startsWith('data:')) {
+    onProgress?.(100);
+    return { url: dataUrl };
+  }
 
   const commaIdx = dataUrl.indexOf(',');
-  if (commaIdx === -1) return '';
+  if (commaIdx === -1) return { url: '', error: 'Could not read encoded file payload.' };
 
   const header = dataUrl.slice(0, commaIdx);
   const base64Body = dataUrl.slice(commaIdx + 1);
-  const mimeMatch = header.match(/^data:([^;]+);base64$/i);
-  const mimeType = meta.mimeType || (mimeMatch ? mimeMatch[1] : 'application/octet-stream');
+  // Matches both `data:application/pdf;base64` and `data:;base64` (common for .dwg on Windows/macOS)
+  const mimeMatch = header.match(/^data:([^;]*);base64$/i);
+  const extractedMime = mimeMatch && mimeMatch[1] ? mimeMatch[1] : '';
+  const mimeType = inferMimeTypeFromFileName(meta.name, meta.mimeType || extractedMime);
   const approxRawBytes = meta.sizeBytes ?? Math.round((base64Body.length * 3) / 4);
 
   if (approxRawBytes > MAX_CLOUD_ATTACHMENT_RAW_BYTES) {
-    console.warn(`[Firestore] File "${meta.name}" exceeds 15 MB cloud attachment cap (${approxRawBytes} bytes).`);
-    return '';
+    const maxMb = Math.round(MAX_CLOUD_ATTACHMENT_RAW_BYTES / (1024 * 1024));
+    const sizeMb = (approxRawBytes / (1024 * 1024)).toFixed(1);
+    console.warn(`[Firestore] File "${meta.name}" (${sizeMb} MB) exceeds ${maxMb} MB cloud attachment cap.`);
+    return {
+      url: '',
+      error: `File is ${sizeMb} MB, which exceeds the ${maxMb} MB cloud attachment limit.`
+    };
   }
 
   const rand = Math.random().toString(36).slice(2, 8);
@@ -311,42 +345,98 @@ export async function uploadAttachmentToFirestoreCloud(
     chunks.push('');
   }
 
-  const writeAllChunks = async () => {
-    // Write chunks sequentially in small batches to avoid hitting request payload limits
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkDocRef = doc(db, 'job_attachments', fileId, 'chunks', `chunk_${i}`);
-      await setDoc(chunkDocRef, {
-        index: i,
-        data: chunks[i]
-      });
+  const totalSteps = chunks.length + 1; // +1 for manifest write
+  let completedSteps = 0;
+  onProgress?.(5);
+
+  const writeChunkWithRetry = async (index: number, chunkData: string) => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) {
+          await new Promise(resolve => setTimeout(resolve, 350 * attempt));
+        }
+        const chunkDocRef = doc(db, 'job_attachments', fileId, 'chunks', `chunk_${index}`);
+        await setDoc(chunkDocRef, {
+          index,
+          data: chunkData
+        });
+        completedSteps += 1;
+        onProgress?.(Math.min(95, Math.max(5, Math.round((completedSteps / totalSteps) * 100))));
+        return;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[Firestore] Chunk ${index + 1}/${chunks.length} attempt ${attempt + 1} failed for "${meta.name}":`, err);
+      }
     }
-    // Write manifest last so any reader sees a complete set of chunks
-    await setDoc(doc(db, 'job_attachments', fileId), {
-      id: fileId,
-      jobId: meta.jobId || '',
-      name: meta.name || 'attachment',
-      mimeType,
-      sizeBytes: approxRawBytes,
-      chunkCount: chunks.length,
-      uploadedBy: meta.uploadedBy || '',
-      uploadedAt: new Date().toISOString()
-    });
+    throw lastErr;
   };
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      if (attempt > 0) {
-        await new Promise(resolve => setTimeout(resolve, 400 * attempt));
-      }
-      await writeAllChunks();
-      cacheCloudFileDataUrl(fileId, dataUrl);
-      return `${CLOUD_FILE_URL_PREFIX}${fileId}`;
-    } catch (err) {
-      console.warn(`[Firestore] Attachment cloud upload attempt ${attempt + 1} failed for "${meta.name}":`, err);
+  try {
+    // Upload chunks in parallel batches of CLOUD_CHUNK_CONCURRENCY so multi-MB DWG + PDF sets upload quickly
+    for (let start = 0; start < chunks.length; start += CLOUD_CHUNK_CONCURRENCY) {
+      const batch = chunks.slice(start, start + CLOUD_CHUNK_CONCURRENCY);
+      await Promise.all(batch.map((chunkData, offset) => writeChunkWithRetry(start + offset, chunkData)));
     }
-  }
 
-  return '';
+    // Write manifest last (with retry) so readers only see a complete set of chunks
+    let manifestSaved = false;
+    let manifestErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) {
+          await new Promise(resolve => setTimeout(resolve, 350 * attempt));
+        }
+        await setDoc(doc(db, 'job_attachments', fileId), {
+          id: fileId,
+          jobId: meta.jobId || '',
+          name: meta.name || 'attachment',
+          mimeType,
+          sizeBytes: approxRawBytes,
+          chunkCount: chunks.length,
+          uploadedBy: meta.uploadedBy || '',
+          uploadedAt: new Date().toISOString()
+        });
+        manifestSaved = true;
+        break;
+      } catch (err) {
+        manifestErr = err;
+        console.warn(`[Firestore] Manifest attempt ${attempt + 1} failed for "${meta.name}":`, err);
+      }
+    }
+
+    if (!manifestSaved) {
+      throw manifestErr;
+    }
+
+    const normalizedDataUrl = `data:${mimeType};base64,${base64Body}`;
+    cacheCloudFileDataUrl(fileId, normalizedDataUrl);
+    onProgress?.(100);
+    return { url: `${CLOUD_FILE_URL_PREFIX}${fileId}` };
+  } catch (err: any) {
+    console.warn(`[Firestore] Attachment cloud upload failed for "${meta.name}":`, err);
+    const reason = err?.message ? String(err.message) : 'Network or cloud storage error.';
+    return { url: '', error: `Upload failed: ${reason}` };
+  }
+}
+
+/**
+ * Backward-compatible helper that uploads a data: URL to chunked cloud storage and returns the
+ * `mps-cloud-file://<fileId>` pointer (or `''` on failure).
+ */
+export async function uploadAttachmentToFirestoreCloud(
+  dataUrl: string,
+  meta: {
+    name: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    jobId?: string;
+    uploadedBy?: string;
+  },
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const result = await uploadAttachmentToFirestoreCloudDetailed(dataUrl, meta, onProgress);
+  return result.url;
 }
 
 /**
@@ -374,9 +464,10 @@ export async function fetchCloudAttachmentDataUrl(urlOrId: string): Promise<stri
         return '';
       }
       const manifest = manifestSnap.data() as Record<string, any>;
-      const mimeType = typeof manifest.mimeType === 'string' && manifest.mimeType
-        ? manifest.mimeType
-        : 'application/octet-stream';
+      const mimeType = inferMimeTypeFromFileName(
+        typeof manifest.name === 'string' ? manifest.name : undefined,
+        typeof manifest.mimeType === 'string' ? manifest.mimeType : undefined
+      );
 
       const chunksSnap = await getDocs(collection(db, 'job_attachments', fileId, 'chunks'));
       const chunkEntries: Array<{ index: number; data: string }> = [];
@@ -439,7 +530,7 @@ function getUtf8ByteLength(str: string): number {
 
 /**
  * Automatically offloads any large inline `data:` URLs on a job object into `job_attachments`
- * before saving `jobs/{jobId}` so legacy or newly attached PDFs/images NEVER bloat the job document.
+ * before saving `jobs/{jobId}` so legacy or newly attached PDFs/DWGs/images NEVER bloat the job document.
  */
 async function offloadInlineJobBlobsToCloud(cleanJob: Record<string, any>): Promise<void> {
   const jobId = String(cleanJob.id || '');
@@ -502,6 +593,32 @@ async function offloadInlineJobBlobsToCloud(cleanJob: Record<string, any>): Prom
       }
     }
   }
+
+  // Also offload any inline blobs inside version_snapshots (and legacy snapshots)
+  const snapshotLists = [cleanJob.version_snapshots, cleanJob.snapshots];
+  for (const snapList of snapshotLists) {
+    if (!Array.isArray(snapList)) continue;
+    for (const snap of snapList) {
+      if (Array.isArray(snap?.deliverables)) {
+        for (const del of snap.deliverables) {
+          const pointer = await maybeOffload(del?.fileUrl, del?.fileName || del?.title || 'snapshot-deliverable', undefined, del?.authorDrafter);
+          if (pointer) del.fileUrl = pointer;
+        }
+      }
+      if (Array.isArray(snap?.comments)) {
+        for (const c of snap.comments) {
+          const pointer = await maybeOffload(c?.attachmentUrl, c?.attachmentName || 'snapshot-comment-attachment', undefined, c?.author);
+          if (pointer) c.attachmentUrl = pointer;
+          if (Array.isArray(c?.attachments)) {
+            for (const att of c.attachments) {
+              const attPointer = await maybeOffload(att?.url, att?.name || 'attachment', att?.type, c?.author);
+              if (attPointer) att.url = attPointer;
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -541,12 +658,27 @@ function stripAllInlineDataUrlsFromJob(cleanJob: Record<string, any>): void {
       }
     }
   }
-  if (Array.isArray(cleanJob.snapshots)) {
-    for (const snap of cleanJob.snapshots) {
+  for (const snapList of [cleanJob.version_snapshots, cleanJob.snapshots]) {
+    if (!Array.isArray(snapList)) continue;
+    for (const snap of snapList) {
+      if (Array.isArray(snap?.deliverables)) {
+        for (const del of snap.deliverables) {
+          if (typeof del?.fileUrl === 'string' && del.fileUrl.startsWith('data:')) {
+            del.fileUrl = '';
+          }
+        }
+      }
       if (Array.isArray(snap?.comments)) {
         for (const c of snap.comments) {
           if (typeof c?.attachmentUrl === 'string' && c.attachmentUrl.startsWith('data:')) {
             c.attachmentUrl = '';
+          }
+          if (Array.isArray(c?.attachments)) {
+            for (const att of c.attachments) {
+              if (typeof att?.url === 'string' && att.url.startsWith('data:')) {
+                att.url = '';
+              }
+            }
           }
         }
       }
@@ -631,12 +763,27 @@ function fitJobDocumentWithinFirestoreLimit(cleanJob: Record<string, any>): { tr
       }
     }
   }
-  if (Array.isArray(cleanJob.snapshots)) {
-    for (const snap of cleanJob.snapshots) {
+  for (const snapList of [cleanJob.version_snapshots, cleanJob.snapshots]) {
+    if (!Array.isArray(snapList)) continue;
+    for (const snap of snapList) {
+      if (Array.isArray(snap?.deliverables)) {
+        for (const del of snap.deliverables) {
+          if (typeof del?.fileUrl === 'string' && del.fileUrl.startsWith('data:') && del.fileUrl.length > 4_000) {
+            slots.push({ len: del.fileUrl.length, clear: () => { del.fileUrl = ''; } });
+          }
+        }
+      }
       if (Array.isArray(snap?.comments)) {
         for (const c of snap.comments) {
           if (typeof c?.attachmentUrl === 'string' && c.attachmentUrl.startsWith('data:') && c.attachmentUrl.length > 4_000) {
             slots.push({ len: c.attachmentUrl.length, clear: () => { c.attachmentUrl = ''; } });
+          }
+          if (Array.isArray(c?.attachments)) {
+            for (const att of c.attachments) {
+              if (typeof att?.url === 'string' && att.url.startsWith('data:') && att.url.length > 4_000) {
+                slots.push({ len: att.url.length, clear: () => { att.url = ''; } });
+              }
+            }
           }
         }
       }
@@ -748,25 +895,56 @@ export async function saveJobToFirestore(
         lastErr = err;
 
         if (isFirestoreDocSizeError(err)) {
-          // Emergency size-safe fallback: strip ALL inline data: URLs across deliverables, tasks,
-          // comments, AND snapshots and overwrite those fields via setDoc({ merge: true }) so any
-          // pre-existing bloated server arrays are actually replaced and shrunk under 1 MiB!
+          // Tier 1 size-safe fallback: strip ALL inline data: URLs across deliverables, tasks,
+          // comments, version_snapshots, AND legacy snapshots.
           try {
             stripAllInlineDataUrlsFromJob(cleanJob);
             await setDoc(docRef, cleanJob, { merge: true });
             console.warn(`[Firestore] Saved job ${job.job_number} via full inline-blob strip fallback.`);
             return true;
           } catch (stripErr) {
-            // Second-tier emergency fallback: also trim audit_logs & snapshots while preserving
-            // ALL delegated_tasks, deliverables metadata, comments, time_logs, and timer fields.
-            console.warn(`[Firestore] Strip fallback still large for ${job.job_number}, applying compact write:`, stripErr);
-            const compactJob: Record<string, any> = {
-              ...cleanJob,
-              snapshots: Array.isArray(cleanJob.snapshots) ? cleanJob.snapshots.slice(0, 5) : [],
-              audit_logs: Array.isArray(cleanJob.audit_logs) ? cleanJob.audit_logs.slice(0, 50) : []
-            };
-            await setDoc(docRef, compactJob, { merge: true });
-            return true;
+            // Tier 2 fallback: also trim audit_logs & version_snapshots while preserving ALL
+            // delegated_tasks, deliverables, comments, time_logs, and timer fields.
+            try {
+              console.warn(`[Firestore] Strip fallback still large for ${job.job_number}, applying compact write:`, stripErr);
+              const compactJob: Record<string, any> = {
+                ...cleanJob,
+                version_snapshots: Array.isArray(cleanJob.version_snapshots) ? cleanJob.version_snapshots.slice(0, 5) : [],
+                snapshots: Array.isArray(cleanJob.snapshots) ? cleanJob.snapshots.slice(0, 5) : [],
+                audit_logs: Array.isArray(cleanJob.audit_logs) ? cleanJob.audit_logs.slice(0, 50) : []
+              };
+              await setDoc(docRef, compactJob, { merge: true });
+              return true;
+            } catch (compactErr) {
+              // Tier 3 surgical fallback: overwrite the core operational fields (and drop bloated snapshots)
+              // so task completion & cloud attachments ALWAYS save cleanly.
+              console.warn(`[Firestore] Compact write still failed for ${job.job_number}, applying surgical updateDoc:`, compactErr);
+              const surgicalPatch: Record<string, any> = {
+                delegated_tasks: cleanJob.delegated_tasks || [],
+                deliverables: cleanJob.deliverables || [],
+                comments: cleanJob.comments || [],
+                time_logs: cleanJob.time_logs || [],
+                total_time_entries: cleanJob.total_time_entries ?? 0,
+                total_duration_minutes: cleanJob.total_duration_minutes ?? 0,
+                total_duration_hours: cleanJob.total_duration_hours ?? 0,
+                audit_logs: Array.isArray(cleanJob.audit_logs) ? cleanJob.audit_logs.slice(0, 30) : [],
+                version_snapshots: [],
+                snapshots: deleteField()
+              };
+              if (cleanJob.active_timer_start !== undefined) surgicalPatch.active_timer_start = cleanJob.active_timer_start;
+              if (cleanJob.active_timer_task !== undefined) surgicalPatch.active_timer_task = cleanJob.active_timer_task;
+              if (cleanJob.active_timer_drafter_id !== undefined) surgicalPatch.active_timer_drafter_id = cleanJob.active_timer_drafter_id;
+              if (cleanJob.active_timer_drafter_name !== undefined) surgicalPatch.active_timer_drafter_name = cleanJob.active_timer_drafter_name;
+              if (cleanJob.active_timer_delegated_task_id !== undefined) surgicalPatch.active_timer_delegated_task_id = cleanJob.active_timer_delegated_task_id;
+              if (cleanJob.paused_by_break !== undefined) surgicalPatch.paused_by_break = cleanJob.paused_by_break;
+              if (cleanJob.paused_timer_task !== undefined) surgicalPatch.paused_timer_task = cleanJob.paused_timer_task;
+              if (cleanJob.paused_timer_drafter_id !== undefined) surgicalPatch.paused_timer_drafter_id = cleanJob.paused_timer_drafter_id;
+              if (cleanJob.paused_timer_drafter_name !== undefined) surgicalPatch.paused_timer_drafter_name = cleanJob.paused_timer_drafter_name;
+              if (cleanJob.paused_elapsed_seconds !== undefined) surgicalPatch.paused_elapsed_seconds = cleanJob.paused_elapsed_seconds;
+              if (cleanJob.timer_explicit_stop_at !== undefined) surgicalPatch.timer_explicit_stop_at = cleanJob.timer_explicit_stop_at;
+              await updateDoc(docRef, surgicalPatch);
+              return true;
+            }
           }
         }
 

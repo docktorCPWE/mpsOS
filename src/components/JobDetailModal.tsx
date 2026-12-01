@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, AlertTriangle, CheckCircle2, Clock, FileText, Send, Plus, Trash2, Mail, ShieldAlert, Layers, User, Phone, MapPin, DollarSign, Calendar, RefreshCw, Play, Square, Download, FileSpreadsheet, History, Image, Upload, Paperclip, Sparkles, Maximize2, ExternalLink, FileCode, Edit3, Share2, ListTodo, Lock, RotateCcw, CheckCircle, Archive, Coffee, Receipt, AtSign, Reply, Bell, Users, CornerDownRight, MessageSquare, ChevronDown, Check, Tag, Building, Eye, List, LayoutGrid } from 'lucide-react';
+import { X, AlertTriangle, CheckCircle2, Clock, FileText, Send, Plus, Trash2, Mail, ShieldAlert, Layers, User, Phone, MapPin, DollarSign, Calendar, RefreshCw, Play, Square, Download, FileSpreadsheet, History, Image, Upload, Paperclip, Sparkles, Maximize2, ExternalLink, FileCode, Edit3, Share2, ListTodo, Lock, RotateCcw, CheckCircle, Archive, Coffee, Receipt, AtSign, Reply, Bell, Users, CornerDownRight, MessageSquare, ChevronDown, Check, Tag, Building, Eye, List, LayoutGrid, Loader2 } from 'lucide-react';
 import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge } from '../types';
 import { BlueprintCanvas } from './BlueprintCanvas';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
@@ -747,13 +747,25 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     }
   };
 
-  // New File Upload Form State
+  // New File Upload Form State (supports multi-file DWG + PDF + image uploads)
   const [fileTitle, setFileTitle] = useState('');
   const [fileCategory, setFileCategory] = useState<DeliverableFile['category']>('Floor Plan');
   const [fileVersion, setFileVersion] = useState('v1.0');
   const [fileChangeNotes, setFileChangeNotes] = useState('');
-  const [attachedFileUrl, setAttachedFileUrl] = useState<string>('');
-  const [attachedFileName, setAttachedFileName] = useState<string>('');
+  const [stagedDeliverables, setStagedDeliverables] = useState<Array<{
+    id: string;
+    name: string;
+    size: string;
+    type: string;
+    url: string;
+    category: DeliverableFile['category'];
+    uploadStatus: 'uploading' | 'ready' | 'error';
+    uploadProgress: number;
+    uploadError?: string;
+    rawFile?: File;
+  }>>([]);
+  const [isDeliverableDragOver, setIsDeliverableDragOver] = useState(false);
+  const [deliverableFormError, setDeliverableFormError] = useState('');
   const [previewModalFile, setPreviewModalFile] = useState<DeliverableFile | null>(null);
   const [previewModalBlobUrl, setPreviewModalBlobUrl] = useState<string | null>(null);
 
@@ -1478,27 +1490,143 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     onUpdateJob(updated);
   };
 
-  // Handle local file selection for deliverables (uses cloud attachment offloading so PDFs never bloat the job doc)
-  const handleDeliverableFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const detectDeliverableCategoryForFile = (fileName: string): DeliverableFile['category'] => {
+    const lower = (fileName || '').toLowerCase();
+    if (lower.endsWith('.dwg') || lower.endsWith('.dxf')) return 'CAD / DWG File';
+    if (lower.includes('foundation')) return 'Foundation Plan';
+    if (lower.includes('elevation')) return 'Exterior Elevations';
+    if (lower.includes('render') || /\.(jpg|jpeg|png|webp)$/i.test(lower)) return '3D Render';
+    if (lower.includes('electrical') || lower.includes('rcp')) return 'Electrical & Reflected Ceiling';
+    if (lower.endsWith('.pdf') && lower.includes('spec')) return 'PDF Specs';
+    return fileCategory || 'Floor Plan';
+  };
 
-    setAttachedFileName(file.name);
-    if (!fileTitle) {
-      const nameWithoutExt = file.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
-      setFileTitle(nameWithoutExt);
-    }
+  const uploadSingleDeliverableFile = async (stagedId: string, file: File) => {
     try {
       const res = await processFileForAttachment(file, {
         jobId: job.id,
-        uploadedBy: currentStaff?.name || job.assigned_drafter.split(',')[0] || 'Drafter Studio'
+        uploadedBy: currentStaff?.name || job.assigned_drafter.split(',')[0] || 'Drafter Studio',
+        onProgress: (percent) => {
+          setStagedDeliverables(prev =>
+            prev.map(item =>
+              item.id === stagedId
+                ? { ...item, uploadProgress: Math.max(item.uploadProgress, percent) }
+                : item
+            )
+          );
+        }
       });
-      setAttachedFileUrl(res.url);
+
+      if (!res.url) {
+        setStagedDeliverables(prev =>
+          prev.map(item =>
+            item.id === stagedId
+              ? {
+                  ...item,
+                  name: res.name,
+                  size: res.size,
+                  type: res.type,
+                  url: '',
+                  uploadStatus: 'error',
+                  uploadProgress: 0,
+                  uploadError: res.uploadError || 'Cloud upload failed. Click Retry.'
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      setStagedDeliverables(prev =>
+        prev.map(item =>
+          item.id === stagedId
+            ? {
+                ...item,
+                name: res.name,
+                size: res.size,
+                type: res.type,
+                url: res.url,
+                uploadStatus: 'ready',
+                uploadProgress: 100,
+                uploadError: undefined
+              }
+            : item
+        )
+      );
     } catch (err) {
       console.warn('Error uploading deliverable file:', err);
-    } finally {
-      e.target.value = '';
+      setStagedDeliverables(prev =>
+        prev.map(item =>
+          item.id === stagedId
+            ? {
+                ...item,
+                uploadStatus: 'error',
+                uploadProgress: 0,
+                uploadError: 'Unexpected upload error. Click Retry.'
+              }
+            : item
+        )
+      );
     }
+  };
+
+  const queueDeliverableFiles = (files: File[]) => {
+    if (!files || files.length === 0) return;
+    setDeliverableFormError('');
+    const baseTs = Date.now();
+    const batch = files.map((file, idx) => {
+      const formattedSize = file.size < 1024 * 1024
+        ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+        : `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+      return {
+        id: `staged-deliv-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        size: formattedSize,
+        type: file.type || 'application/octet-stream',
+        url: '',
+        category: detectDeliverableCategoryForFile(file.name),
+        uploadStatus: 'uploading' as const,
+        uploadProgress: 5,
+        rawFile: file
+      };
+    });
+
+    if (!fileTitle && batch.length === 1) {
+      const nameWithoutExt = batch[0].name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
+      setFileTitle(nameWithoutExt);
+      setFileCategory(batch[0].category);
+    } else if (!fileTitle && batch.length > 1) {
+      setFileTitle(`${batch.length} Drawing Sheets (${batch[0].name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ")})`);
+    }
+
+    setStagedDeliverables(prev => [...prev, ...batch]);
+    batch.forEach(item => {
+      if (item.rawFile) {
+        void uploadSingleDeliverableFile(item.id, item.rawFile);
+      }
+    });
+  };
+
+  // Handle multi-file selection for deliverables (uses cloud attachment offloading so PDFs/DWGs never bloat the job doc)
+  const handleDeliverableFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    queueDeliverableFiles(Array.from(files));
+    e.target.value = '';
+  };
+
+  const handleRetryDeliverableFile = (stagedId: string) => {
+    const target = stagedDeliverables.find(d => d.id === stagedId);
+    if (!target?.rawFile) return;
+    setDeliverableFormError('');
+    setStagedDeliverables(prev =>
+      prev.map(item =>
+        item.id === stagedId
+          ? { ...item, uploadStatus: 'uploading', uploadProgress: 5, uploadError: undefined }
+          : item
+      )
+    );
+    void uploadSingleDeliverableFile(stagedId, target.rawFile);
   };
 
   // Handle comment file attachment (uses cloud attachment offloading so PDFs never cause job comments to fail saving)
@@ -1708,54 +1836,116 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     setShowTagDropdown(false);
   };
 
-  // Upload CAD Sheet / Deliverable
+  // Upload CAD Sheet(s) / Deliverables (supports single or multi-file DWG + PDF batches)
   const handleUploadDeliverable = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fileTitle.trim()) return;
+    setDeliverableFormError('');
 
-    const drafterName = job.assigned_drafter.split(',')[0] || 'Drafter Studio';
-    const finalUrl = attachedFileUrl || (
-      fileCategory === '3D Render' ? 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1200&q=80' :
-      fileCategory === 'Exterior Elevations' ? 'https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&w=1200&q=80' :
-      'https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1200&q=80'
-    );
+    const uploadingItems = stagedDeliverables.filter(f => f.uploadStatus === 'uploading');
+    if (uploadingItems.length > 0) {
+      setDeliverableFormError(`Please wait for ${uploadingItems.length} file${uploadingItems.length === 1 ? '' : 's'} to finish uploading to the cloud.`);
+      return;
+    }
 
-    const newFile: DeliverableFile = {
-      id: `d-${Date.now()}`,
-      title: fileTitle.trim(),
-      category: fileCategory,
-      version: fileVersion.trim() || 'v1.0',
-      uploadedAt: new Date().toISOString(),
-      fileSize: attachedFileName ? `${(Math.random() * 5 + 1).toFixed(1)} MB` : '6.4 MB',
-      previewType: fileCategory === '3D Render' ? 'render_image' : fileCategory === 'CAD / DWG File' ? 'cad_file' : 'canvas_floorplan',
-      fileUrl: finalUrl,
-      fileName: attachedFileName || `${fileTitle.trim().replace(/\s+/g, '_')}_${fileVersion}.png`,
-      changeNotes: fileChangeNotes.trim(),
-      authorDrafter: drafterName
-    };
+    const failedItems = stagedDeliverables.filter(f => f.uploadStatus === 'error');
+    if (failedItems.length > 0) {
+      setDeliverableFormError(`${failedItems.length} file${failedItems.length === 1 ? '' : 's'} failed to upload. Click Retry or remove them before publishing.`);
+      return;
+    }
 
-    // Auto publish a comment to Messages & Notes so customer sees it in chat thread too!
+    const readyStaged = stagedDeliverables.filter(f => f.uploadStatus === 'ready' && f.url);
+    if (!fileTitle.trim() && readyStaged.length === 0) {
+      setDeliverableFormError('Please enter a sheet title or attach at least one file.');
+      return;
+    }
+
+    const drafterName = currentStaff?.name || job.assigned_drafter.split(',')[0] || 'Drafter Studio';
+    const nowIso = new Date().toISOString();
+    const versionStr = fileVersion.trim() || 'v1.0';
+    const notesStr = fileChangeNotes.trim();
+
+    const newDeliverables: DeliverableFile[] = readyStaged.length > 0
+      ? readyStaged.map((item, idx) => {
+          const isImg = item.name.match(/\.(jpg|jpeg|png|webp|gif|svg|bmp)$/i) !== null ||
+                        Boolean(item.type?.startsWith('image/')) ||
+                        Boolean(item.url?.startsWith('data:image'));
+          const isPdf = !isImg && (item.name.toLowerCase().endsWith('.pdf') || Boolean(item.type?.includes('pdf')));
+          const isCad = !isImg && !isPdf && (item.name.toLowerCase().endsWith('.dwg') || item.name.toLowerCase().endsWith('.dxf') || item.category === 'CAD / DWG File');
+          const previewType: DeliverableFile['previewType'] = isImg
+            ? 'render_image'
+            : isPdf
+            ? 'pdf_spec'
+            : isCad
+            ? 'cad_file'
+            : item.category === 'Exterior Elevations'
+            ? 'canvas_elevation'
+            : 'pdf_spec';
+
+          const cleanFileTitle = item.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
+          const itemTitle = readyStaged.length === 1 && fileTitle.trim() ? fileTitle.trim() : cleanFileTitle;
+
+          return {
+            id: `d-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            title: itemTitle,
+            category: item.category,
+            version: versionStr,
+            uploadedAt: nowIso,
+            fileSize: item.size,
+            previewType,
+            fileUrl: item.url,
+            fileName: item.name,
+            changeNotes: notesStr,
+            authorDrafter: drafterName
+          };
+        })
+      : [
+          {
+            id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: fileTitle.trim(),
+            category: fileCategory,
+            version: versionStr,
+            uploadedAt: nowIso,
+            fileSize: '6.4 MB',
+            previewType: fileCategory === '3D Render' ? 'render_image' : fileCategory === 'CAD / DWG File' ? 'cad_file' : 'canvas_floorplan',
+            fileUrl:
+              fileCategory === '3D Render'
+                ? 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1200&q=80'
+                : fileCategory === 'Exterior Elevations'
+                ? 'https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&w=1200&q=80'
+                : 'https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1200&q=80',
+            fileName: `${fileTitle.trim().replace(/\s+/g, '_')}_${versionStr}.png`,
+            changeNotes: notesStr,
+            authorDrafter: drafterName
+          }
+        ];
+
+    const summaryTitle = newDeliverables.length === 1
+      ? newDeliverables[0].title
+      : `${newDeliverables.length} Deliverables (${newDeliverables.map(d => d.fileName).join(', ')})`;
+
+    // Auto publish a comment to Messages & Notes so team & customer see all published files in the thread too
     const publishComment: JobComment = {
-      id: `c-deliv-${Date.now()}`,
+      id: `c-deliv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       author: drafterName,
+      authorId: currentStaff?.id,
       role: 'drafter' as const,
-      text: `📁 NEW DELIVERABLE PUBLISHED: ${newFile.title} (${newFile.category} - ${newFile.version})${newFile.changeNotes ? `\n\n📝 Drafter Notes on Revisions:\n"${newFile.changeNotes}"` : ''}`,
-      timestamp: new Date().toISOString(),
-      attachmentUrl: finalUrl,
-      attachmentName: newFile.fileName
+      text: `📁 NEW DELIVERABLE${newDeliverables.length > 1 ? 'S' : ''} PUBLISHED: ${summaryTitle} (${versionStr})${notesStr ? `\n\n📝 Drafter Notes on Revisions:\n"${notesStr}"` : ''}`,
+      timestamp: nowIso,
+      attachmentUrl: newDeliverables[0]?.fileUrl,
+      attachmentName: newDeliverables[0]?.fileName
     };
 
     const updated: Job = {
       ...job,
-      deliverables: [newFile, ...job.deliverables],
+      deliverables: [...newDeliverables, ...job.deliverables],
       comments: [...job.comments, publishComment],
       audit_logs: [
         {
           id: `a-${Date.now()}`,
           action: 'CAD Sheet & Render Published',
           performedBy: drafterName,
-          timestamp: new Date().toISOString(),
-          details: `Published deliverable "${fileTitle}" (${fileVersion}). Change notes: ${fileChangeNotes || 'None'}`
+          timestamp: nowIso,
+          details: `Published ${newDeliverables.length} deliverable(s): ${summaryTitle} (${versionStr}). Change notes: ${notesStr || 'None'}`
         },
         ...job.audit_logs
       ]
@@ -1767,16 +1957,16 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     setFileTitle('');
     setFileVersion('v1.0');
     setFileChangeNotes('');
-    setAttachedFileUrl('');
-    setAttachedFileName('');
+    setStagedDeliverables([]);
+    setDeliverableFormError('');
 
     // Trigger email notice
     onTriggerEmail({
       recipientEmail: job.customer_email,
       recipientName: job.customer_name,
-      subject: `New Plan / Render Published for Job #${job.job_number}: ${newFile.title}`,
-      body: `Dear ${job.customer_name},\n\nYour assigned drafter (${drafterName}) has published a new drawing deliverable:\n\nTitle: ${newFile.title} (${newFile.version})\nCategory: ${newFile.category}\n${newFile.changeNotes ? `Drafter Revision Notes: "${newFile.changeNotes}"\n\n` : ''}Please visit your customer portal to view the attached renderings/plans and provide feedback.`,
-      timestamp: new Date().toISOString(),
+      subject: `New Plan / Render Published for Job #${job.job_number}: ${summaryTitle}`,
+      body: `Dear ${job.customer_name},\n\nYour assigned drafter (${drafterName}) has published ${newDeliverables.length} new drawing deliverable(s):\n\n${newDeliverables.map(d => `• ${d.title} (${d.category} — ${d.version})`).join('\n')}\n${notesStr ? `\nDrafter Revision Notes: "${notesStr}"\n` : ''}\nPlease visit your customer portal to view the attached renderings/plans and provide feedback.`,
+      timestamp: nowIso,
       jobId: job.id,
       jobNumber: job.job_number
     });
@@ -3770,7 +3960,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       onChange={(e) => setFileTitle(e.target.value)}
                       placeholder="e.g. Front & Rear 3D Concept Elevation"
                       className="w-full bg-white border border-slate-300 p-2 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-blue-500"
-                      required
+                      required={stagedDeliverables.length === 0}
                     />
                   </div>
 
@@ -3803,17 +3993,55 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   </div>
                 </div>
 
-                {/* File Attachment Picker & Preset Quick Buttons */}
-                <div className="space-y-2">
-                  <label className="block text-[10px] font-bold uppercase text-slate-500">Attach Image File / CAD Asset</label>
+                {/* File Attachment Picker (Multi-file + Drag & Drop) & Preset Quick Buttons */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="block text-[10px] font-bold uppercase text-slate-500">
+                      Attach Files / CAD Drawings (Multi-File Supported — DWG, PDF, Images up to 35 MB each)
+                    </label>
+                    {stagedDeliverables.length > 0 && (
+                      <span className="text-[10px] font-mono bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded">
+                        {stagedDeliverables.filter(f => f.uploadStatus === 'ready').length} of {stagedDeliverables.length} ready
+                      </span>
+                    )}
+                  </div>
                   
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                    <label className="cursor-pointer bg-white border border-dashed border-blue-300 hover:border-blue-500 hover:bg-blue-50/50 p-2.5 rounded-xl transition flex items-center justify-center gap-2 text-xs text-blue-700 font-semibold shadow-2xs shrink-0">
+                    <label
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDeliverableDragOver(true);
+                      }}
+                      onDragEnter={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDeliverableDragOver(true);
+                      }}
+                      onDragLeave={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDeliverableDragOver(false);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDeliverableDragOver(false);
+                        if (e.dataTransfer?.files?.length) {
+                          queueDeliverableFiles(Array.from(e.dataTransfer.files));
+                        }
+                      }}
+                      className={`cursor-pointer border border-dashed p-2.5 rounded-xl transition flex items-center justify-center gap-2 text-xs font-semibold shadow-2xs shrink-0 ${
+                        isDeliverableDragOver
+                          ? 'bg-emerald-50 border-emerald-500 text-emerald-700 ring-2 ring-emerald-200'
+                          : 'bg-white border-blue-300 hover:border-blue-500 hover:bg-blue-50/50 text-blue-700'
+                      }`}
+                    >
                       <Paperclip className="w-4 h-4 text-blue-600" />
-                      <span>Choose File from Computer...</span>
+                      <span>{isDeliverableDragOver ? 'Drop Files Here...' : 'Choose or Drop Multiple Files...'}</span>
                       <input
                         type="file"
-                        accept="image/*,.pdf,.dwg,.dxf"
+                        multiple
                         onChange={handleDeliverableFileSelect}
                         className="hidden"
                       />
@@ -3825,8 +4053,20 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setAttachedFileUrl('https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1200&q=80');
-                          setAttachedFileName('Modern_Farmhouse_3D_Render.jpg');
+                          const sampleId = `sample-${Date.now()}-render`;
+                          setStagedDeliverables(prev => [
+                            ...prev,
+                            {
+                              id: sampleId,
+                              name: 'Modern_Farmhouse_3D_Render.jpg',
+                              size: '2.9 MB',
+                              type: 'image/jpeg',
+                              url: 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1200&q=80',
+                              category: '3D Render',
+                              uploadStatus: 'ready',
+                              uploadProgress: 100
+                            }
+                          ]);
                           if (!fileTitle) setFileTitle('Modern Farmhouse 3D Perspective Render');
                           setFileCategory('3D Render');
                         }}
@@ -3837,8 +4077,20 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setAttachedFileUrl('https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1200&q=80');
-                          setAttachedFileName('Floorplan_CAD_Drawing_Main.png');
+                          const sampleId = `sample-${Date.now()}-cad`;
+                          setStagedDeliverables(prev => [
+                            ...prev,
+                            {
+                              id: sampleId,
+                              name: 'Floorplan_CAD_Drawing_Main.png',
+                              size: '4.1 MB',
+                              type: 'image/png',
+                              url: 'https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1200&q=80',
+                              category: 'Floor Plan',
+                              uploadStatus: 'ready',
+                              uploadProgress: 100
+                            }
+                          ]);
                           if (!fileTitle) setFileTitle('Main Floor CAD Layout & Dimensions');
                           setFileCategory('Floor Plan');
                         }}
@@ -3849,8 +4101,20 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setAttachedFileUrl('https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&w=1200&q=80');
-                          setAttachedFileName('Front_Elevation_Concept.jpg');
+                          const sampleId = `sample-${Date.now()}-elev`;
+                          setStagedDeliverables(prev => [
+                            ...prev,
+                            {
+                              id: sampleId,
+                              name: 'Front_Elevation_Concept.jpg',
+                              size: '3.2 MB',
+                              type: 'image/jpeg',
+                              url: 'https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?auto=format&fit=crop&w=1200&q=80',
+                              category: 'Exterior Elevations',
+                              uploadStatus: 'ready',
+                              uploadProgress: 100
+                            }
+                          ]);
                           if (!fileTitle) setFileTitle('Front Exterior Architectural Elevation');
                           setFileCategory('Exterior Elevations');
                         }}
@@ -3861,32 +4125,114 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                     </div>
                   </div>
 
-                  {/* Attached File Preview Bar */}
-                  {attachedFileUrl && (
-                    <div className="bg-blue-50 border border-blue-200 p-2.5 rounded-xl flex items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-3 overflow-hidden">
-                        {!isCloudFileUrl(attachedFileUrl) && (attachedFileUrl.startsWith('data:image') || /^https?:\/\//i.test(attachedFileUrl)) ? (
-                          <img src={attachedFileUrl} alt="Attached Preview" className="w-10 h-10 object-cover rounded-lg border border-blue-300 shrink-0" />
-                        ) : (
-                          <div className="w-10 h-10 rounded-lg border border-blue-300 bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
-                            <FileText className="w-5 h-5" />
+                  {/* Staged Multi-File List with Live Cloud Progress */}
+                  {stagedDeliverables.length > 0 && (
+                    <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                      {stagedDeliverables.map((item) => {
+                        const isItemUploading = item.uploadStatus === 'uploading';
+                        const isItemError = item.uploadStatus === 'error';
+                        return (
+                          <div
+                            key={item.id}
+                            className={`p-2.5 rounded-xl border text-xs ${
+                              isItemError
+                                ? 'bg-red-50 border-red-200'
+                                : isItemUploading
+                                ? 'bg-blue-50/70 border-blue-200'
+                                : 'bg-blue-50 border-blue-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                {!isItemUploading && !isItemError && !isCloudFileUrl(item.url) && (item.url.startsWith('data:image') || /^https?:\/\//i.test(item.url)) ? (
+                                  <img src={item.url} alt="Attached Preview" className="w-9 h-9 object-cover rounded-lg border border-blue-300 shrink-0" />
+                                ) : (
+                                  <div className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                                    isItemError
+                                      ? 'border-red-300 bg-red-100 text-red-700'
+                                      : 'border-blue-300 bg-blue-100 text-blue-700'
+                                  }`}>
+                                    {isItemUploading ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : isItemError ? (
+                                      <AlertTriangle className="w-4 h-4" />
+                                    ) : (
+                                      <FileText className="w-4 h-4" />
+                                    )}
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <p className="font-bold text-slate-900 truncate">{item.name}</p>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[10px] text-slate-500 font-mono">{item.size}</span>
+                                    {isItemUploading && (
+                                      <span className="text-[10px] text-blue-700 font-semibold">
+                                        Uploading to cloud ({item.uploadProgress}%)...
+                                      </span>
+                                    )}
+                                    {item.uploadStatus === 'ready' && (
+                                      <span className="text-[10px] text-emerald-700 font-semibold">
+                                        Uploaded to cloud • Ready to publish
+                                      </span>
+                                    )}
+                                    {isItemError && (
+                                      <span className="text-[10px] text-red-700 font-semibold">
+                                        {item.uploadError || 'Upload failed'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isItemError && item.rawFile && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRetryDeliverableFile(item.id)}
+                                    className="bg-red-600 hover:bg-red-700 text-white text-[10px] font-bold px-2 py-1 rounded-lg flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RefreshCw className="w-3 h-3" />
+                                    <span>Retry</span>
+                                  </button>
+                                )}
+                                <select
+                                  value={item.category}
+                                  onChange={(e) => {
+                                    const nextCat = e.target.value as DeliverableFile['category'];
+                                    setStagedDeliverables(prev =>
+                                      prev.map(d => (d.id === item.id ? { ...d, category: nextCat } : d))
+                                    );
+                                  }}
+                                  className="bg-white border border-slate-300 text-slate-700 text-[10px] font-semibold rounded-lg px-1.5 py-1"
+                                >
+                                  <option value="Floor Plan">Floor Plan</option>
+                                  <option value="Exterior Elevations">Exterior Elevations</option>
+                                  <option value="Foundation Plan">Foundation Plan</option>
+                                  <option value="Electrical & Reflected Ceiling">Electrical & Ceiling</option>
+                                  <option value="3D Render">3D Render</option>
+                                  <option value="PDF Specs">PDF Specs</option>
+                                  <option value="CAD / DWG File">CAD / DWG File</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => setStagedDeliverables(prev => prev.filter(d => d.id !== item.id))}
+                                  className="text-slate-400 hover:text-red-600 transition p-1 cursor-pointer"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+                            {isItemUploading && (
+                              <div className="mt-1.5 w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+                                <div
+                                  className="h-full bg-blue-600 rounded-full transition-all duration-200"
+                                  style={{ width: `${Math.max(8, item.uploadProgress)}%` }}
+                                />
+                              </div>
+                            )}
                           </div>
-                        )}
-                        <div className="truncate">
-                          <p className="font-bold text-blue-950 truncate">{attachedFileName || 'File Attached'}</p>
-                          <p className="text-[10px] text-blue-700">Uploaded to cloud • Ready to publish</p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAttachedFileUrl('');
-                          setAttachedFileName('');
-                        }}
-                        className="text-slate-400 hover:text-red-600 transition p-1"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -3906,13 +4252,31 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   />
                 </div>
 
+                {deliverableFormError && (
+                  <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{deliverableFormError}</span>
+                  </div>
+                )}
+
                 <div className="flex justify-end pt-1">
                   <button
                     type="submit"
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition shadow-sm flex items-center gap-2"
+                    disabled={stagedDeliverables.some(f => f.uploadStatus === 'uploading')}
+                    className="bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs px-5 py-2.5 rounded-xl transition shadow-sm flex items-center gap-2 cursor-pointer"
                   >
-                    <Upload className="w-4 h-4" />
-                    <span>Publish Deliverable & Notify Client</span>
+                    {stagedDeliverables.some(f => f.uploadStatus === 'uploading') ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Upload className="w-4 h-4" />
+                    )}
+                    <span>
+                      {stagedDeliverables.some(f => f.uploadStatus === 'uploading')
+                        ? 'Uploading Files to Cloud...'
+                        : stagedDeliverables.length > 1
+                        ? `Publish ${stagedDeliverables.length} Deliverables & Notify Client`
+                        : 'Publish Deliverable & Notify Client'}
+                    </span>
                   </button>
                 </div>
               </form>

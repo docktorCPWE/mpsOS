@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Send, Paperclip, FileText, CheckCircle2, UserCheck, AlertCircle, Calendar, Sparkles, Upload, FileCheck, Trash2, ArrowRight } from 'lucide-react';
+import { X, Send, Paperclip, FileText, CheckCircle2, UserCheck, AlertCircle, Calendar, Sparkles, Upload, FileCheck, Trash2, ArrowRight, Loader2, RefreshCw } from 'lucide-react';
 import { Job, DelegatedWorkItem, TaskAttachment, StaffUser } from '../types';
 import { STAFF_USERS } from '../data/mockData';
 import { processFileForAttachment } from '../utils/attachmentUtils';
@@ -119,9 +119,14 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
   });
   const [neededWorkDescription, setNeededWorkDescription] = useState('');
   const [notes, setNotes] = useState('');
-  const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
+  const [attachments, setAttachments] = useState<Array<TaskAttachment & {
+    uploadStatus?: 'uploading' | 'ready' | 'error';
+    uploadProgress?: number;
+    uploadError?: string;
+    rawFile?: File;
+  }>>([]);
   const [notifyDrafter, setNotifyDrafter] = useState(true);
-  const [isUploading, setIsUploading] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   // Track initialization per modal session & whether the user explicitly chose a drafter.
@@ -156,52 +161,158 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
 
   if (!isOpen) return null;
 
+  const uploadingCount = attachments.filter(a => a.uploadStatus === 'uploading').length;
+  const failedUploadCount = attachments.filter(a => a.uploadStatus === 'error').length;
+  const isUploading = uploadingCount > 0;
+
   const handleAddSampleFile = (sample: TaskAttachment) => {
     if (!attachments.some(a => a.name === sample.name)) {
-      setAttachments(prev => [...prev, { ...sample, id: `att-${Date.now()}-${Math.random()}` }]);
+      setAttachments(prev => [
+        ...prev,
+        {
+          ...sample,
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          uploadStatus: 'ready',
+          uploadProgress: 100
+        }
+      ]);
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const uploadDelegatedAttachment = async (attId: string, file: File) => {
+    try {
+      const res = await processFileForAttachment(file, {
+        jobId: job.id,
+        uploadedBy: currentStaff.name,
+        onProgress: (percent) => {
+          setAttachments(prev =>
+            prev.map(item =>
+              item.id === attId
+                ? { ...item, uploadProgress: Math.max(item.uploadProgress || 0, percent) }
+                : item
+            )
+          );
+        }
+      });
+
+      if (!res.url) {
+        setAttachments(prev =>
+          prev.map(item =>
+            item.id === attId
+              ? {
+                  ...item,
+                  name: res.name,
+                  size: res.size,
+                  type: res.type,
+                  url: '',
+                  uploadStatus: 'error',
+                  uploadProgress: 0,
+                  uploadError: res.uploadError || 'Upload failed. Click Retry.'
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      setAttachments(prev =>
+        prev.map(item =>
+          item.id === attId
+            ? {
+                ...item,
+                name: res.name,
+                size: res.size,
+                type: res.type,
+                url: res.url,
+                uploadStatus: 'ready',
+                uploadProgress: 100,
+                uploadError: undefined
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      console.warn('Error processing delegated attachment:', err);
+      setAttachments(prev =>
+        prev.map(item =>
+          item.id === attId
+            ? {
+                ...item,
+                uploadStatus: 'error',
+                uploadProgress: 0,
+                uploadError: 'Unexpected error uploading file. Click Retry.'
+              }
+            : item
+        )
+      );
+    }
+  };
+
+  const queueDelegatedFiles = (fileList: File[]) => {
+    if (!fileList || fileList.length === 0) return;
+    setFormError(null);
+    const baseTs = Date.now();
+    const staged = fileList.map((file, index) => {
+      const formattedSize = file.size < 1024 * 1024
+        ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+        : `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+      return {
+        id: `att-upload-${baseTs}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        size: formattedSize,
+        type: file.type || 'application/octet-stream',
+        url: '',
+        uploadStatus: 'uploading' as const,
+        uploadProgress: 5,
+        rawFile: file
+      };
+    });
+
+    setAttachments(prev => [...prev, ...staged]);
+    staged.forEach(item => {
+      if (item.rawFile) {
+        void uploadDelegatedAttachment(item.id, item.rawFile);
+      }
+    });
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    queueDelegatedFiles(Array.from(files));
+    e.target.value = '';
+  };
 
-    setIsUploading(true);
-    const fileList = Array.from(files) as File[];
-
-    try {
-      const processed = await Promise.all(
-        fileList.map(async (file, index) => {
-          const res = await processFileForAttachment(file, {
-            jobId: job.id,
-            uploadedBy: currentStaff.name
-          });
-          return {
-            id: `att-upload-${Date.now()}-${index}`,
-            name: res.name,
-            size: res.size,
-            type: res.type,
-            url: res.url
-          };
-        })
-      );
-
-      setAttachments(prev => [...prev, ...processed]);
-    } catch (err) {
-      console.warn('Error processing attachments:', err);
-    } finally {
-      setIsUploading(false);
-      e.target.value = '';
-    }
+  const handleRetryAttachment = (attId: string) => {
+    const target = attachments.find(a => a.id === attId);
+    if (!target?.rawFile) return;
+    setFormError(null);
+    setAttachments(prev =>
+      prev.map(item =>
+        item.id === attId
+          ? { ...item, uploadStatus: 'uploading', uploadProgress: 5, uploadError: undefined }
+          : item
+      )
+    );
+    void uploadDelegatedAttachment(attId, target.rawFile);
   };
 
   const handleRemoveAttachment = (id: string) => {
     setAttachments(prev => prev.filter(a => a.id !== id));
+    setFormError(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    if (isUploading) {
+      setFormError(`Please wait for ${uploadingCount} file${uploadingCount === 1 ? '' : 's'} to finish uploading before delegating.`);
+      return;
+    }
+    if (failedUploadCount > 0) {
+      setFormError(`${failedUploadCount} file${failedUploadCount === 1 ? '' : 's'} failed to upload. Click Retry or remove them before delegating.`);
+      return;
+    }
     if (!componentTitle.trim()) {
       setFormError('Please provide a component title for the delegated work.');
       return;
@@ -216,6 +327,18 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
       availableStaff.find(s => s.name.trim().toLowerCase() === assignedLower) ||
       availableStaff.find(s => s.name.trim().toLowerCase().includes(assignedLower)) ||
       STAFF_USERS.find(s => s.name.trim().toLowerCase() === assignedLower);
+
+    const cleanAttachments: TaskAttachment[] = attachments
+      .filter(a => a.uploadStatus !== 'error' && a.uploadStatus !== 'uploading')
+      .map(a => ({
+        id: a.id,
+        name: a.name,
+        size: a.size,
+        type: a.type,
+        url: a.url,
+        uploadedAt: a.uploadedAt || new Date().toISOString(),
+        uploadedBy: a.uploadedBy || currentStaff.name
+      }));
 
     const newTask: DelegatedWorkItem = {
       id: `del-${Date.now()}`,
@@ -233,7 +356,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
       neededWorkDescription: neededWorkDescription.trim() || undefined,
       notes: notes.trim() || undefined,
       status: 'Pending',
-      attachments: attachments.length > 0 ? attachments : undefined
+      attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined
     };
 
     onDelegateTask(newTask, notifyDrafter);
@@ -445,23 +568,47 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
             />
           </div>
 
-          {/* File Attachments Section */}
-          <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
-            <div className="flex items-center justify-between">
+          {/* File Attachments Section (supports drag-and-drop & multi-file DWG + PDF) */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOver(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOver(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOver(false);
+              if (e.dataTransfer?.files?.length) {
+                queueDelegatedFiles(Array.from(e.dataTransfer.files));
+              }
+            }}
+            className={`p-4 rounded-xl border space-y-3 transition ${
+              isDraggingOver
+                ? 'bg-blue-50 border-blue-500 ring-2 ring-blue-200'
+                : 'bg-slate-50 border-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
                 <h4 className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
                   <Paperclip className="w-4 h-4 text-blue-600" />
-                  <span>File Attachments & CAD Drawings ({attachments.length})</span>
+                  <span>File Attachments & CAD Drawings ({attachments.filter(a => a.uploadStatus !== 'uploading' && a.uploadStatus !== 'error').length})</span>
                 </h4>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Attach reference blueprints, CAD sketches, surveys, or redlines for the delegated drafter.
+                  Upload or drag & drop multiple reference blueprints, DWG files, PDFs, or surveys (up to 35 MB each).
                 </p>
               </div>
 
               {/* Upload Input */}
               <label className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg shadow-2xs cursor-pointer transition">
                 <Upload className="w-3.5 h-3.5" />
-                <span>Upload File</span>
+                <span>Upload Files</span>
                 <input
                   type="file"
                   multiple
@@ -494,29 +641,79 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
             {/* Attached Files List */}
             {attachments.length > 0 && (
               <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
-                {attachments.map((file) => (
-                  <div
-                    key={file.id}
-                    className="flex items-center justify-between p-2 bg-white rounded-lg border border-slate-200 text-xs shadow-2xs"
-                  >
-                    <div className="flex items-center gap-2">
-                      <FileCheck className="w-4 h-4 text-emerald-600" />
-                      <div>
-                        <span className="font-semibold text-slate-800 block">{file.name}</span>
-                        <span className="text-[10px] text-slate-400">{file.size}</span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveAttachment(file.id)}
-                      className="p-1 text-slate-400 hover:text-red-600 rounded transition"
-                      title="Remove attachment"
+                {attachments.map((file) => {
+                  const isFileUploading = file.uploadStatus === 'uploading';
+                  const isFileError = file.uploadStatus === 'error';
+                  return (
+                    <div
+                      key={file.id}
+                      className={`p-2 rounded-lg border text-xs shadow-2xs ${
+                        isFileError
+                          ? 'bg-red-50 border-red-200'
+                          : isFileUploading
+                          ? 'bg-blue-50/60 border-blue-200'
+                          : 'bg-white border-slate-200'
+                      }`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {isFileUploading ? (
+                            <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                          ) : isFileError ? (
+                            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                          ) : (
+                            <FileCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold text-slate-800 block truncate">{file.name}</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10px] text-slate-400">{file.size}</span>
+                              {isFileUploading && (
+                                <span className="text-[10px] text-blue-700 font-semibold">
+                                  Uploading ({file.uploadProgress || 5}%)...
+                                </span>
+                              )}
+                              {isFileError && (
+                                <span className="text-[10px] text-red-700 font-semibold">
+                                  {file.uploadError || 'Upload failed'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isFileError && file.rawFile && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetryAttachment(file.id)}
+                              className="bg-red-600 hover:bg-red-700 text-white text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAttachment(file.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 rounded transition cursor-pointer"
+                            title="Remove attachment"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {isFileUploading && (
+                        <div className="mt-1.5 w-full h-1 bg-blue-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 rounded-full transition-all duration-200"
+                            style={{ width: `${Math.max(8, file.uploadProgress || 5)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -559,10 +756,19 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
 
             <button
               type="submit"
-              className="flex items-center gap-2 px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition active:scale-95 cursor-pointer"
+              disabled={isUploading}
+              className="flex items-center gap-2 px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-xl shadow-md transition active:scale-95 cursor-pointer"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>Delegate Component & Notify {assignedTo.split(' ')[0]}</span>
+              {isUploading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isUploading
+                  ? `Uploading ${uploadingCount} File${uploadingCount === 1 ? '' : 's'}...`
+                  : `Delegate Component & Notify ${assignedTo.split(' ')[0]}`}
+              </span>
             </button>
           </div>
 
