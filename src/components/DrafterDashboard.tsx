@@ -9,6 +9,7 @@ import { RequestRevisionModal } from './RequestRevisionModal';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
 import { downloadFileFromUrl, createBlobUrlFromDataUrl, openFileInNewTab } from '../utils/attachmentUtils';
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
+import { isUserGregHyatt } from '../utils/gregDevTimeService';
 
 interface DrafterDashboardProps {
   jobs: Job[];
@@ -164,6 +165,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   // Authorized users who can view all cards and switch between boards: Kyle, Jason, Drew, Ethan, Greg Hyatt
   const isAllCardsAuthorized = canViewAllProjectCards(currentStaff);
   const isIndividualDrafter = !isAllCardsAuthorized;
+  const isGregHyattView = isUserGregHyatt(currentStaff);
 
   // Authorization for team workload matrix: Greg, Kyle, Jason, Drew, Ethan, and delegated leads
   const canViewWorkloadMatrix = Boolean(
@@ -1015,7 +1017,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       </div>
 
       {/* --- DELEGATION COMMAND HUB / MY WORK QUEUE PANEL --- */}
-      {allDelegatedTasks.length > 0 && (
+      {!isGregHyattView && allDelegatedTasks.length > 0 && (
         <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
           
           {/* Panel Header */}
