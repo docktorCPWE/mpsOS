@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply } from './types';
-import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
+import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff } from './utils/mentionUtils';
 import { 
   isUserGregHyatt, 
@@ -32,6 +32,7 @@ import {
   saveChatMessageToFirestore,
   deleteChatMessageFromFirestore,
   hideChatMessagesForStaffInFirestore,
+  unhideChatMessagesForStaffInFirestore,
   markChatMessagesAsReadInFirestore,
   purgeDummyDataFromFirestore,
   subscribeToAuth,
@@ -132,6 +133,7 @@ export default function App() {
   const [timeCards, setTimeCards] = useState<TimeCardShift[]>([]);
   const [pausedJobsNotice, setPausedJobsNotice] = useState<{ jobNumbers: string[]; devProjects?: string[]; remoteSignedOut?: boolean; type: 'paused' | 'resumed' | 'clock_out_stopped' } | null>(null);
   const [remoteLogoutNotice, setRemoteLogoutNotice] = useState<string | null>(null);
+  const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
 
   // Greg Hyatt Dev Project Cards & Timesheet State
   const [devCards, setDevCards] = useState<GregDevProjectCard[]>(() => getStoredGregDevCards());
@@ -194,11 +196,11 @@ export default function App() {
     paused_elapsed_seconds?: number;
   }>>({});
   const pendingJobTaskMutationRef = useRef<Record<string, Record<string, { atMs: number; task: DelegatedWorkItem; retryAttempted?: boolean }>>>({});
-  const pendingJobCommentMutationRef = useRef<Record<string, Record<string, { atMs: number; comment: JobComment; retryAttempted?: boolean }>>>({});
+  const pendingJobCommentMutationRef = useRef<Record<string, Record<string, { atMs: number; comment: JobComment; retryAttempted?: boolean }>>>(getStoredPendingJobComments());
   const pendingJobDeliverableMutationRef = useRef<Record<string, Record<string, { atMs: number; deliverable: DeliverableFile; retryAttempted?: boolean }>>>({});
-  const pendingChatSendRef = useRef<Record<string, { atMs: number; message: ChatMessage; retryCount: number; lastRetryAtMs: number; failed?: boolean }>>({});
+  const pendingChatSendRef = useRef<Record<string, { atMs: number; message: ChatMessage; retryCount: number; lastRetryAtMs: number; failed?: boolean }>>(getStoredPendingChatOutbox());
   const pendingChatDeleteRef = useRef<Record<string, number>>({});
-  const pendingChatHideRef = useRef<Record<string, { atMs: number; staffId: string }>>({});
+  const pendingChatHideRef = useRef<Record<string, { atMs: number; staffId: string; mode?: 'hide' | 'unhide' }>>({});
   const pendingChatReadRef = useRef<Record<string, { atMs: number; staffId: string }>>({});
   const pendingStaffMutationRef = useRef<Record<string, { atMs: number; staff: StaffUser }>>({});
   const authenticatedStaffRef = useRef<StaffUser | null>(authenticatedStaff);
@@ -228,9 +230,9 @@ export default function App() {
     jobsRef.current = jobs;
   }, [jobs]);
 
-  // Automatically retry any unsynced chat messages whenever browser connectivity returns
+  // Automatically retry any unsynced chat messages (including persisted outbox messages from before a reload/network blip)
   useEffect(() => {
-    const handleOnline = () => {
+    const flushPendingOutbox = () => {
       const pendingIds = Object.keys(pendingChatSendRef.current);
       if (pendingIds.length === 0) return;
       pendingIds.forEach(msgId => {
@@ -241,9 +243,11 @@ export default function App() {
         setFailedChatMessageIds(prev => prev.filter(id => id !== msgId));
         setSyncingChatMessageIds(prev => (prev.includes(msgId) ? prev : [...prev, msgId]));
         saveChatMessageToFirestore(entry.message)
-          .then(() => {
-            setSyncingChatMessageIds(prev => prev.filter(id => id !== msgId));
-            setFailedChatMessageIds(prev => prev.filter(id => id !== msgId));
+          .then((ok) => {
+            if (ok) {
+              setSyncingChatMessageIds(prev => prev.filter(id => id !== msgId));
+              setFailedChatMessageIds(prev => prev.filter(id => id !== msgId));
+            }
           })
           .catch(() => {
             entry.failed = true;
@@ -252,9 +256,76 @@ export default function App() {
           });
       });
     };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
+
+    // Immediately attempt to sync any messages saved in local outbox before a page refresh
+    flushPendingOutbox();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        flushPendingOutbox();
+      }
+    };
+    window.addEventListener('online', flushPendingOutbox);
+    window.addEventListener('focus', flushPendingOutbox);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', flushPendingOutbox);
+      window.removeEventListener('focus', flushPendingOutbox);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, []);
+
+  // Detect newer published builds cleanly so stale browser tabs/caches can refresh in one click
+  useEffect(() => {
+    const currentBuildId = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : '';
+    if (!currentBuildId) return;
+
+    let cancelled = false;
+    const checkLatestVersion = async () => {
+      try {
+        const res = await fetch(`/version.json?t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' }
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && data?.buildId && data.buildId !== currentBuildId) {
+          setAvailableUpdateVersion(String(data.version || 'latest'));
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    checkLatestVersion();
+    const interval = setInterval(checkLatestVersion, 2 * 60 * 1000);
+    const onFocus = () => checkLatestVersion();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') checkLatestVersion();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  const handleForceRefreshLatestVersion = async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map(k => caches.delete(k)));
+      }
+    } catch {
+      // ignore cache API errors
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set('v', String(Date.now()));
+    window.location.replace(url.toString());
+  };
 
   useEffect(() => {
     devCardsRef.current = devCards;
@@ -587,13 +658,15 @@ export default function App() {
           if (pendingCommentIds.length > 0) {
             const existingComments = [...(protectedJob.comments || [])];
             let didMergeComment = false;
+            let didUpdateOutbox = false;
 
             for (const commentId of pendingCommentIds) {
               const entry = pendingCommentsForJob[commentId];
               if (!entry) continue;
               const existsInCloud = existingComments.some(c => c.id === commentId);
-              if (existsInCloud || now - entry.atMs > 120000) {
+              if (existsInCloud || now - entry.atMs > 7 * 24 * 60 * 60 * 1000) {
                 delete pendingCommentsForJob[commentId];
+                didUpdateOutbox = true;
               } else {
                 existingComments.push(entry.comment);
                 didMergeComment = true;
@@ -606,6 +679,10 @@ export default function App() {
 
             if (Object.keys(pendingCommentsForJob).length === 0) {
               delete pendingJobCommentMutationRef.current[job.id];
+              didUpdateOutbox = true;
+            }
+            if (didUpdateOutbox) {
+              saveStoredPendingJobComments(pendingJobCommentMutationRef.current);
             }
 
             if (didMergeComment) {
@@ -842,9 +919,16 @@ export default function App() {
 
         const pendingHide = pendingChatHideRef.current[rawMsg.id];
         if (pendingHide) {
+          const isUnhide = pendingHide.mode === 'unhide';
           const alreadyHidden = (mergedMsg.hiddenByStaffIds || []).includes(pendingHide.staffId);
-          if (alreadyHidden || now - pendingHide.atMs > 20000) {
+          const cloudMatchesHide = isUnhide ? !alreadyHidden : alreadyHidden;
+          if (cloudMatchesHide || now - pendingHide.atMs > 20000) {
             delete pendingChatHideRef.current[rawMsg.id];
+          } else if (isUnhide) {
+            mergedMsg = {
+              ...mergedMsg,
+              hiddenByStaffIds: (mergedMsg.hiddenByStaffIds || []).filter(id => id !== pendingHide.staffId)
+            };
           } else {
             mergedMsg = {
               ...mergedMsg,
@@ -916,6 +1000,7 @@ export default function App() {
       }
 
       if (confirmedSendIds.length > 0) {
+        saveStoredPendingChatOutbox(pendingChatSendRef.current);
         const confirmedSet = new Set(confirmedSendIds);
         setSyncingChatMessageIds(prev => prev.filter(id => !confirmedSet.has(id)));
         setFailedChatMessageIds(prev => prev.filter(id => !confirmedSet.has(id)));
@@ -1461,6 +1546,7 @@ export default function App() {
       atMs: Date.now(),
       comment
     };
+    saveStoredPendingJobComments(pendingJobCommentMutationRef.current);
   };
 
   // Record an in-flight deliverable sheet so out-of-order Firestore snapshots cannot overwrite it
@@ -3318,6 +3404,7 @@ export default function App() {
     const newMsg: ChatMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       senderId: currentStaff.id,
+      ...(authUser?.uid ? { senderAuthUid: authUser.uid } : currentStaff.authUid ? { senderAuthUid: currentStaff.authUid } : {}),
       senderName: currentStaff.name,
       senderRole: currentStaff.title || '',
       text,
@@ -3339,7 +3426,7 @@ export default function App() {
       channelId: 'general'
     };
 
-    // Guard against snapshot race conditions until Firestore confirms the write
+    // Guard against snapshot race conditions & refreshes until Firestore confirms the write
     const sendNow = Date.now();
     pendingChatSendRef.current[newMsg.id] = {
       atMs: sendNow,
@@ -3347,6 +3434,7 @@ export default function App() {
       retryCount: 0,
       lastRetryAtMs: sendNow
     };
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
     setSyncingChatMessageIds(prev => (prev.includes(newMsg.id) ? prev : [...prev, newMsg.id]));
 
     setChatMessages(prev => {
@@ -3470,28 +3558,76 @@ export default function App() {
     }
   };
 
-  // Hide messages for the current staff user ONLY (never deletes shared history for senders or other team members)
-  const handleHideChatMessagesForMe = (messageIds: string[]) => {
+  // Hide messages for the real authenticated staff user ONLY (never deletes shared history and never mutates another drafter's view during account inspection)
+  const handleHideChatMessagesForMe = (messageIds: string[], options?: { skipOwnMessages?: boolean }) => {
     if (!messageIds || messageIds.length === 0) return;
+    const actualActor = authenticatedStaff || currentStaff;
     const now = Date.now();
-    const idSet = new Set(messageIds);
-    messageIds.forEach(id => {
-      pendingChatHideRef.current[id] = { atMs: now, staffId: currentStaff.id };
+    const filteredIds = options?.skipOwnMessages
+      ? messageIds.filter(id => {
+          const msg = chatMessages.find(m => m.id === id);
+          if (!msg) return true;
+          const isOwn =
+            msg.senderId === actualActor.id ||
+            Boolean(msg.senderAuthUid && actualActor.authUid && msg.senderAuthUid === actualActor.authUid) ||
+            (msg.senderName || '').trim().toLowerCase() === (actualActor.name || '').trim().toLowerCase();
+          return !isOwn;
+        })
+      : messageIds;
+    if (filteredIds.length === 0) return;
+
+    const idSet = new Set(filteredIds);
+    filteredIds.forEach(id => {
+      pendingChatHideRef.current[id] = { atMs: now, staffId: actualActor.id, mode: 'hide' };
     });
 
     setChatMessages(prev => {
       const updated = prev.map(m => {
         if (!idSet.has(m.id)) return m;
         const existing = m.hiddenByStaffIds || [];
-        if (existing.includes(currentStaff.id)) return m;
-        return { ...m, hiddenByStaffIds: [...existing, currentStaff.id] };
+        if (existing.includes(actualActor.id)) return m;
+        return { ...m, hiddenByStaffIds: [...existing, actualActor.id] };
       });
       saveStoredChatMessages(updated);
       return updated;
     });
 
-    hideChatMessagesForStaffInFirestore(messageIds, currentStaff.id).catch(err =>
+    hideChatMessagesForStaffInFirestore(filteredIds, actualActor.id).catch(err =>
       console.warn('[Firestore] Error hiding chat messages for staff:', err)
+    );
+  };
+
+  // Restore previously hidden messages for the currently viewed staff user so nothing is ever permanently lost
+  const handleRestoreHiddenChatMessages = (messageIds?: string[]) => {
+    const targetStaffId = currentStaff.id;
+    const targetIds =
+      messageIds && messageIds.length > 0
+        ? messageIds
+        : chatMessages
+            .filter(m => Array.isArray(m.hiddenByStaffIds) && m.hiddenByStaffIds.includes(targetStaffId))
+            .map(m => m.id);
+    if (targetIds.length === 0) return;
+
+    const now = Date.now();
+    const idSet = new Set(targetIds);
+    targetIds.forEach(id => {
+      pendingChatHideRef.current[id] = { atMs: now, staffId: targetStaffId, mode: 'unhide' };
+    });
+
+    setChatMessages(prev => {
+      const updated = prev.map(m => {
+        if (!idSet.has(m.id)) return m;
+        return {
+          ...m,
+          hiddenByStaffIds: (m.hiddenByStaffIds || []).filter(id => id !== targetStaffId)
+        };
+      });
+      saveStoredChatMessages(updated);
+      return updated;
+    });
+
+    unhideChatMessagesForStaffInFirestore(targetIds, targetStaffId).catch(err =>
+      console.warn('[Firestore] Error restoring hidden chat messages:', err)
     );
   };
 
@@ -3508,6 +3644,7 @@ export default function App() {
       lastRetryAtMs: now,
       failed: false
     };
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
 
     setFailedChatMessageIds(prev => prev.filter(id => id !== messageId));
     setSyncingChatMessageIds(prev => (prev.includes(messageId) ? prev : [...prev, messageId]));
@@ -3535,18 +3672,27 @@ export default function App() {
       targetMsg &&
       actualActor &&
       (targetMsg.senderId === actualActor.id ||
+        Boolean(targetMsg.senderAuthUid && (authUser?.uid || actualActor.authUid) && targetMsg.senderAuthUid === (authUser?.uid || actualActor.authUid)) ||
         (targetMsg.senderName || '').trim().toLowerCase() === (actualActor.name || '').trim().toLowerCase())
     );
 
-    // Only the original sender can permanently delete their own message;
-    // for any other person's message, hide it from the current user's view only!
-    if (!isOriginalSender) {
+    // Only the verified original sender with a matching senderAuthUid can hard-delete from Firestore;
+    // for all other messages (or legacy messages without senderAuthUid), hide cleanly for the current user only!
+    const canHardDeleteInCloud = Boolean(
+      isOriginalSender &&
+      targetMsg?.senderAuthUid &&
+      authUser?.uid &&
+      targetMsg.senderAuthUid === authUser.uid
+    );
+
+    if (!canHardDeleteInCloud) {
       handleHideChatMessagesForMe([messageId]);
       return;
     }
 
     pendingChatDeleteRef.current[messageId] = Date.now();
     delete pendingChatSendRef.current[messageId];
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
     setSyncingChatMessageIds(prev => prev.filter(id => id !== messageId));
     setFailedChatMessageIds(prev => prev.filter(id => id !== messageId));
     setChatMessages(prev => {
@@ -3554,14 +3700,17 @@ export default function App() {
       saveStoredChatMessages(updated);
       return updated;
     });
-    deleteChatMessageFromFirestore(messageId).catch(err => console.warn('[Firestore] Error deleting chat message:', err));
+    deleteChatMessageFromFirestore(messageId).catch(err => {
+      console.warn('[Firestore] Hard delete blocked/failed, falling back to per-user hide:', err);
+      delete pendingChatDeleteRef.current[messageId];
+      handleHideChatMessagesForMe([messageId]);
+    });
   };
 
   const handleDeleteMultipleChatMessages = (messageIds: string[]) => {
     if (!messageIds || messageIds.length === 0) return;
-    // Bulk clear / "Clear Read" ALWAYS hides messages only for the current user so nobody
-    // accidentally wipes out another team member's or sender's chat history!
-    handleHideChatMessagesForMe(messageIds);
+    // Bulk clear / "Clear Read" ALWAYS hides messages only for the current user and NEVER hides their own sent messages!
+    handleHideChatMessagesForMe(messageIds, { skipOwnMessages: true });
   };
 
   const handleMarkChatRead = (specificMessageIds?: string[]) => {
@@ -3697,12 +3846,13 @@ export default function App() {
     const helpDeskChatMsg: ChatMessage = {
       id: chatMessageId,
       senderId: currentStaff.id,
+      ...(authUser?.uid ? { senderAuthUid: authUser.uid } : currentStaff.authUid ? { senderAuthUid: currentStaff.authUid } : {}),
       senderName: currentStaff.name,
       senderRole: currentStaff.title || '',
       text: `[Help Desk ${typeLabel} #${finalTicketNumber}] @${gregName}${subjectLine}\n${payload.description}${attachNote}`,
       timestamp: nowIso,
       mentions: [gregName],
-      readByStaffIds: [],
+      readByStaffIds: [currentStaff.id],
       hiddenByStaffIds: [],
       channelId: 'help_desk',
       isHelpDeskTicket: true,
@@ -3721,6 +3871,7 @@ export default function App() {
       retryCount: 0,
       lastRetryAtMs: baseTs
     };
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
     setChatMessages(prev => {
       if (prev.some(m => m.id === chatMessageId)) return prev;
       const updated = [...prev, helpDeskChatMsg];
@@ -3810,6 +3961,7 @@ export default function App() {
     const replyChatMsg: ChatMessage = {
       id: replyChatId,
       senderId: currentStaff.id,
+      ...(authUser?.uid ? { senderAuthUid: authUser.uid } : currentStaff.authUid ? { senderAuthUid: currentStaff.authUid } : {}),
       senderName: currentStaff.name,
       senderRole: currentStaff.title || 'OS Developer',
       text: `[Help Desk Reply • Ticket #${ticket.ticketNumber} (${typeLabel})] @${ticket.submittedByName}\n${finalMessage}`,
@@ -3843,6 +3995,7 @@ export default function App() {
       retryCount: 0,
       lastRetryAtMs: baseTs
     };
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
     setChatMessages(prev => {
       if (prev.some(m => m.id === replyChatId)) return prev;
       const updated = [...prev, replyChatMsg];
@@ -5260,6 +5413,27 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-100 font-sans text-slate-900 selection:bg-blue-500 selection:text-white flex flex-col">
       
+      {/* Stale-Cache / New Build Auto-Update Banner */}
+      {availableUpdateVersion && (
+        <div className="bg-cyan-950 border-b border-cyan-500/60 px-4 py-2.5 text-xs text-cyan-100 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+          <div className="flex items-center gap-2">
+            <span className="font-bold uppercase tracking-wider bg-cyan-400 text-slate-950 px-2 py-0.5 rounded text-[10px] font-mono">
+              Update Ready ({availableUpdateVersion})
+            </span>
+            <span className="font-medium">
+              A newer version of My Plan Store OS is live (includes Help Desk &amp; chat stability fixes). Refresh now to load the latest build.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleForceRefreshLatestVersion}
+            className="text-xs font-extrabold text-slate-950 bg-cyan-400 hover:bg-cyan-300 px-3.5 py-1 rounded-lg transition shadow-xs cursor-pointer"
+          >
+            Load Latest Version
+          </button>
+        </div>
+      )}
+
       {/* Guest Demo Mode Banner if user bypassed authentication to inspect system */}
       {isDemoModeBypassed && !authUser && (
         <div className="bg-amber-950 border-b border-amber-800 px-4 py-2 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2 shadow-xs">
@@ -5537,6 +5711,7 @@ export default function App() {
                 devEntries={devEntries}
                 onOpenDevReviewModal={() => setIsDevReviewModalOpen(true)}
                 onAddJobNote={handleAddJobNote}
+                onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
                 isInspectingOtherAccount={Boolean(authenticatedStaff && currentStaff.id !== authenticatedStaff.id)}
                 authenticatedStaff={authenticatedStaff}
               />
@@ -5713,6 +5888,7 @@ export default function App() {
         onSendMessage={handleSendChatMessage}
         onDeleteMessage={handleDeleteChatMessage}
         onDeleteMultipleMessages={handleDeleteMultipleChatMessages}
+        onRestoreHiddenMessages={handleRestoreHiddenChatMessages}
         onSelectJob={(job) => setSelectedJobForDetail(job)}
         onMarkAsRead={handleMarkChatRead}
         syncingMessageIds={syncingChatMessageIds}
@@ -5720,6 +5896,7 @@ export default function App() {
         onRetrySendMessage={handleRetrySendChatMessage}
         unreadHelpDeskTicketCount={isGregOnlyView ? unreadHelpDeskCount : 0}
         onJumpToHelpDeskTicket={isGregOnlyView ? handleJumpToHelpDeskTicket : undefined}
+        onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
       />
 
       {/* MODAL: Help Desk Ticket Submission Modal */}

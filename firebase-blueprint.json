@@ -111,9 +111,11 @@
       "properties": {
         "id": { "type": "string", "description": "Unique message ID" },
         "job_id": { "type": "string", "description": "Target job ID or general channel identifier" },
+        "senderAuthUid": { "type": "string", "description": "Firebase Auth UID of the original message sender for delete authorization" },
         "sender_name": { "type": "string", "description": "Name of drafter or manager posting the message" },
         "sender_role": { "type": "string", "description": "Sender role title" },
         "content": { "type": "string", "description": "Message content and directives" },
+        "hiddenByStaffIds": { "type": "array", "description": "Staff IDs who hid this message from their own view" },
         "created_at": { "type": "string", "description": "Timestamp when message was posted" }
       },
       "required": ["id", "job_id", "sender_name", "content"]

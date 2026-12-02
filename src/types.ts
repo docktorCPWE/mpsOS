@@ -321,6 +321,7 @@ export interface HelpDeskTicket {
 export interface ChatMessage {
   id: string;
   senderId: string;
+  senderAuthUid?: string; // Firebase Auth UID of original sender for reliable ownership & cloud delete protection
   senderName: string;
   senderRole?: string;
   senderAvatar?: string;

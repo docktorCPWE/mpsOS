@@ -46,11 +46,26 @@ service cloud.firestore {
       allow delete: if isValidId(invoiceId);
     }
 
+    function isLegacySeedChatId(id) {
+      return id in ['msg-1', 'msg-2', 'msg-3', 'msg-4', 'msg-5', 'msg-greg-resp']
+        || id.matches('^msg-(ethan|jm|dr)-.*$');
+    }
+
     // Discussions & internal team chat
     match /discussions/{messageId} {
       allow read: if true;
       allow create, update: if isValidId(messageId);
-      allow delete: if isValidId(messageId);
+      // Block stale cached clients or non-senders from hard-deleting shared chat messages:
+      // only allow deleting explicit legacy seed IDs or the verified original sender's own message.
+      allow delete: if isValidId(messageId) && (
+        isLegacySeedChatId(messageId) ||
+        (
+          request.auth != null &&
+          request.auth.token.email_verified == true &&
+          'senderAuthUid' in resource.data &&
+          resource.data.senderAuthUid == request.auth.uid
+        )
+      );
     }
 
     // Company Settings & global defaults

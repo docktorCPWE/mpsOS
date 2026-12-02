@@ -24,7 +24,8 @@ import {
   Bug,
   Lightbulb,
   Image as ImageIcon,
-  ArrowUpRight
+  ArrowUpRight,
+  RotateCcw
 } from 'lucide-react';
 import { ChatMessage, Job, StaffUser } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser } from '../data/mockData';
@@ -43,6 +44,7 @@ interface GeneralChatWidgetProps {
   onSendMessage: (text: string, mentions?: string[], referencedJobNumbers?: string[], replyToId?: string) => void;
   onDeleteMessage?: (messageId: string) => void;
   onDeleteMultipleMessages?: (messageIds: string[]) => void;
+  onRestoreHiddenMessages?: (messageIds?: string[]) => void;
   onSelectJob: (job: Job) => void;
   onMarkAsRead: (messageIds?: string[]) => void;
   syncingMessageIds?: string[];
@@ -50,6 +52,7 @@ interface GeneralChatWidgetProps {
   onRetrySendMessage?: (messageId: string) => void;
   unreadHelpDeskTicketCount?: number;
   onJumpToHelpDeskTicket?: (ticketId?: string) => void;
+  onOpenHelpDesk?: () => void;
 }
 
 interface ChatThread {
@@ -73,13 +76,15 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onSendMessage,
   onDeleteMessage,
   onDeleteMultipleMessages,
+  onRestoreHiddenMessages,
   onSelectJob,
   onMarkAsRead,
   syncingMessageIds = [],
   failedMessageIds = [],
   onRetrySendMessage,
   unreadHelpDeskTicketCount = 0,
-  onJumpToHelpDeskTicket
+  onJumpToHelpDeskTicket,
+  onOpenHelpDesk
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
@@ -146,6 +151,18 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     [messages, currentStaff, jobs]
   );
 
+  // Detect any relevant messages currently hidden for this staff user so they can restore them in 1 click
+  const hiddenRelevantMessages = useMemo(
+    () =>
+      messages.filter(
+        msg =>
+          Array.isArray(msg.hiddenByStaffIds) &&
+          msg.hiddenByStaffIds.includes(currentStaff.id) &&
+          isMessageRelevantForUser(msg, currentStaff, jobs, messages, { includeHidden: true })
+      ),
+    [messages, currentStaff, jobs]
+  );
+
   // Build nested conversation threads (parent + all associated nested replies)
   const threads: ChatThread[] = useMemo(() => {
     const byId = new Map<string, ChatMessage>(userRelevantMessages.map(m => [m.id, m]));
@@ -197,6 +214,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
       );
       const isOwnMsg = (m: ChatMessage) =>
         m.senderId === currentStaff.id ||
+        Boolean(m.senderAuthUid && currentStaff.authUid && m.senderAuthUid === currentStaff.authUid) ||
         (m.senderName || '').trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
       const isUnread = (m: ChatMessage) =>
         !isOwnMsg(m) && !(m.readByStaffIds || []).includes(currentStaff.id);
@@ -388,6 +406,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
 
   const isOwnMessage = (m: ChatMessage) =>
     m.senderId === currentStaff.id ||
+    Boolean(m.senderAuthUid && currentStaff.authUid && m.senderAuthUid === currentStaff.authUid) ||
     (m.senderName || '').trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
 
   // Count unread and read messages from others for this user (never count own sent messages as "clearable read")
@@ -486,7 +505,8 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   };
 
   const handleSelectAllVisible = () => {
-    const visibleIds = filteredMessages.map(m => m.id);
+    // Only bulk-select messages from others so a user never accidentally hides their own sent messages
+    const visibleIds = filteredMessages.filter(m => !isOwnMessage(m)).map(m => m.id);
     setSelectedMessageIds(new Set(visibleIds));
   };
 
@@ -722,6 +742,21 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
             )
           )}
 
+          {/* Quick Help Desk shortcut inside Studio Chat */}
+          {onOpenHelpDesk && !isMultiSelectMode && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenHelpDesk();
+              }}
+              className="px-2 py-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg transition flex items-center gap-1 text-[11px] font-extrabold shadow-xs cursor-pointer"
+              title="Open Help Desk to submit an Issue or Suggestion ticket to Greg Hyatt"
+            >
+              <LifeBuoy className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Help Desk</span>
+            </button>
+          )}
+
           {/* Multi-Select Messages Mode Toggle */}
           <button
             type="button"
@@ -868,6 +903,23 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                 <ArrowUpRight className="w-3 h-3" />
               </button>
             )}
+          </div>
+        )}
+
+        {/* Hidden Messages Recovery Banner — lets any user instantly unhide cleared/hidden messages */}
+        {hiddenRelevantMessages.length > 0 && onRestoreHiddenMessages && (
+          <div className="bg-amber-950/70 border border-amber-500/40 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-amber-200 font-medium">
+              {hiddenRelevantMessages.length} older {hiddenRelevantMessages.length === 1 ? 'message is' : 'messages are'} hidden from your view.
+            </span>
+            <button
+              type="button"
+              onClick={() => onRestoreHiddenMessages(hiddenRelevantMessages.map(m => m.id))}
+              className="inline-flex items-center gap-1 text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-0.5 rounded-lg transition cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Restore All</span>
+            </button>
           </div>
         )}
 

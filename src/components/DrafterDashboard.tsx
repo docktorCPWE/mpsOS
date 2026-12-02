@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Kanban, Grid, List, Search, Filter, AlertTriangle, Layers, Plus, CheckCircle2, Clock, ShieldAlert, ArrowRight, Download, DollarSign, Play, Square, FileSpreadsheet, X, Share2, ListTodo, Paperclip, CheckCircle, UserCheck, Sparkles, FileText, ChevronDown, ChevronUp, User, ExternalLink, Users, Briefcase, Activity, Lock, RotateCcw, Archive, Hammer, Building, MapPin, Mail, Phone, Edit3, Pin, BookmarkCheck, Check, Eye, FolderOpen, Globe, ArrowUpDown, ArrowUp, ArrowDown, Calendar, Trash2 } from 'lucide-react';
+import { Kanban, Grid, List, Search, Filter, AlertTriangle, Layers, Plus, CheckCircle2, Clock, ShieldAlert, ArrowRight, Download, DollarSign, Play, Square, FileSpreadsheet, X, Share2, ListTodo, Paperclip, CheckCircle, UserCheck, Sparkles, FileText, ChevronDown, ChevronUp, User, ExternalLink, Users, Briefcase, Activity, Lock, RotateCcw, Archive, Hammer, Building, MapPin, Mail, Phone, Edit3, Pin, BookmarkCheck, Check, Eye, FolderOpen, Globe, ArrowUpDown, ArrowUp, ArrowDown, Calendar, Trash2, LifeBuoy } from 'lucide-react';
 import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDevTimeEntry, TaskAttachment } from '../types';
 import { JobCard } from './JobCard';
 import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
@@ -45,6 +45,7 @@ interface DrafterDashboardProps {
   devEntries?: GregDevTimeEntry[];
   onOpenDevReviewModal?: () => void;
   onAddJobNote?: (jobId: string, text: string, timestamp?: string) => void;
+  onOpenHelpDesk?: () => void;
   isInspectingOtherAccount?: boolean;
   authenticatedStaff?: StaffUser | null;
 }
@@ -85,6 +86,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   devEntries,
   onOpenDevReviewModal,
   onAddJobNote,
+  onOpenHelpDesk,
   isInspectingOtherAccount = false,
   authenticatedStaff = null,
 }) => {
@@ -767,6 +769,18 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
             >
               <Users className="w-4 h-4" />
               <span>{showWorkloadMatrix ? 'Close Workload Matrix' : 'Team Workload Matrix'}</span>
+            </button>
+          )}
+
+          {onOpenHelpDesk && (
+            <button
+              type="button"
+              onClick={onOpenHelpDesk}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl shadow-xs border border-cyan-600/30 transition active:scale-95 cursor-pointer"
+              title="Open Help Desk to submit an Issue or Suggestion ticket to Greg Hyatt"
+            >
+              <LifeBuoy className="w-4 h-4" />
+              <span>Help Desk</span>
             </button>
           )}
 

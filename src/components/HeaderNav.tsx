@@ -225,8 +225,11 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   <span className="text-[10px] font-mono font-bold text-sky-300 px-1.5 py-0.5 rounded bg-sky-950/90 border border-sky-800/80 uppercase shadow-xs">
                     OS
                   </span>
-                  <span className="text-[9px] font-semibold uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700 px-1.5 py-0.5 rounded-full hidden 2xl:inline-block">
-                    v2.4 Pro
+                  <span
+                    className="text-[10px] font-mono font-bold bg-slate-800 text-cyan-300 border border-cyan-700/60 px-1.5 py-0.5 rounded-md inline-block"
+                    title="Current My Plan Store OS build version"
+                  >
+                    {typeof __APP_BUILD_VERSION__ !== 'undefined' ? __APP_BUILD_VERSION__ : 'v2.5'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 font-medium tracking-normal mt-0.5 hidden xl:block leading-none">
@@ -710,15 +713,15 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                 </button>
               )}
 
-              {/* Help Desk Ticket Submission Button (Available to all users) */}
+              {/* Help Desk Ticket Submission Button (Available to all users, high-contrast for instant visibility) */}
               {onOpenHelpDesk && (
                 <button
                   type="button"
                   onClick={onOpenHelpDesk}
-                  className="flex items-center gap-1.5 px-2.5 py-1 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-200 border border-cyan-500/40 rounded-lg text-xs font-bold transition shadow-xs active:scale-95 cursor-pointer shrink-0"
+                  className="flex items-center gap-1.5 px-3 py-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 border border-cyan-300 rounded-lg text-xs font-extrabold transition shadow-sm shadow-cyan-500/20 active:scale-95 cursor-pointer shrink-0"
                   title="Open Help Desk to submit an Issue or Suggestion ticket to Greg Hyatt"
                 >
-                  <LifeBuoy className="w-3.5 h-3.5 text-cyan-400" />
+                  <LifeBuoy className="w-3.5 h-3.5 text-slate-950 shrink-0" />
                   <span>Help Desk</span>
                 </button>
               )}

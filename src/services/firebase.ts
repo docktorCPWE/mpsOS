@@ -28,6 +28,7 @@ import {
   limit,
   updateDoc,
   arrayUnion,
+  arrayRemove,
   deleteField
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -885,6 +886,43 @@ export async function saveJobToFirestore(
     }
 
     const docRef = doc(db, 'jobs', job.id);
+
+    // CRITICAL COMMENT PRESERVATION:
+    // Because setDoc(..., { merge: true }) replaces top-level arrays, a concurrent non-comment edit
+    // (timer start/stop, status change, delegation, billing) from a slightly stale tab could otherwise
+    // overwrite and erase another teammate's newly posted job messages/comments!
+    // Read existing cloud comments and union them by ID with incoming comments before writing.
+    try {
+      const existingSnap = await getDoc(docRef);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data() as Record<string, any>;
+        const cloudComments = Array.isArray(existingData?.comments) ? existingData.comments : [];
+        const localComments = Array.isArray(cleanJob.comments) ? cleanJob.comments : [];
+        if (cloudComments.length > 0) {
+          const mergedById = new Map<string, any>();
+          for (const c of cloudComments) {
+            if (c?.id && !isTestComment(c)) {
+              mergedById.set(String(c.id), c);
+            }
+          }
+          for (const c of localComments) {
+            if (c?.id) {
+              mergedById.set(String(c.id), c);
+            }
+          }
+          const mergedList = Array.from(mergedById.values()).sort(
+            (a, b) => new Date(a?.timestamp || 0).getTime() - new Date(b?.timestamp || 0).getTime()
+          );
+          if (mergedList.length > localComments.length) {
+            cleanJob.comments = mergedList;
+            fitJobDocumentWithinFirestoreLimit(cleanJob);
+          }
+        }
+      }
+    } catch (mergeErr) {
+      console.warn('[Firestore] Comment merge pre-check notice for job:', job.job_number, mergeErr);
+    }
+
     let lastErr: unknown = null;
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1324,17 +1362,10 @@ export async function deleteChatMessageFromFirestore(messageId: string): Promise
 }
 
 export async function deleteMultipleChatMessagesFromFirestore(messageIds: string[]): Promise<void> {
-  if (!messageIds || messageIds.length === 0) return;
-  const path = 'discussions';
-  try {
-    const batch = writeBatch(db);
-    for (const id of messageIds) {
-      batch.delete(doc(db, 'discussions', id));
-    }
-    await batch.commit();
-    console.log(`[Firestore] Batch deleted ${messageIds.length} messages from discussions.`);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+  // Permanently disabled to protect shared Studio Team Chat history:
+  // Bulk clear/hide actions must ONLY update per-user hiddenByStaffIds, never delete shared messages.
+  if (messageIds && messageIds.length > 0) {
+    console.warn(`[Firestore] Blocked bulk delete of ${messageIds.length} chat messages to preserve shared history.`);
   }
 }
 
@@ -1357,6 +1388,27 @@ export async function hideChatMessagesForStaffInFirestore(messageIds: string[], 
     }
   } catch (err) {
     console.warn('[Firestore] Notice while hiding chat messages for staff:', err);
+  }
+}
+
+export async function unhideChatMessagesForStaffInFirestore(messageIds: string[], staffId: string): Promise<void> {
+  if (!messageIds || messageIds.length === 0 || !staffId) return;
+  const CHUNK_SIZE = 400;
+  try {
+    for (let i = 0; i < messageIds.length; i += CHUNK_SIZE) {
+      const chunk = messageIds.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.set(
+          doc(db, 'discussions', id),
+          { hiddenByStaffIds: arrayRemove(staffId) },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('[Firestore] Notice while restoring hidden chat messages for staff:', err);
   }
 }
 

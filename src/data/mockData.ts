@@ -509,18 +509,23 @@ export function isMessageRelevantForUser(
   msg: ChatMessage,
   staff?: StaffUser,
   jobs: Job[] = [],
-  allMessages?: ChatMessage[]
+  allMessages?: ChatMessage[],
+  options?: { includeHidden?: boolean }
 ): boolean {
   if (!staff || !msg) return false;
 
-  // Respect per-user hide/clear: only hides messages for the staff member who cleared them,
-  // keeping full history intact for the original sender and the rest of the team.
-  if (Array.isArray(msg.hiddenByStaffIds) && msg.hiddenByStaffIds.includes(staff.id)) {
+  // Respect per-user hide/clear unless caller explicitly requests hidden messages (e.g. for restore/recovery UI).
+  if (!options?.includeHidden && Array.isArray(msg.hiddenByStaffIds) && msg.hiddenByStaffIds.includes(staff.id)) {
     return false;
   }
 
+  const isSenderSelf =
+    msg.senderId === staff.id ||
+    Boolean(msg.senderAuthUid && staff.authUid && msg.senderAuthUid === staff.authUid) ||
+    doesNameMatchStaff(msg.senderName, staff);
+
   // Help Desk Ticket messages are strictly private:
-  // - Submissions go directly to Greg Hyatt only (so they appear with an indicator in his Studio Chat).
+  // - Submissions go to Greg Hyatt AND remain visible to the person who submitted them.
   // - Replies from Greg go directly back to the person who submitted the ticket (and remain visible to Greg).
   if (msg.isHelpDeskTicket || msg.channelId === 'help_desk') {
     const isGreg =
@@ -532,11 +537,11 @@ export function isMessageRelevantForUser(
     if (msg.helpDeskDirection === 'reply') {
       const matchesRecipientId = Boolean(msg.helpDeskRecipientId && msg.helpDeskRecipientId === staff.id);
       const matchesRecipientName = Boolean(msg.helpDeskRecipientName && doesNameMatchStaff(msg.helpDeskRecipientName, staff));
-      return matchesRecipientId || matchesRecipientName;
+      return matchesRecipientId || matchesRecipientName || isSenderSelf;
     }
 
-    // Submissions are routed strictly to Greg Hyatt
-    return false;
+    // Keep the submitter's own Help Desk submission visible to them privately
+    return isSenderSelf;
   }
 
   // Leadership, admins, lead drafters, and staff with full project visibility can always see & search all team chats (includes Kyle)
@@ -550,8 +555,12 @@ export function isMessageRelevantForUser(
   }
 
   const matchesSingleMessage = (m: ChatMessage): boolean => {
-    // 1. Sent by current staff
-    if (m.senderId === staff.id || doesNameMatchStaff(m.senderName, staff)) {
+    // 1. Sent by current staff (matches by staff ID, Firebase Auth UID, or normalized name)
+    if (
+      m.senderId === staff.id ||
+      Boolean(m.senderAuthUid && staff.authUid && m.senderAuthUid === staff.authUid) ||
+      doesNameMatchStaff(m.senderName, staff)
+    ) {
       return true;
     }
 
@@ -710,17 +719,15 @@ export function isTestDeliverable(del: any): boolean {
 export function isTestComment(comment: any): boolean {
   if (!comment) return false;
   const text = (comment.text || '').toLowerCase();
+  // Only match unmistakable dummy/test job identifiers — NEVER match normal drafting phrases!
   if (
     text.includes('testing dummy') ||
     text.includes('m26-1000') ||
     text.includes('m26-8800') ||
     text.includes('m26-300') ||
     text.includes('m26-195') ||
-    text.includes('smiley') ||
-    text.includes('chelsey o\'thompson') ||
-    text.includes('draw prelim based on customer plan') ||
-    text.includes('make changes per customer notes') ||
-    text.includes('create prelim based on sketch')
+    text.includes('smiley mcsmileypants') ||
+    text.includes('chelsey o\'thompson')
   ) {
     return true;
   }
@@ -2406,5 +2413,104 @@ export function resetStoredPayrollEntries(): PayrollEntry[] {
   localStorage.setItem(PAYROLL_STORAGE_KEY, JSON.stringify(INITIAL_PAYROLL_ENTRIES));
   return INITIAL_PAYROLL_ENTRIES;
 }
+
+// Persisted outgoing chat & job-comment outboxes so unsynced messages survive reloads/network drops
+const PENDING_CHAT_OUTBOX_KEY = 'mps_pending_chat_outbox_v1';
+const PENDING_JOB_COMMENTS_OUTBOX_KEY = 'mps_pending_job_comments_outbox_v1';
+
+export interface StoredPendingChatEntry {
+  atMs: number;
+  message: ChatMessage;
+  retryCount: number;
+  lastRetryAtMs: number;
+  failed?: boolean;
+}
+
+export function getStoredPendingChatOutbox(): Record<string, StoredPendingChatEntry> {
+  try {
+    const raw = localStorage.getItem(PENDING_CHAT_OUTBOX_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const cleaned: Record<string, StoredPendingChatEntry> = {};
+    for (const [id, entry] of Object.entries(parsed as Record<string, any>)) {
+      if (entry?.message?.id && typeof entry.atMs === 'number' && now - entry.atMs < 7 * 24 * 60 * 60 * 1000) {
+        cleaned[id] = {
+          atMs: entry.atMs,
+          message: entry.message,
+          retryCount: 0,
+          lastRetryAtMs: 0,
+          failed: false
+        };
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredPendingChatOutbox(outbox: Record<string, StoredPendingChatEntry>): void {
+  try {
+    const keys = Object.keys(outbox || {});
+    if (keys.length === 0) {
+      localStorage.removeItem(PENDING_CHAT_OUTBOX_KEY);
+    } else {
+      localStorage.setItem(PENDING_CHAT_OUTBOX_KEY, JSON.stringify(outbox));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface StoredPendingJobCommentEntry {
+  atMs: number;
+  comment: Job['comments'][number];
+  retryAttempted?: boolean;
+}
+
+export function getStoredPendingJobComments(): Record<string, Record<string, StoredPendingJobCommentEntry>> {
+  try {
+    const raw = localStorage.getItem(PENDING_JOB_COMMENTS_OUTBOX_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const cleaned: Record<string, Record<string, StoredPendingJobCommentEntry>> = {};
+    for (const [jobId, byCommentId] of Object.entries(parsed as Record<string, any>)) {
+      if (!byCommentId || typeof byCommentId !== 'object') continue;
+      for (const [cId, entry] of Object.entries(byCommentId as Record<string, any>)) {
+        if (entry?.comment?.id && typeof entry.atMs === 'number' && now - entry.atMs < 7 * 24 * 60 * 60 * 1000) {
+          if (!cleaned[jobId]) cleaned[jobId] = {};
+          cleaned[jobId][cId] = {
+            atMs: entry.atMs,
+            comment: entry.comment,
+            retryAttempted: false
+          };
+        }
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredPendingJobComments(
+  outbox: Record<string, Record<string, StoredPendingJobCommentEntry>>
+): void {
+  try {
+    const jobIds = Object.keys(outbox || {}).filter(jid => Object.keys(outbox[jid] || {}).length > 0);
+    if (jobIds.length === 0) {
+      localStorage.removeItem(PENDING_JOB_COMMENTS_OUTBOX_KEY);
+    } else {
+      localStorage.setItem(PENDING_JOB_COMMENTS_OUTBOX_KEY, JSON.stringify(outbox));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 
 
