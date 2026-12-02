@@ -31,7 +31,7 @@ import {
   deleteField
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { Job, StaffUser, ChatMessage, GregDevTimeEntry, GregDevProjectCard, PayrollEntry, TimeCardShift, AppNotification } from '../types';
+import { Job, StaffUser, ChatMessage, GregDevTimeEntry, GregDevProjectCard, PayrollEntry, TimeCardShift, AppNotification, HelpDeskTicket } from '../types';
 import { isTestJob, isTestDelegatedTask, isTestDeliverable, isTestComment, STAFF_USERS, isStaffDeleted, removeDeletedStaffId, sanitizeAndReconcileTimeCards } from '../data/mockData';
 
 // Root owner accounts with master system privileges
@@ -2712,6 +2712,108 @@ export async function deleteNotificationsFromFirestore(notificationIds: string[]
     console.warn('[Firestore] Delete notifications notice:', err);
   }
 }
+
+// ----------------------------------------------------
+// HELP DESK TICKETS SYNCHRONIZATION (ISSUE TRACKER & SUGGESTIONS)
+// ----------------------------------------------------
+
+function sanitizeHelpDeskTicketDocId(rawId: string): string {
+  const cleaned = String(rawId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_\-#]/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 120);
+  return cleaned || `ticket-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function subscribeToHelpDeskTickets(
+  onUpdate: (tickets: HelpDeskTicket[]) => void
+): () => void {
+  const path = 'help_desk_tickets';
+  try {
+    return onSnapshot(
+      collection(db, path),
+      (snapshot) => {
+        const loaded: HelpDeskTicket[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, any>;
+          loaded.push({
+            id: docSnap.id,
+            ticketNumber: typeof data.ticketNumber === 'string' && data.ticketNumber.trim() ? data.ticketNumber : docSnap.id,
+            type: data.type === 'suggestion' ? 'suggestion' : 'issue',
+            subject: typeof data.subject === 'string' ? data.subject : '',
+            description: typeof data.description === 'string' ? data.description : '',
+            status: (['Open', 'In Progress', 'Resolved', 'Closed'].includes(data.status) ? data.status : 'Open') as HelpDeskTicket['status'],
+            submittedById: typeof data.submittedById === 'string' ? data.submittedById : '',
+            submittedByName: typeof data.submittedByName === 'string' && data.submittedByName.trim() ? data.submittedByName : 'Team Member',
+            submittedByEmail: typeof data.submittedByEmail === 'string' ? data.submittedByEmail : '',
+            submittedByTitle: typeof data.submittedByTitle === 'string' ? data.submittedByTitle : '',
+            assignedToName: typeof data.assignedToName === 'string' && data.assignedToName.trim() ? data.assignedToName : 'Greg Hyatt',
+            attachments: Array.isArray(data.attachments) ? data.attachments : [],
+            replies: Array.isArray(data.replies) ? data.replies : [],
+            createdAt: typeof data.createdAt === 'string' && data.createdAt ? data.createdAt : new Date().toISOString(),
+            updatedAt: typeof data.updatedAt === 'string' && data.updatedAt ? data.updatedAt : new Date().toISOString(),
+            readByGreg: Boolean(data.readByGreg),
+            chatMessageId: typeof data.chatMessageId === 'string' ? data.chatMessageId : undefined
+          });
+        });
+
+        loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        onUpdate(loaded);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+    return () => {};
+  }
+}
+
+export async function saveHelpDeskTicketToFirestore(ticket: HelpDeskTicket): Promise<boolean> {
+  if (!db || !ticket?.id) return false;
+  const safeId = sanitizeHelpDeskTicketDocId(ticket.id);
+  const path = `help_desk_tickets/${safeId}`;
+  const sanitized = JSON.parse(
+    JSON.stringify({
+      ...ticket,
+      id: safeId,
+      attachments: Array.isArray(ticket.attachments) ? ticket.attachments : [],
+      replies: Array.isArray(ticket.replies) ? ticket.replies : []
+    })
+  );
+
+  const retryDelaysMs = [0, 400, 1100];
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+    if (retryDelaysMs[attempt] > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+    try {
+      await setDoc(doc(db, 'help_desk_tickets', safeId), sanitized, { merge: true });
+      return true;
+    } catch (err) {
+      lastError = err;
+      console.warn(`[Firestore] Help Desk ticket save attempt ${attempt + 1} failed for ${safeId}:`, err);
+    }
+  }
+
+  handleFirestoreError(lastError, OperationType.WRITE, path);
+  return false;
+}
+
+export async function deleteHelpDeskTicketFromFirestore(ticketId: string): Promise<void> {
+  if (!db || !ticketId) return;
+  const safeId = sanitizeHelpDeskTicketDocId(ticketId);
+  const path = `help_desk_tickets/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'help_desk_tickets', safeId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 
 
 

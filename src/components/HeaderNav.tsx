@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown } from 'lucide-react';
+import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown, LifeBuoy } from 'lucide-react';
 import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard } from '../types';
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
@@ -32,6 +32,9 @@ interface HeaderNavProps {
   onOpenStaffManagement?: () => void;
   onResetData: () => void;
   onOpenKyleInbox?: () => void;
+  onOpenHelpDesk?: () => void;
+  unreadHelpDeskCount?: number;
+  onJumpToHelpDeskTicket?: (ticketId?: string) => void;
   onToggleChat?: () => void;
   isChatOpen?: boolean;
   unreadChatCount?: number;
@@ -65,6 +68,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onOpenStaffManagement,
   onResetData,
   onOpenKyleInbox,
+  onOpenHelpDesk,
+  unreadHelpDeskCount = 0,
+  onJumpToHelpDeskTicket,
   onToggleChat,
   isChatOpen = false,
   unreadChatCount = 0,
@@ -156,6 +162,19 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
 
   const handleNotificationClick = (notif: AppNotification) => {
     onMarkNotificationRead(notif.id);
+    if (notif.type === 'help_desk_ticket' && onJumpToHelpDeskTicket) {
+      onJumpToHelpDeskTicket(notif.ticketId);
+      setShowNotifDropdown(false);
+      return;
+    }
+    if (notif.type === 'help_desk_reply' && onToggleChat) {
+      if (!isChatOpen) {
+        onToggleChat();
+      }
+      setShowNotifDropdown(false);
+      return;
+    }
+
     const isStudioChatNotif =
       notif.id.startsWith('notif-chat-') ||
       notif.id.startsWith('notif-reply-') ||
@@ -691,6 +710,19 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                 </button>
               )}
 
+              {/* Help Desk Ticket Submission Button (Available to all users) */}
+              {onOpenHelpDesk && (
+                <button
+                  type="button"
+                  onClick={onOpenHelpDesk}
+                  className="flex items-center gap-1.5 px-2.5 py-1 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-200 border border-cyan-500/40 rounded-lg text-xs font-bold transition shadow-xs active:scale-95 cursor-pointer shrink-0"
+                  title="Open Help Desk to submit an Issue or Suggestion ticket to Greg Hyatt"
+                >
+                  <LifeBuoy className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Help Desk</span>
+                </button>
+              )}
+
               {/* General Studio Chat Button (Available to everyone) */}
               {onToggleChat && (
                 <button
@@ -701,7 +733,11 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                       ? 'bg-blue-600 text-white border border-blue-400 shadow-blue-500/20'
                       : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 hover:border-slate-600'
                   }`}
-                  title="Open Team Studio Chat (@mentions & #MPS-plans)"
+                  title={
+                    unreadHelpDeskCount > 0
+                      ? `Open Team Studio Chat (${unreadHelpDeskCount} new Help Desk ticket${unreadHelpDeskCount === 1 ? '' : 's'})`
+                      : 'Open Team Studio Chat (@mentions & #MPS-plans)'
+                  }
                 >
                   <MessageSquare className={`w-3.5 h-3.5 ${isChatOpen ? 'text-white' : 'text-blue-400'}`} />
                   <span className="hidden sm:inline">Chat</span>
@@ -709,6 +745,15 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                     <span className="inline-flex items-center gap-1 bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[10px] font-extrabold px-1.5 py-0.2 rounded-full font-mono">
                       <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.95)] animate-pulse" />
                       {unreadChatCount}
+                    </span>
+                  )}
+                  {unreadHelpDeskCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1 bg-rose-500/25 border border-rose-400/60 text-rose-200 text-[10px] font-extrabold px-1.5 py-0.2 rounded-full font-mono"
+                      title={`${unreadHelpDeskCount} new Help Desk ticket${unreadHelpDeskCount === 1 ? '' : 's'} submitted`}
+                    >
+                      <LifeBuoy className="w-2.5 h-2.5 text-rose-300 animate-pulse" />
+                      <span>{unreadHelpDeskCount}</span>
                     </span>
                   )}
                 </button>

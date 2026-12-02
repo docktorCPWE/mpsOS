@@ -19,11 +19,17 @@ import {
   CheckSquare,
   Square,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  LifeBuoy,
+  Bug,
+  Lightbulb,
+  Image as ImageIcon,
+  ArrowUpRight
 } from 'lucide-react';
 import { ChatMessage, Job, StaffUser } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser } from '../data/mockData';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
+import { isUserGregHyatt } from '../utils/gregDevTimeService';
 
 const MAX_CHAT_MESSAGE_LENGTH = 2500;
 
@@ -42,6 +48,8 @@ interface GeneralChatWidgetProps {
   syncingMessageIds?: string[];
   failedMessageIds?: string[];
   onRetrySendMessage?: (messageId: string) => void;
+  unreadHelpDeskTicketCount?: number;
+  onJumpToHelpDeskTicket?: (ticketId?: string) => void;
 }
 
 interface ChatThread {
@@ -69,14 +77,16 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onMarkAsRead,
   syncingMessageIds = [],
   failedMessageIds = [],
-  onRetrySendMessage
+  onRetrySendMessage,
+  unreadHelpDeskTicketCount = 0,
+  onJumpToHelpDeskTicket
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'all' | 'unread' | 'mentions' | 'plans'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'unread' | 'mentions' | 'plans' | 'help_desk'>('all');
   const [isExpanded, setIsExpanded] = useState(false);
   const [showMentionPicker, setShowMentionPicker] = useState(false);
   const [showJobPicker, setShowJobPicker] = useState(false);
@@ -387,6 +397,16 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   const readCount = userRelevantMessages.filter(
     m => !isOwnMessage(m) && (m.readByStaffIds || []).includes(currentStaff.id)
   ).length;
+  const isViewerGreg = isUserGregHyatt(currentStaff);
+  const unreadHelpDeskMsgsCount = userRelevantMessages.filter(
+    m => Boolean(m.isHelpDeskTicket || m.channelId === 'help_desk') && !isOwnMessage(m) && !(m.readByStaffIds || []).includes(currentStaff.id)
+  ).length;
+  const helpDeskIndicatorCount = isViewerGreg
+    ? Math.max(unreadHelpDeskMsgsCount, unreadHelpDeskTicketCount)
+    : unreadHelpDeskMsgsCount;
+  const hasAnyHelpDeskMessages = userRelevantMessages.some(
+    m => Boolean(m.isHelpDeskTicket || m.channelId === 'help_desk')
+  );
 
   const currentFirstName = (currentStaff.name || '').trim().split(/\s+/)[0].toLowerCase();
   const doesMsgMentionCurrentUser = (msg: ChatMessage): boolean => {
@@ -441,6 +461,10 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
 
     if (activeTab === 'plans') {
       return thread.allMessages.some(m => m.referencedJobNumbers && m.referencedJobNumbers.length > 0);
+    }
+
+    if (activeTab === 'help_desk') {
+      return thread.allMessages.some(m => Boolean(m.isHelpDeskTicket || m.channelId === 'help_desk'));
     }
 
     return true;
@@ -785,7 +809,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('plans')}
-            className={`flex-1 text-xs font-semibold py-1 px-2 rounded-lg transition flex items-center justify-center gap-1 ${
+            className={`flex-1 text-xs font-semibold py-1 px-1.5 rounded-lg transition flex items-center justify-center gap-1 ${
               activeTab === 'plans'
                 ? 'bg-indigo-600 text-white shadow-xs'
                 : 'text-slate-400 hover:text-slate-200'
@@ -794,7 +818,58 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
             <Hash className="w-3 h-3" />
             <span>Plans</span>
           </button>
+          {(isViewerGreg || hasAnyHelpDeskMessages) && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('help_desk')}
+              className={`flex-1 text-xs font-semibold py-1 px-1.5 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer ${
+                activeTab === 'help_desk'
+                  ? 'bg-cyan-600 text-white shadow-xs'
+                  : helpDeskIndicatorCount > 0
+                  ? 'bg-rose-500/15 text-rose-200 border border-rose-500/40 hover:bg-rose-500/25'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Filter Help Desk tickets & replies"
+            >
+              <LifeBuoy className="w-3 h-3 shrink-0" />
+              <span className="truncate">Help</span>
+              {helpDeskIndicatorCount > 0 && (
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-extrabold font-mono ${
+                  activeTab === 'help_desk'
+                    ? 'bg-white text-cyan-800'
+                    : 'bg-rose-500 text-white animate-pulse'
+                }`}>
+                  {helpDeskIndicatorCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
+
+        {/* Live Help Desk Ticket Indicator Banner strictly for Greg Hyatt */}
+        {isViewerGreg && helpDeskIndicatorCount > 0 && (
+          <div className="bg-gradient-to-r from-rose-950/90 via-slate-900 to-cyan-950/80 border border-rose-500/40 rounded-xl px-3 py-2 flex items-center justify-between gap-2 shadow-sm">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse shrink-0" />
+              <span className="text-[11px] font-bold text-rose-100 truncate">
+                {helpDeskIndicatorCount} new Help Desk {helpDeskIndicatorCount === 1 ? 'ticket' : 'tickets'} for Greg Hyatt
+              </span>
+            </div>
+            {onJumpToHelpDeskTicket && (
+              <button
+                type="button"
+                onClick={() => {
+                  onJumpToHelpDeskTicket();
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-extrabold bg-cyan-600 hover:bg-cyan-500 text-white px-2.5 py-1 rounded-lg transition cursor-pointer shrink-0"
+              >
+                <span>Open Boards</span>
+                <ArrowUpRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Search input */}
         <div className="relative">
@@ -1118,6 +1193,54 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {/* Help Desk Ticket Badge Bar (for submitted tickets & Greg's replies) */}
+                  {(msg.isHelpDeskTicket || msg.channelId === 'help_desk') && (
+                    <div className={`flex items-center justify-between gap-2 flex-wrap ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} pb-1`}>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {msg.helpDeskTicketNumber && (
+                          <span className="text-[10px] font-mono font-black bg-black text-white border border-slate-600 px-2 py-0.5 rounded">
+                            #{msg.helpDeskTicketNumber}
+                          </span>
+                        )}
+                        <span className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${
+                          msg.helpDeskTicketType === 'suggestion'
+                            ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/40'
+                            : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                        }`}>
+                          {msg.helpDeskTicketType === 'suggestion' ? (
+                            <Lightbulb className="w-2.5 h-2.5" />
+                          ) : (
+                            <Bug className="w-2.5 h-2.5" />
+                          )}
+                          <span>{msg.helpDeskTicketType === 'suggestion' ? 'Suggestion' : 'Issue'}</span>
+                        </span>
+                        <span className="text-[10px] font-semibold text-cyan-300 bg-cyan-950/70 border border-cyan-700/50 px-1.5 py-0.5 rounded">
+                          {msg.helpDeskDirection === 'reply' ? 'Help Desk Reply' : 'Help Desk Ticket'}
+                        </span>
+                        {msg.helpDeskAttachmentCount && msg.helpDeskAttachmentCount > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-300 bg-slate-800 border border-slate-700 px-1.5 py-0.5 rounded">
+                            <ImageIcon className="w-2.5 h-2.5 text-cyan-400" />
+                            <span>{msg.helpDeskAttachmentCount} screenshot{msg.helpDeskAttachmentCount > 1 ? 's' : ''}</span>
+                          </span>
+                        ) : null}
+                      </div>
+                      {isViewerGreg && onJumpToHelpDeskTicket && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onJumpToHelpDeskTicket(msg.helpDeskTicketId);
+                            onClose();
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 border border-cyan-500/40 px-2 py-0.5 rounded-md transition cursor-pointer"
+                        >
+                          <span>View Card</span>
+                          <ArrowUpRight className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Message Body (preserves multi-paragraph line breaks) */}
                   <div className={`text-xs text-slate-200 leading-relaxed whitespace-pre-wrap ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} break-words`}>

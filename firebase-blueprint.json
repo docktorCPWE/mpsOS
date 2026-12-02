@@ -255,9 +255,36 @@
         "jobNumber": { "type": "string", "description": "Optional related job number" },
         "taskId": { "type": "string", "description": "Optional related delegated task ID" },
         "senderName": { "type": "string", "description": "Name of staff member who triggered the notification" },
-        "commentId": { "type": "string", "description": "Optional related job comment ID" }
+        "commentId": { "type": "string", "description": "Optional related job comment ID" },
+        "ticketId": { "type": "string", "description": "Optional related Help Desk ticket ID" },
+        "ticketNumber": { "type": "string", "description": "Optional related Help Desk ticket number e.g. HD-1001" }
       },
       "required": ["id", "recipientName", "title", "message", "timestamp", "read", "type"]
+    },
+    "HelpDeskTicket": {
+      "title": "HelpDeskTicket",
+      "description": "Help Desk support ticket (Issue or Suggestion) submitted by team members and routed directly to Greg Hyatt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique Help Desk ticket document ID", "maxLength": 128 },
+        "ticketNumber": { "type": "string", "description": "Auto-generated ticket case number e.g. HD-1001", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["issue", "suggestion"], "description": "Ticket category selected from dropdown: issue or suggestion" },
+        "subject": { "type": "string", "description": "Optional short summary headline for the ticket", "maxLength": 200 },
+        "description": { "type": "string", "description": "Detailed text describing the issue or suggestion", "maxLength": 10000 },
+        "status": { "type": "string", "enum": ["Open", "In Progress", "Resolved", "Closed"], "description": "Current resolution lifecycle status" },
+        "submittedById": { "type": "string", "description": "Staff ID of the person submitting the ticket", "maxLength": 128 },
+        "submittedByName": { "type": "string", "description": "Full name of the person submitting the ticket", "maxLength": 150 },
+        "submittedByEmail": { "type": "string", "description": "Email address of the submitter", "maxLength": 200 },
+        "submittedByTitle": { "type": "string", "description": "Role or job title of the submitter", "maxLength": 150 },
+        "assignedToName": { "type": "string", "description": "Assigned recipient (always Greg Hyatt)", "maxLength": 150 },
+        "attachments": { "type": "array", "description": "Attached screenshots stored via chunked cloud attachment links (up to 15)" },
+        "replies": { "type": "array", "description": "Direct responses sent from Greg Hyatt back to the submitter (up to 100)" },
+        "createdAt": { "type": "string", "description": "ISO timestamp when the ticket was submitted", "maxLength": 64 },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last update or reply", "maxLength": 64 },
+        "readByGreg": { "type": "boolean", "description": "Whether Greg Hyatt has viewed or acknowledged the ticket" },
+        "chatMessageId": { "type": "string", "description": "Linked Studio Chat message ID for indicator tracking", "maxLength": 128 }
+      },
+      "required": ["id", "ticketNumber", "type", "description", "status", "submittedByName", "assignedToName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -312,6 +339,10 @@
     "/notifications/{notificationId}": {
       "schema": "AppNotification",
       "description": "Real-time notifications for @mentions, chat tags, job notes, and delegations synced across all devices"
+    },
+    "/help_desk_tickets/{ticketId}": {
+      "schema": "HelpDeskTicket",
+      "description": "Help Desk issue and suggestion tickets submitted by team members and managed in Greg Hyatt's Issue Tracker and Suggestions boards"
     }
   }
 }

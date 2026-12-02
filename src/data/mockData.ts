@@ -486,6 +486,26 @@ export function isMessageRelevantForUser(
     return false;
   }
 
+  // Help Desk Ticket messages are strictly private:
+  // - Submissions go directly to Greg Hyatt only (so they appear with an indicator in his Studio Chat).
+  // - Replies from Greg go directly back to the person who submitted the ticket (and remain visible to Greg).
+  if (msg.isHelpDeskTicket || msg.channelId === 'help_desk') {
+    const isGreg =
+      staff.id === 'staff-greg' ||
+      (staff.email || '').toLowerCase().trim() === 'arkcwd@gmail.com' ||
+      (staff.name || '').toLowerCase().includes('greg hyatt');
+    if (isGreg) return true;
+
+    if (msg.helpDeskDirection === 'reply') {
+      const matchesRecipientId = Boolean(msg.helpDeskRecipientId && msg.helpDeskRecipientId === staff.id);
+      const matchesRecipientName = Boolean(msg.helpDeskRecipientName && doesNameMatchStaff(msg.helpDeskRecipientName, staff));
+      return matchesRecipientId || matchesRecipientName;
+    }
+
+    // Submissions are routed strictly to Greg Hyatt
+    return false;
+  }
+
   // Leadership, admins, lead drafters, and staff with full project visibility can always see & search all team chats (includes Kyle)
   if (
     canViewAllProjectCards(staff) ||

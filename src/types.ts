@@ -275,6 +275,49 @@ export interface PayrollEntry {
   recordedById?: string;
 }
 
+export type HelpDeskTicketType = 'issue' | 'suggestion';
+
+export type HelpDeskTicketStatus = 'Open' | 'In Progress' | 'Resolved' | 'Closed';
+
+export interface HelpDeskAttachment {
+  id: string;
+  name: string;
+  size: string;
+  type: string;
+  url: string;
+  uploadedAt: string;
+}
+
+export interface HelpDeskReply {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorRole?: string;
+  message: string;
+  timestamp: string;
+  includesRefreshInstruction?: boolean;
+}
+
+export interface HelpDeskTicket {
+  id: string;
+  ticketNumber: string; // Auto-generated e.g. HD-1001
+  type: HelpDeskTicketType;
+  subject?: string;
+  description: string;
+  status: HelpDeskTicketStatus;
+  submittedById: string;
+  submittedByName: string;
+  submittedByEmail?: string;
+  submittedByTitle?: string;
+  assignedToName: string; // Routed to Greg Hyatt
+  attachments: HelpDeskAttachment[];
+  replies: HelpDeskReply[];
+  createdAt: string;
+  updatedAt: string;
+  readByGreg?: boolean;
+  chatMessageId?: string;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -294,6 +337,15 @@ export interface ChatMessage {
   readByStaffIds: string[]; // staff IDs who have read this message
   hiddenByStaffIds?: string[]; // staff IDs who cleared/hid this message from their own view (never deletes for others)
   channelId?: string;
+  // Help Desk routing metadata (private to Greg Hyatt on submission, and private to Greg + submitter on reply)
+  isHelpDeskTicket?: boolean;
+  helpDeskTicketId?: string;
+  helpDeskTicketNumber?: string;
+  helpDeskTicketType?: HelpDeskTicketType;
+  helpDeskDirection?: 'submission' | 'reply';
+  helpDeskRecipientId?: string;
+  helpDeskRecipientName?: string;
+  helpDeskAttachmentCount?: number;
 }
 
 export interface AppNotification {
@@ -304,10 +356,12 @@ export interface AppNotification {
   message: string;
   timestamp: string;
   read: boolean;
-  type: 'delegation' | 'status_change' | 'roadblock' | 'comment' | 'review_ready' | 'deliverable_uploaded' | 'tag_mention' | 'tag_reply';
+  type: 'delegation' | 'status_change' | 'roadblock' | 'comment' | 'review_ready' | 'deliverable_uploaded' | 'tag_mention' | 'tag_reply' | 'help_desk_ticket' | 'help_desk_reply';
   jobId?: string;
   jobNumber?: string;
   taskId?: string;
+  ticketId?: string;
+  ticketNumber?: string;
   senderName?: string;
   commentId?: string;
   projectDetails?: {

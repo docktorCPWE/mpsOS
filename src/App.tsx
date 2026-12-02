@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile } from './types';
+import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply } from './types';
 import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff } from './utils/mentionUtils';
 import { 
@@ -62,7 +62,10 @@ import {
   subscribeToNotifications,
   saveNotificationsToFirestore,
   updateNotificationsReadInFirestore,
-  deleteNotificationsFromFirestore
+  deleteNotificationsFromFirestore,
+  subscribeToHelpDeskTickets,
+  saveHelpDeskTicketToFirestore,
+  deleteHelpDeskTicketFromFirestore
 } from './services/firebase';
 import { User as FirebaseUser } from 'firebase/auth';
 import { DrafterDashboard } from './components/DrafterDashboard';
@@ -82,6 +85,8 @@ import { TimeClockBar } from './components/TimeClockBar';
 import { TimeCardModal } from './components/TimeCardModal';
 import { GregDevProjectCardsSection } from './components/GregDevProjectCardsSection';
 import { GregDevTimeReviewModal } from './components/GregDevTimeReviewModal';
+import { HelpDeskModal, generateNextHelpDeskTicketNumber } from './components/HelpDeskModal';
+import { GregHelpDeskBoardsSection, formatHelpDeskReplyWithInstructions } from './components/GregHelpDeskBoardsSection';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { getLocalDateString, isShiftForStaff, formatTimeOnly } from './utils/timeCardExport';
 import {
@@ -157,6 +162,18 @@ export default function App() {
   const [isStaffManagementOpen, setIsStaffManagementOpen] = useState(false);
   const [isTimeCardModalOpen, setIsTimeCardModalOpen] = useState(false);
   const [timeCardModalStaffId, setTimeCardModalStaffId] = useState<string | undefined>(undefined);
+  const [helpDeskTickets, setHelpDeskTickets] = useState<HelpDeskTicket[]>(() => {
+    try {
+      const raw = localStorage.getItem('mps_help_desk_tickets_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isHelpDeskModalOpen, setIsHelpDeskModalOpen] = useState(false);
+  const [highlightedHelpDeskTicketId, setHighlightedHelpDeskTicketId] = useState<string | null>(null);
   const devCardsCloudDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const devCardNotesDebounceMapRef = useRef<Record<string, NodeJS.Timeout>>({});
   const devCardsRef = useRef<GregDevProjectCard[]>(devCards);
@@ -1129,6 +1146,16 @@ export default function App() {
       saveStoredNotifications(mergedList);
     });
 
+    const unsubscribeHelpDesk = subscribeToHelpDeskTickets((cloudTickets) => {
+      if (!cloudTickets) return;
+      setHelpDeskTickets(cloudTickets);
+      try {
+        localStorage.setItem('mps_help_desk_tickets_v1', JSON.stringify(cloudTickets));
+      } catch {
+        // ignore storage quota
+      }
+    });
+
     return () => {
       unsubscribeJobs();
       unsubscribeStaff();
@@ -1138,6 +1165,7 @@ export default function App() {
       unsubscribeTimeCards();
       unsubscribePayroll();
       unsubscribeNotifications();
+      unsubscribeHelpDesk();
     };
   }, [isAuthLoading, authUser?.uid, authUser?.email, authEmailVerified, isDemoModeBypassed]);
 
@@ -3578,6 +3606,341 @@ export default function App() {
     );
   }).length;
 
+  // Strictly Greg Hyatt view check for Issue Tracker & Suggestions boards
+  const isGregOnlyView =
+    isUserGregHyatt(currentStaff) &&
+    (!authenticatedStaff || isUserGregHyatt(authenticatedStaff));
+
+  // Unread Help Desk indicator count:
+  // - For Greg Hyatt: unread submitted tickets (readByGreg === false)
+  // - For submitters: unread Help Desk replies sent back by Greg
+  const unreadHelpDeskCount = isGregOnlyView
+    ? helpDeskTickets.filter(t => !t.readByGreg).length
+    : chatMessages.filter(
+        m =>
+          Boolean(m.isHelpDeskTicket || m.channelId === 'help_desk') &&
+          m.helpDeskDirection === 'reply' &&
+          isMessageRelevantForUser(m, currentStaff, jobs, chatMessages) &&
+          !(m.readByStaffIds || []).includes(currentStaff.id)
+      ).length;
+
+  const persistHelpDeskTicketsLocal = (tickets: HelpDeskTicket[]) => {
+    try {
+      localStorage.setItem('mps_help_desk_tickets_v1', JSON.stringify(tickets));
+    } catch {
+      // ignore storage quota
+    }
+  };
+
+  const handleSubmitHelpDeskTicket = async (payload: {
+    ticketNumber: string;
+    type: HelpDeskTicketType;
+    subject: string;
+    description: string;
+    attachments: HelpDeskAttachment[];
+  }): Promise<HelpDeskTicket> => {
+    const nowIso = new Date().toISOString();
+    const baseTs = Date.now();
+    // Ensure uniqueness against latest live tickets list
+    const existingNums = new Set(helpDeskTickets.map(t => t.ticketNumber.toUpperCase()));
+    const finalTicketNumber = existingNums.has(payload.ticketNumber.toUpperCase())
+      ? generateNextHelpDeskTicketNumber(helpDeskTickets)
+      : payload.ticketNumber;
+
+    const ticketId = `hd-${baseTs}-${Math.random().toString(36).slice(2, 6)}`;
+    const chatMessageId = `msg-hd-${baseTs}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const lookupRoster = staffList.length > 0 ? staffList : STAFF_USERS;
+    const gregStaff =
+      lookupRoster.find(s => isUserGregHyatt(s)) ||
+      STAFF_USERS.find(s => isUserGregHyatt(s));
+    const gregName = gregStaff?.name || 'Greg Hyatt';
+    const gregEmail = gregStaff?.email || 'arkcwd@gmail.com';
+
+    const newTicket: HelpDeskTicket = {
+      id: ticketId,
+      ticketNumber: finalTicketNumber,
+      type: payload.type,
+      subject: payload.subject || '',
+      description: payload.description,
+      status: 'Open',
+      submittedById: currentStaff.id,
+      submittedByName: currentStaff.name,
+      submittedByEmail: currentStaff.email || '',
+      submittedByTitle: currentStaff.title || '',
+      assignedToName: gregName,
+      attachments: payload.attachments || [],
+      replies: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      readByGreg: false,
+      chatMessageId
+    };
+
+    setHelpDeskTickets(prev => {
+      const updated = [newTicket, ...prev.filter(t => t.id !== newTicket.id)];
+      persistHelpDeskTicketsLocal(updated);
+      return updated;
+    });
+
+    await saveHelpDeskTicketToFirestore(newTicket);
+
+    // 1. Post real-time indicator alert directly to Greg Hyatt in Studio Chat
+    const typeLabel = payload.type === 'issue' ? 'Issue Tracker' : 'Suggestion';
+    const subjectLine = payload.subject ? `\nSubject: ${payload.subject}` : '';
+    const attachNote =
+      payload.attachments.length > 0
+        ? `\nAttachments: ${payload.attachments.length} screenshot${payload.attachments.length > 1 ? 's' : ''} attached`
+        : '';
+
+    const helpDeskChatMsg: ChatMessage = {
+      id: chatMessageId,
+      senderId: currentStaff.id,
+      senderName: currentStaff.name,
+      senderRole: currentStaff.title || '',
+      text: `[Help Desk ${typeLabel} #${finalTicketNumber}] @${gregName}${subjectLine}\n${payload.description}${attachNote}`,
+      timestamp: nowIso,
+      mentions: [gregName],
+      readByStaffIds: [],
+      hiddenByStaffIds: [],
+      channelId: 'help_desk',
+      isHelpDeskTicket: true,
+      helpDeskTicketId: ticketId,
+      helpDeskTicketNumber: finalTicketNumber,
+      helpDeskTicketType: payload.type,
+      helpDeskDirection: 'submission',
+      helpDeskRecipientId: gregStaff?.id || 'staff-greg',
+      helpDeskRecipientName: gregName,
+      helpDeskAttachmentCount: payload.attachments.length
+    };
+
+    pendingChatSendRef.current[chatMessageId] = {
+      atMs: baseTs,
+      message: helpDeskChatMsg,
+      retryCount: 0,
+      lastRetryAtMs: baseTs
+    };
+    setChatMessages(prev => {
+      if (prev.some(m => m.id === chatMessageId)) return prev;
+      const updated = [...prev, helpDeskChatMsg];
+      saveStoredChatMessages(updated);
+      return updated;
+    });
+    saveChatMessageToFirestore(helpDeskChatMsg).catch(err =>
+      console.warn('[Firestore] Error saving Help Desk chat alert:', err)
+    );
+
+    // 2. Dispatch real-time notification directly to Greg Hyatt
+    const gregNotification: AppNotification = {
+      id: `notif-hd-${baseTs}-${ticketId}`,
+      recipientName: gregName,
+      recipientEmail: gregEmail,
+      title: `🎫 New Help Desk ${payload.type === 'issue' ? 'Issue' : 'Suggestion'} #${finalTicketNumber} from ${currentStaff.name}`,
+      message: payload.subject
+        ? `${payload.subject} — ${payload.description.slice(0, 140)}`
+        : payload.description.slice(0, 160),
+      timestamp: nowIso,
+      read: false,
+      type: 'help_desk_ticket',
+      ticketId,
+      ticketNumber: finalTicketNumber,
+      senderName: currentStaff.name
+    };
+    handleDispatchNotifications([gregNotification]);
+
+    return newTicket;
+  };
+
+  const handleReplyToHelpDeskTicket = async (
+    ticket: HelpDeskTicket,
+    rawReplyText: string,
+    markResolved = false
+  ): Promise<void> => {
+    const trimmed = rawReplyText.trim();
+    if (!trimmed) return;
+
+    const nowIso = new Date().toISOString();
+    const baseTs = Date.now();
+    const { finalMessage, includesRefreshInstruction } = formatHelpDeskReplyWithInstructions(
+      trimmed,
+      ticket.type
+    );
+
+    const newReply: HelpDeskReply = {
+      id: `hd-reply-${baseTs}-${Math.random().toString(36).slice(2, 6)}`,
+      authorId: currentStaff.id,
+      authorName: currentStaff.name,
+      authorRole: currentStaff.title || 'OS Developer',
+      message: finalMessage,
+      timestamp: nowIso,
+      includesRefreshInstruction
+    };
+
+    const nextStatus: HelpDeskTicketStatus = markResolved
+      ? 'Resolved'
+      : ticket.status === 'Open'
+      ? 'In Progress'
+      : ticket.status;
+
+    const updatedTicket: HelpDeskTicket = {
+      ...ticket,
+      status: nextStatus,
+      readByGreg: true,
+      updatedAt: nowIso,
+      replies: [...(ticket.replies || []), newReply]
+    };
+
+    setHelpDeskTickets(prev => {
+      const updated = prev.map(t => (t.id === ticket.id ? updatedTicket : t));
+      persistHelpDeskTicketsLocal(updated);
+      return updated;
+    });
+
+    await saveHelpDeskTicketToFirestore(updatedTicket);
+
+    // Mark original ticket alert message read for Greg if linked
+    if (ticket.chatMessageId) {
+      handleMarkChatRead([ticket.chatMessageId]);
+    }
+
+    // 1. Send direct Studio Chat reply back to the person who submitted the ticket
+    const replyChatId = `msg-hd-reply-${baseTs}-${Math.random().toString(36).slice(2, 6)}`;
+    const typeLabel = ticket.type === 'issue' ? 'Issue' : 'Suggestion';
+    const replyChatMsg: ChatMessage = {
+      id: replyChatId,
+      senderId: currentStaff.id,
+      senderName: currentStaff.name,
+      senderRole: currentStaff.title || 'OS Developer',
+      text: `[Help Desk Reply • Ticket #${ticket.ticketNumber} (${typeLabel})] @${ticket.submittedByName}\n${finalMessage}`,
+      timestamp: nowIso,
+      mentions: [ticket.submittedByName],
+      ...(ticket.chatMessageId ? { replyToId: ticket.chatMessageId } : {}),
+      ...(ticket.chatMessageId
+        ? {
+            replyToMessage: {
+              id: ticket.chatMessageId,
+              senderName: ticket.submittedByName,
+              text: `#${ticket.ticketNumber}: ${(ticket.subject || ticket.description).slice(0, 70)}`
+            }
+          }
+        : {}),
+      readByStaffIds: [currentStaff.id],
+      hiddenByStaffIds: [],
+      channelId: 'help_desk',
+      isHelpDeskTicket: true,
+      helpDeskTicketId: ticket.id,
+      helpDeskTicketNumber: ticket.ticketNumber,
+      helpDeskTicketType: ticket.type,
+      helpDeskDirection: 'reply',
+      helpDeskRecipientId: ticket.submittedById,
+      helpDeskRecipientName: ticket.submittedByName
+    };
+
+    pendingChatSendRef.current[replyChatId] = {
+      atMs: baseTs,
+      message: replyChatMsg,
+      retryCount: 0,
+      lastRetryAtMs: baseTs
+    };
+    setChatMessages(prev => {
+      if (prev.some(m => m.id === replyChatId)) return prev;
+      const updated = [...prev, replyChatMsg];
+      saveStoredChatMessages(updated);
+      return updated;
+    });
+    saveChatMessageToFirestore(replyChatMsg).catch(err =>
+      console.warn('[Firestore] Error saving Help Desk reply chat message:', err)
+    );
+
+    // 2. Dispatch real-time notification directly back to the person who sent the ticket
+    const lookupRoster = staffList.length > 0 ? staffList : STAFF_USERS;
+    const submitterStaff = lookupRoster.find(
+      s =>
+        s.id === ticket.submittedById ||
+        s.name.toLowerCase().trim() === ticket.submittedByName.toLowerCase().trim()
+    );
+    const submitterNotification: AppNotification = {
+      id: `notif-hd-reply-${baseTs}-${ticket.id}`,
+      recipientName: submitterStaff?.name || ticket.submittedByName,
+      recipientEmail: submitterStaff?.email || ticket.submittedByEmail || '',
+      title: `📩 Help Desk Reply for #${ticket.ticketNumber} from ${currentStaff.name}`,
+      message: finalMessage,
+      timestamp: nowIso,
+      read: false,
+      type: 'help_desk_reply',
+      ticketId: ticket.id,
+      ticketNumber: ticket.ticketNumber,
+      senderName: currentStaff.name
+    };
+    handleDispatchNotifications([submitterNotification]);
+  };
+
+  const handleUpdateHelpDeskTicketStatus = (ticketId: string, status: HelpDeskTicketStatus) => {
+    const target = helpDeskTickets.find(t => t.id === ticketId);
+    if (!target) return;
+    const updatedTicket: HelpDeskTicket = {
+      ...target,
+      status,
+      readByGreg: true,
+      updatedAt: new Date().toISOString()
+    };
+    setHelpDeskTickets(prev => {
+      const updated = prev.map(t => (t.id === ticketId ? updatedTicket : t));
+      persistHelpDeskTicketsLocal(updated);
+      return updated;
+    });
+    saveHelpDeskTicketToFirestore(updatedTicket).catch(err =>
+      console.warn('[Firestore] Error updating Help Desk ticket status:', err)
+    );
+  };
+
+  const handleMarkHelpDeskTicketRead = (ticketId: string) => {
+    const target = helpDeskTickets.find(t => t.id === ticketId);
+    if (!target || target.readByGreg) return;
+    const updatedTicket: HelpDeskTicket = {
+      ...target,
+      readByGreg: true,
+      updatedAt: new Date().toISOString()
+    };
+    setHelpDeskTickets(prev => {
+      const updated = prev.map(t => (t.id === ticketId ? updatedTicket : t));
+      persistHelpDeskTicketsLocal(updated);
+      return updated;
+    });
+    saveHelpDeskTicketToFirestore(updatedTicket).catch(err =>
+      console.warn('[Firestore] Error marking Help Desk ticket read:', err)
+    );
+    if (target.chatMessageId) {
+      handleMarkChatRead([target.chatMessageId]);
+    }
+  };
+
+  const handleDeleteHelpDeskTicket = (ticketId: string) => {
+    setHelpDeskTickets(prev => {
+      const updated = prev.filter(t => t.id !== ticketId);
+      persistHelpDeskTicketsLocal(updated);
+      return updated;
+    });
+    deleteHelpDeskTicketFromFirestore(ticketId).catch(err =>
+      console.warn('[Firestore] Error deleting Help Desk ticket:', err)
+    );
+  };
+
+  const handleJumpToHelpDeskTicket = (ticketId?: string) => {
+    if (userRole === 'customer') {
+      setUserRole('drafter');
+    }
+    if (ticketId) {
+      setHighlightedHelpDeskTicketId(ticketId);
+      handleMarkHelpDeskTicketRead(ticketId);
+    } else {
+      const el = document.getElementById('greg-help-desk-boards');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  };
+
   // 1. Update Job Status & Automatically Trigger Email
   const handleUpdateJobStatus = (jobId: string, newStatus: JobPhase) => {
     const targetJob = jobs.find(j => j.id === jobId);
@@ -4946,6 +5309,9 @@ export default function App() {
         onOpenStaffManagement={() => setIsStaffManagementOpen(true)}
         onResetData={handleResetData}
         onOpenKyleInbox={() => setIsKyleInboxOpen(true)}
+        onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
+        unreadHelpDeskCount={unreadHelpDeskCount}
+        onJumpToHelpDeskTicket={handleJumpToHelpDeskTicket}
         onToggleChat={() => {
           setIsChatOpen(prev => !prev);
         }}
@@ -5123,6 +5489,21 @@ export default function App() {
           />
         );
       })()}
+
+      {/* Greg Hyatt Exclusive Help Desk Boards: Issue Tracker & Suggestions */}
+      {isGregOnlyView && userRole !== 'customer' && (
+        <GregHelpDeskBoardsSection
+          tickets={helpDeskTickets}
+          currentStaff={currentStaff}
+          highlightedTicketId={highlightedHelpDeskTicketId}
+          onClearHighlight={() => setHighlightedHelpDeskTicketId(null)}
+          onReplyToTicket={handleReplyToHelpDeskTicket}
+          onUpdateTicketStatus={handleUpdateHelpDeskTicketStatus}
+          onMarkTicketRead={handleMarkHelpDeskTicketRead}
+          onDeleteTicket={handleDeleteHelpDeskTicket}
+          onOpenNewTicketModal={() => setIsHelpDeskModalOpen(true)}
+        />
+      )}
 
       {/* Main OS View Switcher */}
       <main className="flex-1">
@@ -5332,6 +5713,17 @@ export default function App() {
         syncingMessageIds={syncingChatMessageIds}
         failedMessageIds={failedChatMessageIds}
         onRetrySendMessage={handleRetrySendChatMessage}
+        unreadHelpDeskTicketCount={isGregOnlyView ? unreadHelpDeskCount : 0}
+        onJumpToHelpDeskTicket={isGregOnlyView ? handleJumpToHelpDeskTicket : undefined}
+      />
+
+      {/* MODAL: Help Desk Ticket Submission Modal */}
+      <HelpDeskModal
+        isOpen={isHelpDeskModalOpen}
+        onClose={() => setIsHelpDeskModalOpen(false)}
+        currentStaff={currentStaff}
+        existingTickets={helpDeskTickets}
+        onSubmitTicket={handleSubmitHelpDeskTicket}
       />
 
       {/* MODAL 8: Staff & Permissions Management Modal */}

@@ -107,5 +107,42 @@ service cloud.firestore {
       allow create, update: if isValidId(notificationId);
       allow delete: if isValidId(notificationId);
     }
+
+    function isValidHelpDeskTicket(data) {
+      return data.keys().hasAll([
+          'id', 'ticketNumber', 'type', 'description', 'status',
+          'submittedByName', 'assignedToName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ticketNumber', 'type', 'subject', 'description', 'status',
+          'submittedById', 'submittedByName', 'submittedByEmail', 'submittedByTitle',
+          'assignedToName', 'attachments', 'replies', 'createdAt', 'updatedAt',
+          'readByGreg', 'chatMessageId'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.ticketNumber is string && data.ticketNumber.size() >= 3 && data.ticketNumber.size() <= 32
+        && data.type in ['issue', 'suggestion']
+        && data.status in ['Open', 'In Progress', 'Resolved', 'Closed']
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 10000
+        && (!('subject' in data) || (data.subject is string && data.subject.size() <= 200))
+        && (!('submittedById' in data) || (data.submittedById is string && data.submittedById.size() <= 128))
+        && data.submittedByName is string && data.submittedByName.size() >= 1 && data.submittedByName.size() <= 150
+        && (!('submittedByEmail' in data) || (data.submittedByEmail is string && data.submittedByEmail.size() <= 200))
+        && (!('submittedByTitle' in data) || (data.submittedByTitle is string && data.submittedByTitle.size() <= 150))
+        && data.assignedToName is string && data.assignedToName.size() >= 1 && data.assignedToName.size() <= 150
+        && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 15))
+        && (!('replies' in data) || (data.replies is list && data.replies.size() <= 100))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('readByGreg' in data) || data.readByGreg is bool)
+        && (!('chatMessageId' in data) || (data.chatMessageId is string && data.chatMessageId.size() <= 128));
+    }
+
+    // Help Desk Tickets (Issue Tracker & Suggestions routed to Greg Hyatt)
+    match /help_desk_tickets/{ticketId} {
+      allow read: if true;
+      allow create, update: if isValidId(ticketId) && isValidHelpDeskTicket(request.resource.data);
+      allow delete: if isValidId(ticketId);
+    }
   }
 }
