@@ -5509,35 +5509,39 @@ export default function App() {
       <main className="flex-1">
         <ErrorBoundary fallbackTitle="Workspace View Error">
           {userRole === 'drafter' || (userRole === 'admin' && isFinancialRestrictedStaff(currentStaff)) ? (
-            <DrafterDashboard
-              jobs={jobs}
-              currentStaff={currentStaff}
-              staffList={staffList}
-              onUpdateStatus={handleUpdateJobStatus}
-              onToggleRoadblock={handleToggleRoadblock}
-              onSelectJob={handleOpenJobDetail}
-              onOpenNewJobModal={() => setIsNewJobModalOpen(true)}
-              onStartTimer={handleStartTimer}
-              onStopTimer={handleStopTimer}
-              onOpenDelegateModal={(job) => setJobToDelegate(job)}
-              onOpenCompleteTaskModal={(task, job) => setTaskToComplete({ task, job })}
-              onUpdateTaskStatus={handleUpdateTaskStatus}
-              onApproveTaskReview={handleApproveTaskReview}
-              onRequestTaskRevision={handleRequestTaskRevision}
-              onDeleteDelegatedTask={handleDeleteDelegatedTask}
-              onReassignDelegatedTask={handleReassignDelegatedTask}
-              onDeleteJob={handleDeleteJob}
-              onOpenKyleInbox={() => setIsKyleInboxOpen(true)}
-              onSaveDefaultLayout={handleUpdatePreferredLayout}
-              onUpdateCustomerContact={handleUpdateCustomerContact}
-              nowTimestamp={nowTimestamp}
-              devCards={devCards}
-              devEntries={devEntries}
-              onOpenDevReviewModal={() => setIsDevReviewModalOpen(true)}
-              onAddJobNote={handleAddJobNote}
-              isInspectingOtherAccount={Boolean(authenticatedStaff && currentStaff.id !== authenticatedStaff.id)}
-              authenticatedStaff={authenticatedStaff}
-            />
+            !isUserGregHyatt(currentStaff) ? (
+              <DrafterDashboard
+                jobs={jobs}
+                currentStaff={currentStaff}
+                staffList={staffList}
+                onUpdateStatus={handleUpdateJobStatus}
+                onToggleRoadblock={handleToggleRoadblock}
+                onSelectJob={handleOpenJobDetail}
+                onOpenNewJobModal={() => setIsNewJobModalOpen(true)}
+                onStartTimer={handleStartTimer}
+                onStopTimer={handleStopTimer}
+                onOpenDelegateModal={(job) => setJobToDelegate(job)}
+                onOpenCompleteTaskModal={(task, job) => setTaskToComplete({ task, job })}
+                onUpdateTaskStatus={handleUpdateTaskStatus}
+                onApproveTaskReview={handleApproveTaskReview}
+                onRequestTaskRevision={handleRequestTaskRevision}
+                onDeleteDelegatedTask={handleDeleteDelegatedTask}
+                onReassignDelegatedTask={handleReassignDelegatedTask}
+                onDeleteJob={handleDeleteJob}
+                onOpenKyleInbox={() => setIsKyleInboxOpen(true)}
+                onSaveDefaultLayout={handleUpdatePreferredLayout}
+                onUpdateCustomerContact={handleUpdateCustomerContact}
+                nowTimestamp={nowTimestamp}
+                devCards={devCards}
+                devEntries={devEntries}
+                onOpenDevReviewModal={() => setIsDevReviewModalOpen(true)}
+                onAddJobNote={handleAddJobNote}
+                isInspectingOtherAccount={Boolean(authenticatedStaff && currentStaff.id !== authenticatedStaff.id)}
+                authenticatedStaff={authenticatedStaff}
+              />
+            ) : (
+              <div className="pb-10" />
+            )
           ) : userRole === 'admin' ? (
             <AdminBillingDashboard
               jobs={jobs}
