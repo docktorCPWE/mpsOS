@@ -195,7 +195,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   const [showWorkloadMatrix, setShowWorkloadMatrix] = useState(false);
   const [showDelegationHub, setShowDelegationHub] = useState(true);
   const [showKyleReviewDrawer, setShowKyleReviewDrawer] = useState(false);
-  const [delegationFilter, setDelegationFilter] = useState<'all' | 'my_assigned' | 'pending' | 'completed' | 'waiting_kyle' | 'revisions_requested' | 'approved'>('all');
+  const [delegationFilter, setDelegationFilter] = useState<'all' | 'my_assigned' | 'pending' | 'completed' | 'waiting_kyle' | 'revisions_requested' | 'approved'>('pending');
   const [revisionModalTask, setRevisionModalTask] = useState<{ task: DelegatedWorkItem; job?: Job } | null>(null);
   const [previewingAttachment, setPreviewingAttachment] = useState<{
     file: TaskAttachment;
@@ -231,7 +231,9 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
   const [delegatedViewMode, setDelegatedViewMode] = useState<'grid' | 'board' | 'list' | 'table'>(() => getStaffDefaultDelegatedLayout());
   const [justSavedDelegatedDefault, setJustSavedDelegatedDefault] = useState(false);
-  const [delegatedSortBy, setDelegatedSortBy] = useState<'drafter_asc' | 'drafter_desc' | 'my_assigned_first'>('drafter_asc');
+  const [delegatedSortBy, setDelegatedSortBy] = useState<
+    'date_added_asc' | 'priority_then_date' | 'date_added_desc' | 'drafter_asc' | 'drafter_desc' | 'my_assigned_first'
+  >('date_added_asc');
   const [activeDelegatedTaskId, setActiveDelegatedTaskId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -339,19 +341,19 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   // For individual drafters: allow toggling between 'touched' (worked on / assigned / tagged) and 'all' (all company plans)
   const [drafterScopeFilter, setDrafterScopeFilter] = useState<'touched' | 'all'>('touched');
 
-  // Whenever the active staff user is switched, update the board scope
+  // Whenever the active staff user is switched, update the board scope & default to Active / In Progress
   useEffect(() => {
     setDrafterScopeFilter('touched');
     if (isInspectingOtherAccount) {
-      // When Greg/Kyle/Jason/Drew switches into another drafter's account, immediately focus on that drafter's work
+      // When Greg/Kyle/Jason/Drew switches into another drafter's account, immediately focus on that drafter's active/in-progress work
       setSelectedDrafter(currentStaff.name);
-      setDelegationFilter('my_assigned');
+      setDelegationFilter('pending');
     } else if (!isAllCardsAuthorized) {
       setSelectedDrafter(currentStaff.name);
-      setDelegationFilter('all');
+      setDelegationFilter('pending');
     } else {
       setSelectedDrafter('all');
-      setDelegationFilter('all');
+      setDelegationFilter('pending');
     }
   }, [currentStaff.id, currentStaff.name, isAllCardsAuthorized, isInspectingOtherAccount]);
 
@@ -1122,7 +1124,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 </button>
               )}
 
-              {/* Sort Dropdown: ONLY by Drafter Name */}
+              {/* Sort Dropdown: Date Added (Default), Priority + Date/Time Entered, or Drafter Name */}
               <div className="flex items-center gap-1.5 bg-slate-800/90 border border-indigo-700/60 px-3 py-1.5 rounded-xl text-xs text-white">
                 <ArrowUpDown className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
                 <span className="text-[11px] font-bold text-indigo-200">Sort:</span>
@@ -1130,8 +1132,11 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   value={delegatedSortBy}
                   onChange={(e) => setDelegatedSortBy(e.target.value as any)}
                   className="bg-transparent text-white font-bold focus:outline-none cursor-pointer text-xs pr-1"
-                  title="Sort delegated tasks by drafter name only"
+                  title="Sort delegated tasks by date added, priority then time entered, or drafter"
                 >
+                  <option value="date_added_asc" className="bg-slate-900 text-white">Date Added (Oldest First)</option>
+                  <option value="priority_then_date" className="bg-slate-900 text-white">Priority → Date &amp; Time Entered</option>
+                  <option value="date_added_desc" className="bg-slate-900 text-white">Date Added (Newest First)</option>
                   <option value="drafter_asc" className="bg-slate-900 text-white">Drafter Name (A → Z)</option>
                   <option value="drafter_desc" className="bg-slate-900 text-white">Drafter Name (Z → A)</option>
                   <option value="my_assigned_first" className="bg-slate-900 text-white">My Assigned First</option>
@@ -1186,23 +1191,91 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
               return true;
             });
 
-            // 2. Sort strictly by Drafter Name only
+            // Helpers for accurate entry timestamp & priority ordering
+            const extractDelIdTimestamp = (id?: string): number | null => {
+              if (!id) return null;
+              const match = /^del-(\d{12,})$/.exec(id.trim());
+              if (!match) return null;
+              const ms = Number(match[1]);
+              return Number.isFinite(ms) ? ms : null;
+            };
+
+            const getLocalDateKey = (ms: number): string => {
+              const d = new Date(ms);
+              return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+            };
+
+            const getTaskEnteredTimestamp = (task: DelegatedWorkItem): number => {
+              const delegatedMs = task.delegatedAt ? Date.parse(task.delegatedAt) : NaN;
+              const idMs = extractDelIdTimestamp(task.id);
+              if (!Number.isNaN(delegatedMs)) {
+                // For tasks entered on the same calendar day, use the exact creation ms from `del-<timestamp>`
+                // so same-day entries (including legacy noon-stamped tasks) sort in true chronological order.
+                if (idMs !== null && getLocalDateKey(idMs) === getLocalDateKey(delegatedMs)) {
+                  return idMs;
+                }
+                return delegatedMs;
+              }
+              return idMs !== null ? idMs : 0;
+            };
+
+            const getTaskPriorityRank = (priority?: DelegatedWorkItem['priority'] | string): number => {
+              const p = (priority || '').trim().toLowerCase();
+              if (p === 'urgent') return 0;
+              if (p === 'high') return 1;
+              if (p === 'normal') return 2;
+              return 3;
+            };
+
+            const formatTaskEnteredDateTime = (task: DelegatedWorkItem): { dateStr: string; timeStr: string } => {
+              const ts = getTaskEnteredTimestamp(task);
+              if (!ts) return { dateStr: 'N/A', timeStr: '' };
+              const d = new Date(ts);
+              return {
+                dateStr: d.toLocaleDateString(),
+                timeStr: d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+              };
+            };
+
+            const compareByDateAddedAsc = (a: DelegatedWorkItem, b: DelegatedWorkItem): number => {
+              const timeDiff = getTaskEnteredTimestamp(a) - getTaskEnteredTimestamp(b);
+              if (timeDiff !== 0) return timeDiff;
+              const idDiff = (extractDelIdTimestamp(a.id) ?? 0) - (extractDelIdTimestamp(b.id) ?? 0);
+              if (idDiff !== 0) return idDiff;
+              return (a.jobNumber || '').localeCompare(b.jobNumber || '');
+            };
+
+            // 2. Sort tasks: Default by date/time entered (oldest first), with Priority -> Date/Time Entered & Drafter options
             const sortedTasks = [...filteredTasks].sort((a, b) => {
               const drafterA = (a.assignedTo || '').trim().toLowerCase();
               const drafterB = (b.assignedTo || '').trim().toLowerCase();
               const myName = currentStaff.name.trim().toLowerCase();
 
+              if (delegatedSortBy === 'priority_then_date') {
+                const prioDiff = getTaskPriorityRank(a.priority) - getTaskPriorityRank(b.priority);
+                if (prioDiff !== 0) return prioDiff;
+                return compareByDateAddedAsc(a, b);
+              }
+              if (delegatedSortBy === 'date_added_desc') {
+                return compareByDateAddedAsc(b, a);
+              }
               if (delegatedSortBy === 'my_assigned_first') {
                 const aIsMine = drafterA && (drafterA.includes(myName) || myName.includes(drafterA)) ? 0 : 1;
                 const bIsMine = drafterB && (drafterB.includes(myName) || myName.includes(drafterB)) ? 0 : 1;
                 if (aIsMine !== bIsMine) return aIsMine - bIsMine;
-                return drafterA.localeCompare(drafterB);
+                const nameCmp = drafterA.localeCompare(drafterB);
+                return nameCmp !== 0 ? nameCmp : compareByDateAddedAsc(a, b);
               }
               if (delegatedSortBy === 'drafter_desc') {
-                return drafterB.localeCompare(drafterA);
+                const nameCmp = drafterB.localeCompare(drafterA);
+                return nameCmp !== 0 ? nameCmp : compareByDateAddedAsc(a, b);
               }
-              // Default: drafter_asc (A to Z)
-              return drafterA.localeCompare(drafterB);
+              if (delegatedSortBy === 'drafter_asc') {
+                const nameCmp = drafterA.localeCompare(drafterB);
+                return nameCmp !== 0 ? nameCmp : compareByDateAddedAsc(a, b);
+              }
+              // Default: date_added_asc (chronological order they were added)
+              return compareByDateAddedAsc(a, b);
             });
 
             // Card Renderer Helper
@@ -1360,12 +1433,18 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       ) : (
                         <span>• Assigned to: <strong className="text-slate-800">{task.assignedTo}</strong></span>
                       )}
-                      {task.delegatedAt && (
-                        <span className="inline-flex items-center gap-1 bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
-                          <Calendar className="w-3 h-3 text-indigo-600 shrink-0" />
-                          <span>Delegated: <strong>{new Date(task.delegatedAt).toLocaleDateString()}</strong></span>
-                        </span>
-                      )}
+                      {(task.delegatedAt || extractDelIdTimestamp(task.id)) && (() => {
+                        const enteredInfo = formatTaskEnteredDateTime(task);
+                        return (
+                          <span className="inline-flex items-center gap-1 bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
+                            <Calendar className="w-3 h-3 text-indigo-600 shrink-0" />
+                            <span>
+                              Delegated: <strong>{enteredInfo.dateStr}</strong>
+                              {enteredInfo.timeStr && <span className="text-slate-500"> · {enteredInfo.timeStr}</span>}
+                            </span>
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -1594,7 +1673,15 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
                         <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
                           <Calendar className="w-3 h-3 text-indigo-600" />
-                          <span>Delegated: <strong>{task.delegatedAt ? new Date(task.delegatedAt).toLocaleDateString() : 'N/A'}</strong></span>
+                          {(() => {
+                            const enteredInfo = formatTaskEnteredDateTime(task);
+                            return (
+                              <span>
+                                Delegated: <strong>{enteredInfo.dateStr}</strong>
+                                {enteredInfo.timeStr && <span className="text-slate-500"> · {enteredInfo.timeStr}</span>}
+                              </span>
+                            );
+                          })()}
                         </span>
                         {task.completedAt && (
                           <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-300 font-bold">
@@ -1705,7 +1792,15 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   <td className="p-3 text-slate-500 text-[11px]">
                     <div>by <strong>{task.delegatedBy}</strong></div>
                     <div className="text-[10px] text-slate-600 font-mono">
-                      Delegated: <strong>{task.delegatedAt ? new Date(task.delegatedAt).toLocaleDateString() : 'N/A'}</strong>
+                      {(() => {
+                        const enteredInfo = formatTaskEnteredDateTime(task);
+                        return (
+                          <>
+                            Delegated: <strong>{enteredInfo.dateStr}</strong>
+                            {enteredInfo.timeStr && <span className="text-slate-500"> · {enteredInfo.timeStr}</span>}
+                          </>
+                        );
+                      })()}
                     </div>
                     {task.completedAt && (
                       <div className="text-[10px] text-emerald-700 font-mono font-bold">
@@ -1966,30 +2061,52 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                     </button>
                   </div>
 
-                  {/* Quick Drafter Dropdown in Delegated Hub */}
-                  {!isIndividualDrafter && (
-                    <div className="flex items-center gap-2">
+                  {/* Right Controls: Sort Order & Quick Drafter Dropdown */}
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-1.5">
                       <span className="text-[11px] font-bold text-indigo-900 flex items-center gap-1">
-                        <Users className="w-3.5 h-3.5 text-indigo-600" />
-                        <span>Drafter Filter:</span>
+                        <ArrowUpDown className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Sort:</span>
                       </span>
                       <select
-                        value={selectedDrafter}
-                        onChange={(e) => setSelectedDrafter(e.target.value)}
+                        value={delegatedSortBy}
+                        onChange={(e) => setDelegatedSortBy(e.target.value as any)}
                         className="bg-white border border-indigo-200 text-indigo-900 font-bold rounded-lg px-2.5 py-1 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none cursor-pointer shadow-2xs"
+                        title="Sort delegated orders by date added or priority then time entered"
                       >
-                        <option value="all">All Drafters ({allDelegatedTasks.length} tasks)</option>
-                        {draftersList.map((d) => {
-                          const stats = getDrafterStats(d);
-                          return (
-                            <option key={`hub-${d}`} value={d}>
-                              {d} ({stats.delegatedCount} tasks, {stats.projectCount} plans)
-                            </option>
-                          );
-                        })}
+                        <option value="date_added_asc">Date Added (Oldest First)</option>
+                        <option value="priority_then_date">Priority → Date &amp; Time Entered</option>
+                        <option value="date_added_desc">Date Added (Newest First)</option>
+                        <option value="drafter_asc">Drafter Name (A → Z)</option>
+                        <option value="drafter_desc">Drafter Name (Z → A)</option>
+                        <option value="my_assigned_first">My Assigned First</option>
                       </select>
                     </div>
-                  )}
+
+                    {!isIndividualDrafter && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-bold text-indigo-900 flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>Drafter Filter:</span>
+                        </span>
+                        <select
+                          value={selectedDrafter}
+                          onChange={(e) => setSelectedDrafter(e.target.value)}
+                          className="bg-white border border-indigo-200 text-indigo-900 font-bold rounded-lg px-2.5 py-1 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none cursor-pointer shadow-2xs"
+                        >
+                          <option value="all">All Drafters ({allDelegatedTasks.length} tasks)</option>
+                          {draftersList.map((d) => {
+                            const stats = getDrafterStats(d);
+                            return (
+                              <option key={`hub-${d}`} value={d}>
+                                {d} ({stats.delegatedCount} tasks, {stats.projectCount} plans)
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Main Views Container according to delegatedViewMode */}
@@ -2008,9 +2125,47 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           <tr className="bg-indigo-950 text-white text-[11px] font-mono uppercase tracking-wider">
                             <th className="p-3">Job # & Customer</th>
                             <th className="p-3">Component / Task</th>
-                            <th className="p-3">Priority</th>
+                            <th className="p-3">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDelegatedSortBy(prev =>
+                                    prev === 'priority_then_date' ? 'date_added_asc' : 'priority_then_date'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 hover:text-indigo-200 transition cursor-pointer uppercase"
+                                title="Sort by Priority, then Date & Time Entered"
+                              >
+                                <span>Priority</span>
+                                {delegatedSortBy === 'priority_then_date' ? (
+                                  <ArrowDown className="w-3 h-3 text-amber-300" />
+                                ) : (
+                                  <ArrowUpDown className="w-3 h-3 text-indigo-400" />
+                                )}
+                              </button>
+                            </th>
                             <th className="p-3">Assigned Drafter</th>
-                            <th className="p-3">Delegated By</th>
+                            <th className="p-3">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDelegatedSortBy(prev =>
+                                    prev === 'date_added_asc' ? 'date_added_desc' : 'date_added_asc'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 hover:text-indigo-200 transition cursor-pointer uppercase"
+                                title="Sort by Date & Time Entered (Oldest / Newest First)"
+                              >
+                                <span>Delegated By</span>
+                                {delegatedSortBy === 'date_added_asc' ? (
+                                  <ArrowUp className="w-3 h-3 text-emerald-300" />
+                                ) : delegatedSortBy === 'date_added_desc' ? (
+                                  <ArrowDown className="w-3 h-3 text-emerald-300" />
+                                ) : (
+                                  <ArrowUpDown className="w-3 h-3 text-indigo-400" />
+                                )}
+                              </button>
+                            </th>
                             <th className="p-3">Status</th>
                             <th className="p-3">Timer Controls</th>
                             <th className="p-3">Mark Complete</th>

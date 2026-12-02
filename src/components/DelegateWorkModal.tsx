@@ -117,7 +117,10 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
   const [category, setCategory] = useState<DelegatedWorkItem['category']>('Floor Plan');
   const [assignedTo, setAssignedTo] = useState<string>(getInitialDrafter);
   const [priority, setPriority] = useState<DelegatedWorkItem['priority']>('Normal');
-  const [delegatedDate, setDelegatedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [delegatedDate, setDelegatedDate] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  });
   const [dueDate, setDueDate] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 5);
@@ -346,8 +349,29 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
         uploadedBy: a.uploadedBy || delegatorStaff.name
       }));
 
+    const now = new Date();
+    const todayLocalStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    let delegatedAtIso = now.toISOString();
+    if (delegatedDate && delegatedDate !== todayLocalStr) {
+      const [year, month, day] = delegatedDate.split('-').map(Number);
+      if (year && month && day) {
+        const customDate = new Date(
+          year,
+          month - 1,
+          day,
+          now.getHours(),
+          now.getMinutes(),
+          now.getSeconds(),
+          now.getMilliseconds()
+        );
+        if (!Number.isNaN(customDate.getTime())) {
+          delegatedAtIso = customDate.toISOString();
+        }
+      }
+    }
+
     const newTask: DelegatedWorkItem = {
-      id: `del-${Date.now()}`,
+      id: `del-${now.getTime()}`,
       jobId: job.id,
       jobNumber: job.job_number,
       customerName: job.customer_name,
@@ -357,7 +381,7 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
       assignedTo: assignedTo.trim(),
       assignedToEmail: assignedStaff?.email || `${assignedTo.trim().toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
       delegatedBy: delegatorStaff.name,
-      delegatedAt: delegatedDate ? new Date(delegatedDate + 'T12:00:00').toISOString() : new Date().toISOString(),
+      delegatedAt: delegatedAtIso,
       dueDate,
       neededWorkDescription: neededWorkDescription.trim() || undefined,
       notes: notes.trim() || undefined,
