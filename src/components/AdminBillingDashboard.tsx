@@ -43,6 +43,7 @@ import { STAFF_USERS, canUserAccessPayroll, canViewAllProjectCards } from '../da
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
 import { OfficialInvoiceModal } from './OfficialInvoiceModal';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 import { PayrollTable } from './PayrollTable';
 
 interface AdminBillingDashboardProps {
@@ -1187,7 +1188,7 @@ export const AdminBillingDashboard: React.FC<AdminBillingDashboardProps> = ({
                               {job.style}
                             </span>
                             <span className="text-[10px] font-mono text-slate-500 block">
-                              {job.sq_ft.toLocaleString()} sq ft
+                              {formatJobSqFt(job)}
                             </span>
                           </div>
                         </td>
@@ -1393,7 +1394,7 @@ export const AdminBillingDashboard: React.FC<AdminBillingDashboardProps> = ({
                       #{job.job_number.replace(/^#/, '')}
                     </span>
                     <h3 className="font-bold text-sm text-slate-900 mt-1">{job.customer_name}</h3>
-                    <span className="text-xs text-slate-500">{job.style} ({job.sq_ft} sq ft)</span>
+                    <span className="text-xs text-slate-500">{job.style} ({formatJobSqFt(job)})</span>
                   </div>
 
                   <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono text-white" style={{ backgroundColor: PHASE_COLORS[job.current_status] }}>

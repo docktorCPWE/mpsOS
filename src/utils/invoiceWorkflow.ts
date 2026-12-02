@@ -6,6 +6,7 @@ import {
   calculateJobGrossInvoiceAmount,
   calculateJobNetInvoiceAmount
 } from './timeUtils';
+import { isFinancialRestrictedStaff } from '../data/mockData';
 
 /**
  * Checks whether an item has received Jason's explicit approval for invoicing
@@ -29,6 +30,7 @@ export function canUserApproveAsJason(staff?: StaffUser): boolean {
  * Granted to admin, billing specialists, finance department, and staff with invoice management or financial access privileges.
  */
 export function canGenerateInvoice(staff?: StaffUser | null, userRole?: string): boolean {
+  if (isFinancialRestrictedStaff(staff)) return false;
   if (userRole === 'admin') return true;
   if (!staff) return false;
   if (staff.role === 'admin') return true;

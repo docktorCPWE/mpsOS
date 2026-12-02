@@ -10,6 +10,7 @@ import { EditCustomerContactModal } from './EditCustomerContactModal';
 import { downloadFileFromUrl, createBlobUrlFromDataUrl, openFileInNewTab } from '../utils/attachmentUtils';
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface DrafterDashboardProps {
   jobs: Job[];
@@ -2549,11 +2550,11 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[10px]">
                             {job.sq_ft_goal ? (
                               <span className="font-mono text-slate-600 bg-slate-100 px-1.5 py-0.2 rounded">
-                                Goal: {job.sq_ft_goal}
+                                {/^(n\/?a|none)$/i.test(job.sq_ft_goal.trim()) ? `Sq Ft: ${job.sq_ft_goal.trim()}` : `Goal: ${formatJobSqFt(job)}`}
                               </span>
                             ) : job.sq_ft > 0 ? (
                               <span className="font-mono text-slate-600 bg-slate-100 px-1.5 py-0.2 rounded">
-                                {job.sq_ft} sq ft
+                                {formatJobSqFt(job)}
                               </span>
                             ) : null}
                             {job.sheet_status && (
@@ -2787,11 +2788,11 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
                     {job.sq_ft_goal ? (
                       <span className="font-mono text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                        Goal: {job.sq_ft_goal} sq ft
+                        {/^(n\/?a|none)$/i.test(job.sq_ft_goal.trim()) ? `Sq Ft: ${job.sq_ft_goal.trim()}` : `Goal: ${formatJobSqFt(job)}`}
                       </span>
                     ) : job.sq_ft > 0 ? (
                       <span className="font-mono text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                        {job.sq_ft} sq ft
+                        {formatJobSqFt(job)}
                       </span>
                     ) : null}
 

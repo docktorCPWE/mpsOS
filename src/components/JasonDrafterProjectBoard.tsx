@@ -28,6 +28,7 @@ import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDe
 import { STAFF_USERS, isJobArchived } from '../data/mockData';
 import { formatSecondsToReadable, calculateJobTotalSeconds } from '../utils/timeUtils';
 import { isUserGregHyatt, getStoredGregDevCards, getStoredGregDevEntries, PRESET_DEV_PROJECT_TYPES } from '../utils/gregDevTimeService';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface JasonDrafterProjectBoardProps {
   jobs: Job[];
@@ -945,7 +946,7 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
 
                             <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
                               <span className="truncate max-w-[160px]">
-                                {job.style} • {job.sq_ft} sq ft
+                                {job.style} • {formatJobSqFt(job)}
                               </span>
                               
                               <div className="flex items-center gap-1.5">

@@ -244,7 +244,7 @@ export function exportInvoicingCSV(jobs: Job[], selectedJobId?: string) {
       `"${job.customer_email}"`,
       `"${job.assigned_drafter.replace(/"/g, '""')}"`,
       `"${job.style.replace(/"/g, '""')}"`,
-      job.sq_ft,
+      `"${(job.sq_ft_goal || (job.sq_ft > 0 ? String(job.sq_ft) : 'N/A')).replace(/"/g, '""')}"`,
       `"${job.current_status}"`,
       rate,
       totalSec,

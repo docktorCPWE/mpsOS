@@ -3,6 +3,7 @@ import { X, Plus, Compass, User, Mail, Phone, Home, DollarSign, Calendar, CheckC
 import { Job, JobPhase, StaffUser } from '../types';
 import { STAFF_USERS, canUserCreateJob } from '../data/mockData';
 import { getLocalDateString } from '../utils/timeCardExport';
+import { parseTargetSqFtInput, formatJobSqFt } from '../utils/sqFtUtils';
 
 interface NewJobModalProps {
   isOpen: boolean;
@@ -40,7 +41,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
   const [stateCode, setStateCode] = useState('');
   const [zipCode, setZipCode] = useState('');
   const [assignedDrafter, setAssignedDrafter] = useState(initialDrafterValue);
-  const [sqFt, setSqFt] = useState(2500);
+  const [sqFt, setSqFt] = useState<string>('2500');
   const [style, setStyle] = useState('Modern Farmhouse');
   const [lotDetails, setLotDetails] = useState('');
 
@@ -134,6 +135,9 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
     const stateZip = [trimmedState, trimmedZip].filter(Boolean).join(' ');
     const formattedProjectAddress = [trimmedStreet, trimmedCity, stateZip].filter(Boolean).join(', ');
 
+    const { sqFt: parsedSqFt, sqFtGoal } = parseTargetSqFtInput(sqFt);
+    const formattedSqFt = formatJobSqFt({ sq_ft: parsedSqFt, sq_ft_goal: sqFtGoal });
+
     const newJob: Job = {
       id: `job-${Date.now()}`,
       job_number: finalJobNumber,
@@ -142,7 +146,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
       customer_phone: customerPhone.trim() || '(555) 000-0000',
       ...(formattedProjectAddress ? { project_address: formattedProjectAddress } : {}),
       assigned_drafter: assignedDrafter,
-      sq_ft: Number(sqFt),
+      sq_ft: parsedSqFt,
+      ...(sqFtGoal ? { sq_ft_goal: sqFtGoal } : {}),
       style: style.trim(),
       lot_details: lotDetails.trim() || 'Standard suburban lot with standard setbacks.',
       current_status: 'Customer Inquiry',
@@ -164,7 +169,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
           id: `c-${Date.now()}`,
           author: 'System Intake',
           role: 'system',
-          text: `Intake order created for ${customerName} (${style} - ${sqFt} sq ft). Job Number: ${finalJobNumber}${
+          text: `Intake order created for ${customerName} (${style} - ${formattedSqFt}). Job Number: ${finalJobNumber}${
             formattedProjectAddress ? ` • Build Site: ${formattedProjectAddress}` : ''
           } • Billing Rate: $85.00/hr${
             depositCollected && effectiveDepositAmount > 0 
@@ -206,6 +211,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
     setCity('');
     setStateCode('');
     setZipCode('');
+    setSqFt('2500');
+    setStyle('Modern Farmhouse');
     setLotDetails('');
     setDepositCollected(false);
     setDepositAmount(1000);
@@ -381,11 +388,22 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Target Sq Footage</label>
+                <label className="block font-semibold text-slate-700 mb-1 flex items-center justify-between gap-1">
+                  <span>Target Sq Footage</span>
+                  <button
+                    type="button"
+                    onClick={() => setSqFt('N/A')}
+                    className="text-[10px] font-mono font-semibold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer"
+                    title="Set Target Sq Footage to N/A"
+                  >
+                    Set N/A
+                  </button>
+                </label>
                 <input
-                  type="number"
+                  type="text"
                   value={sqFt}
-                  onChange={(e) => setSqFt(Number(e.target.value))}
+                  onChange={(e) => setSqFt(e.target.value)}
+                  placeholder="e.g. 2500, 2300-2500, or N/A"
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2.5 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 />
               </div>
@@ -404,6 +422,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({
                   <option value="Modern Villa">Modern Villa</option>
                   <option value="European Country">European Country</option>
                   <option value="Contemporary Ranch">Contemporary Ranch</option>
+                  <option value="Commercial">Commercial</option>
                 </select>
               </div>
             </div>

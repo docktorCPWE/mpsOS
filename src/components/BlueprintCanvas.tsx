@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { ZoomIn, ZoomOut, Maximize2, Layers, Eye, EyeOff, Pin, PlusCircle, CheckCircle2, FileText, Download } from 'lucide-react';
 import { Job, PinnedLocation } from '../types';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface BlueprintCanvasProps {
   job: Job;
@@ -172,7 +173,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({ job, onAddPinn
               <span>JOB: {job.job_number}</span>
             </div>
             <p className="truncate"><strong>PROJECT:</strong> {job.customer_name}</p>
-            <p><strong>STYLE:</strong> {job.style} ({job.sq_ft} SQ FT)</p>
+            <p><strong>STYLE:</strong> {job.style} ({formatJobSqFt(job, { uppercaseUnit: true })})</p>
             <p><strong>DRAFTER:</strong> {job.assigned_drafter.split(',')[0]}</p>
             <p className="text-blue-300 mt-1 pt-1 border-t border-slate-800">
               STATUS: <span className="font-bold uppercase text-white">{job.current_status}</span>

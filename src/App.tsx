@@ -280,7 +280,8 @@ export default function App() {
 
   const handleOpenJobDetail = (job: Job, options?: { initialTab?: 'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time'; highlightCommentId?: string }) => {
     setSelectedJobForDetail(job);
-    setJobDetailInitialTab(options?.initialTab || 'overview');
+    const requestedTab = options?.initialTab || 'overview';
+    setJobDetailInitialTab(isFinancialRestrictedStaff(currentStaff) && requestedTab === 'time' ? 'overview' : requestedTab);
     setJobDetailHighlightCommentId(options?.highlightCommentId);
   };
 

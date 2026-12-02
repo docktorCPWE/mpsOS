@@ -5,6 +5,7 @@ import { BlueprintCanvas } from './BlueprintCanvas';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
 import { FileThumbnailPreview } from './FileThumbnailPreview';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface CustomerPortalProps {
   job: Job;
@@ -109,7 +110,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({
                   #{job.job_number.replace(/^#/, '')}
                 </span>
                 <span className="text-xs text-slate-300 font-medium">
-                  {job.style} • {job.sq_ft} sq ft
+                  {job.style} • {formatJobSqFt(job)}
                 </span>
               </div>
               <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">

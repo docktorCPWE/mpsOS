@@ -125,22 +125,21 @@ export function isFinancialRestrictedStaff(userNameOrStaff?: string | StaffUser 
     const name = (userNameOrStaff.name || '').toLowerCase().trim();
     const first = name.split(/\s+/)[0] || '';
     const email = (userNameOrStaff.email || '').toLowerCase().trim();
+    const emailLocal = email.split('@')[0] || '';
     return Boolean(
       first === 'james' ||
       first === 'aaron' ||
-      id === 'staff-james' ||
-      id.startsWith('staff-james-') ||
-      id === 'staff-aaron' ||
-      id.startsWith('staff-aaron-') ||
-      email.startsWith('james@') ||
-      email.startsWith('james.') ||
-      email.startsWith('aaron@') ||
-      email.startsWith('aaron.')
+      name.includes('james') ||
+      name.includes('aaron') ||
+      id.includes('james') ||
+      id.includes('aaron') ||
+      emailLocal.includes('james') ||
+      emailLocal.includes('aaron')
     );
   }
   const lower = String(userNameOrStaff).toLowerCase().trim();
   const first = lower.split(/\s+/)[0] || '';
-  return first === 'james' || first === 'aaron';
+  return first === 'james' || first === 'aaron' || lower.includes('james') || lower.includes('aaron');
 }
 
 export function canUserViewFinancials(staff?: StaffUser | null): boolean {
@@ -296,6 +295,39 @@ export function canUserAddCustomJobCharge(userNameOrStaff?: string | StaffUser |
   return name.includes('kyle') || name.includes('jason') || name.includes('drew');
 }
 
+/**
+ * Strictly restricts "Add Manual Time / Additional Billing Entry" access
+ * to ONLY Jason Barnett, Kyle Edmonson, and Ethan Pierce.
+ * Explicitly hidden and inaccessible for Aaron, James, and all other staff.
+ */
+export function canUserAddManualBillingEntry(userNameOrStaff?: string | StaffUser | null): boolean {
+  if (!userNameOrStaff) return false;
+  if (isFinancialRestrictedStaff(userNameOrStaff)) return false;
+  if (typeof userNameOrStaff === 'object') {
+    const id = (userNameOrStaff.id || '').toLowerCase().trim();
+    const email = (userNameOrStaff.email || '').toLowerCase().trim();
+    const emailLocal = email.split('@')[0] || '';
+    const name = (userNameOrStaff.name || '').toLowerCase().trim();
+    return Boolean(
+      id === 'staff-jason' ||
+      id === 'staff-kyle' ||
+      id === 'staff-ethan' ||
+      email === 'jason@myplanstore.com' ||
+      email === 'kyle@myplanstore.com' ||
+      email === 'ethanp.dwg@gmail.com' ||
+      email === 'ethan@myplanstore.com' ||
+      emailLocal.includes('jason') ||
+      emailLocal.includes('kyle') ||
+      emailLocal.includes('ethan') ||
+      name.includes('jason') ||
+      name.includes('kyle') ||
+      name.includes('ethan')
+    );
+  }
+  const name = String(userNameOrStaff).toLowerCase().trim();
+  return name.includes('jason') || name.includes('kyle') || name.includes('ethan');
+}
+
 export const ONLINE_PRESENCE_TTL_MS = 20 * 60 * 1000; // 20 minutes (tolerates Chrome/Safari background tab throttling while drafting in CAD)
 export const ACTIVE_SESSION_MAX_AGE_MS = 16 * 60 * 60 * 1000; // 16 hours max age for an active shift or running timer
 
@@ -377,6 +409,7 @@ export function isJobArchived(job: Job): boolean {
 
 export function canUserAccessFinancials(userNameOrStaff?: string | StaffUser): boolean {
   if (!userNameOrStaff) return false;
+  if (isFinancialRestrictedStaff(userNameOrStaff)) return false;
   if (typeof userNameOrStaff === 'object') {
     if (typeof userNameOrStaff.canAccessFinancials === 'boolean') {
       return userNameOrStaff.canAccessFinancials;

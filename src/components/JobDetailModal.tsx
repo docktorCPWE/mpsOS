@@ -4,7 +4,7 @@ import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnaps
 import { BlueprintCanvas } from './BlueprintCanvas';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
-import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, isFinancialRestrictedStaff } from '../data/mockData';
+import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
 import { OfficialInvoiceModal } from './OfficialInvoiceModal';
 import { deleteFileFromJobInFirestore } from '../services/firebase';
@@ -12,6 +12,7 @@ import { downloadFileFromUrl, createBlobUrlFromDataUrl, openFileInNewTab, proces
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
 import { FileThumbnailPreview } from './FileThumbnailPreview';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface FileToDeleteInfo {
   type: 'task_attachment' | 'deliverable';
@@ -105,6 +106,8 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
   // Custom Dollar Amount Charges (Strictly Kyle, Jason, or Drew ONLY)
   const canAddCustomCharge = !isFinRestricted && canUserAddCustomJobCharge(currentStaff);
+  // Add Manual Time / Additional Billing Entry (Strictly Jason, Kyle, and Ethan ONLY)
+  const canAddManualBilling = !isFinRestricted && canUserAddManualBillingEntry(currentStaff);
   const isJobInvoicedOut = job.invoice_status === 'Invoiced' || job.invoice_status === 'Paid';
   const [customChargeAmountInput, setCustomChargeAmountInput] = useState('');
   const [customChargeNoteInput, setCustomChargeNoteInput] = useState('');
@@ -1295,6 +1298,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
   const handleAddManualTimeLog = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canAddManualBilling) return;
     const rawHours = parseFloat(manualHoursInput);
     if (!rawHours || rawHours <= 0) return;
 
@@ -2092,7 +2096,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
             </div>
             <div>
               <h3 className="font-bold text-lg text-white">{job.customer_name}</h3>
-              <p className="text-xs text-slate-400">{job.style} • {job.sq_ft} sq ft • Drafter: {job.assigned_drafter}</p>
+              <p className="text-xs text-slate-400">{job.style} • {formatJobSqFt(job)} • Drafter: {job.assigned_drafter}</p>
             </div>
           </div>
 
@@ -2867,7 +2871,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                     }`}>
                       {canAccessFinancials
                         ? `$${calculateJobGrossInvoiceAmount(job, nowTimestamp).toFixed(2)}`
-                        : `${job.sq_ft} sq ft`}
+                        : formatJobSqFt(job)}
                     </span>
                   </div>
                 </div>
@@ -5720,7 +5724,8 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 </div>
               </div>
 
-              {/* Add Manual Time & Additional Billing Entry Form */}
+              {/* Add Manual Time & Additional Billing Entry Form (Strictly Jason, Kyle, and Ethan ONLY) */}
+              {canAddManualBilling && (
               <form onSubmit={handleAddManualTimeLog} className="bg-slate-50 p-4 sm:p-5 rounded-xl border border-slate-200 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 border-b border-slate-200 pb-2.5">
                   <div>
@@ -5924,6 +5929,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   );
                 })()}
               </form>
+              )}
 
               {/* Complete Time Log Session History Table */}
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">

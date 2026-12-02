@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Play, Clock, User, AlertCircle, Sparkles, Check, ListTodo, FileText } from 'lucide-react';
 import { Job, StaffUser } from '../types';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface StartTimerModalProps {
   isOpen: boolean;
@@ -115,7 +116,7 @@ export const StartTimerModal: React.FC<StartTimerModalProps> = ({
                 </span>
               </div>
               <p className="text-slate-500 text-[11px]">
-                {job.style} • {job.sq_ft} sq ft • Phase: <span className="font-semibold text-slate-700">{job.current_status}</span>
+                {job.style} • {formatJobSqFt(job)} • Phase: <span className="font-semibold text-slate-700">{job.current_status}</span>
               </p>
             </div>
 

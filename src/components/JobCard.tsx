@@ -36,6 +36,7 @@ import { Job, JobPhase, DelegatedWorkItem, StaffUser } from '../types';
 import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, calculateJobCustomChargesTotal, formatSecondsToHHMMSS, formatSecondsToReadable } from '../utils/timeUtils';
 import { isJobArchived, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, isFinancialRestrictedStaff } from '../data/mockData';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
+import { formatJobSqFt } from '../utils/sqFtUtils';
 
 interface JobCardProps {
   job: Job;
@@ -332,11 +333,11 @@ export const JobCard: React.FC<JobCardProps> = ({
             {/* Sq Ft Goal or Sq Ft */}
             {job.sq_ft_goal ? (
               <span className="text-xs font-mono font-semibold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                📐 Goal: {job.sq_ft_goal} {job.sq_ft_goal.toLowerCase().includes('remodel') ? '' : 'sq ft'}
+                📐 {/^(n\/?a|none)$/i.test(job.sq_ft_goal.trim()) ? `Sq Ft: ${job.sq_ft_goal.trim()}` : `Goal: ${formatJobSqFt(job)}`}
               </span>
             ) : job.sq_ft > 0 ? (
               <span className="text-xs font-mono font-semibold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                📐 {job.sq_ft} sq ft
+                📐 {formatJobSqFt(job)}
               </span>
             ) : null}
 
