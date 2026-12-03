@@ -676,36 +676,61 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
       }`}
     >
       {/* Top Header */}
-      <div className="p-3.5 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
-            <MessageSquare className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-bold text-white tracking-wide">Studio Team Chat</h3>
-              <span className="flex items-center gap-1 text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.2 rounded-full font-medium">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                Live
-              </span>
+      <div className="px-3.5 pt-3 pb-2.5 bg-slate-950/90 border-b border-slate-800 space-y-2.5 shrink-0">
+        {/* Row 1: Title + Always-Visible Window Controls (Expand & Close) */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
+              <MessageSquare className="w-4 h-4" />
             </div>
-            <p className="text-[11px] text-slate-400">
-              Logged in as <span className="text-slate-200 font-semibold">{currentStaff.name}</span>
-            </p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-white tracking-wide truncate">Studio Team Chat</h3>
+                <span className="flex items-center gap-1 text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.5 rounded-full font-medium shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  Live
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 truncate">
+                Logged in as <span className="text-slate-200 font-semibold">{currentStaff.name}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsExpanded(!isExpanded)}
+              className="p-1.5 text-slate-300 hover:text-white bg-slate-800/70 hover:bg-slate-700 border border-slate-700/80 rounded-lg transition cursor-pointer"
+              title={isExpanded ? "Collapse width" : "Expand width"}
+              aria-label={isExpanded ? "Collapse chat width" : "Expand chat width"}
+            >
+              {isExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 text-slate-200 hover:text-white bg-slate-800 hover:bg-rose-600 border border-slate-600 hover:border-rose-500 rounded-lg transition cursor-pointer"
+              title="Close chat"
+              aria-label="Close chat"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        {/* Row 2: Compact Action Toolbar */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {/* Mark All Read Button (clears all green dots) */}
           {unreadCount > 0 && !isMultiSelectMode && (
             <button
               type="button"
               onClick={() => onMarkAsRead()}
-              className="px-2 py-1 text-emerald-300 hover:text-white bg-emerald-500/15 hover:bg-emerald-600/40 rounded-lg transition flex items-center gap-1 text-[11px] font-semibold border border-emerald-500/30 cursor-pointer"
+              className="px-2 py-1 text-emerald-300 hover:text-white bg-emerald-500/15 hover:bg-emerald-600/40 rounded-lg transition flex items-center gap-1 text-[11px] font-semibold border border-emerald-500/30 whitespace-nowrap cursor-pointer"
               title={`Mark all ${unreadCount} unread messages as read`}
             >
-              <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="hidden sm:inline">Mark All Read</span>
+              <CheckCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>Mark All Read</span>
             </button>
           )}
 
@@ -713,7 +738,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           {readCount > 0 && !isMultiSelectMode && (
             confirmDeleteAllRead ? (
               <div className="flex items-center gap-1 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1">
-                <span className="text-[10px] font-bold text-slate-200">Hide {readCount} read for you?</span>
+                <span className="text-[10px] font-bold text-slate-200 whitespace-nowrap">Hide {readCount} read for you?</span>
                 <button
                   type="button"
                   onClick={executeQuickDeleteAllRead}
@@ -733,11 +758,11 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmDeleteAllRead(true)}
-                className="px-2 py-1 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition flex items-center gap-1 text-[11px] font-medium border border-transparent hover:border-slate-700 cursor-pointer"
+                className="px-2 py-1 text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition flex items-center gap-1 text-[11px] font-medium border border-slate-800 hover:border-slate-700 whitespace-nowrap cursor-pointer"
                 title={`Hide ${readCount} read messages from your view only (senders and other team members keep their chat history)`}
               >
-                <Trash2 className="w-3.5 h-3.5 text-slate-400" />
-                <span className="hidden sm:inline">Clear Read ({readCount})</span>
+                <Trash2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>Clear Read ({readCount})</span>
               </button>
             )
           )}
@@ -749,11 +774,11 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
               onClick={() => {
                 onOpenHelpDesk();
               }}
-              className="px-2 py-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg transition flex items-center gap-1 text-[11px] font-extrabold shadow-xs cursor-pointer"
+              className="px-2.5 py-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg transition flex items-center gap-1 text-[11px] font-extrabold shadow-xs whitespace-nowrap cursor-pointer"
               title="Open Help Desk to submit an Issue or Suggestion ticket to Greg Hyatt"
             >
-              <LifeBuoy className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Help Desk</span>
+              <LifeBuoy className="w-3.5 h-3.5 shrink-0" />
+              <span>Help Desk</span>
             </button>
           )}
 
@@ -767,32 +792,15 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                 handleClearSelection();
               }
             }}
-            className={`px-2 py-1 rounded-lg transition flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+            className={`ml-auto px-2 py-1 rounded-lg transition flex items-center gap-1.5 text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
               isMultiSelectMode
                 ? 'bg-blue-600 text-white shadow-xs'
                 : 'text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700'
             }`}
             title={isMultiSelectMode ? "Exit selection mode" : "Select multiple messages to hide from your view"}
           >
-            <CheckSquare className="w-3.5 h-3.5" />
+            <CheckSquare className="w-3.5 h-3.5 shrink-0" />
             <span>{isMultiSelectMode ? 'Cancel' : 'Select'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsExpanded(!isExpanded)}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
-            title={isExpanded ? "Collapse width" : "Expand width"}
-          >
-            {isExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
-            title="Close chat"
-          >
-            <X className="w-4 h-4" />
           </button>
         </div>
       </div>
