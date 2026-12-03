@@ -255,7 +255,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   Employee Time Cards & Work Shift Reports
                 </h2>
                 <span className="text-[11px] bg-slate-800 text-blue-300 font-semibold px-2.5 py-0.5 rounded-full border border-slate-700">
-                  v2.4 Timesheet Engine
+                  {typeof __APP_BUILD_VERSION__ !== 'undefined' ? __APP_BUILD_VERSION__ : 'v2.5'} Timesheet Engine
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">

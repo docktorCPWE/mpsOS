@@ -28,7 +28,7 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { ChatMessage, Job, StaffUser } from '../types';
-import { STAFF_USERS, isMessageRelevantForUser } from '../data/mockData';
+import { STAFF_USERS, isMessageRelevantForUser, doesNameMatchStaff } from '../data/mockData';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
 
@@ -215,7 +215,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
       const isOwnMsg = (m: ChatMessage) =>
         m.senderId === currentStaff.id ||
         Boolean(m.senderAuthUid && currentStaff.authUid && m.senderAuthUid === currentStaff.authUid) ||
-        (m.senderName || '').trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
+        doesNameMatchStaff(m.senderName, currentStaff);
       const isUnread = (m: ChatMessage) =>
         !isOwnMsg(m) && !(m.readByStaffIds || []).includes(currentStaff.id);
       const isRootUnread = isUnread(root);
@@ -237,7 +237,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     // Order threads by latest activity so threads with fresh replies surface naturally
     result.sort((a, b) => a.latestTimestampMs - b.latestTimestampMs);
     return result;
-  }, [userRelevantMessages, currentStaff.id, currentStaff.name]);
+  }, [userRelevantMessages, currentStaff]);
 
   if (!isOpen) return null;
 
@@ -407,7 +407,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   const isOwnMessage = (m: ChatMessage) =>
     m.senderId === currentStaff.id ||
     Boolean(m.senderAuthUid && currentStaff.authUid && m.senderAuthUid === currentStaff.authUid) ||
-    (m.senderName || '').trim().toLowerCase() === (currentStaff.name || '').trim().toLowerCase();
+    doesNameMatchStaff(m.senderName, currentStaff);
 
   // Count unread and read messages from others for this user (never count own sent messages as "clearable read")
   const unreadCount = userRelevantMessages.filter(
@@ -1035,7 +1035,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                 ? "You don't have any @mentions or replies yet."
                 : 'Type below to start chatting with drafters and project managers.'}
             </p>
-            {searchQuery && (
+            {searchQuery ? (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
@@ -1043,7 +1043,15 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
               >
                 Clear Search
               </button>
-            )}
+            ) : activeTab !== 'all' && threads.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('all')}
+                className="mt-3 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow-sm transition cursor-pointer"
+              >
+                View All Conversations ({threads.length})
+              </button>
+            ) : null}
           </div>
         ) : (
           filteredThreads.map((thread) => {

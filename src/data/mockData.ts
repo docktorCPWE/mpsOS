@@ -486,7 +486,7 @@ export function canUserCreateJob(userNameOrStaff?: string | StaffUser): boolean 
   return isKyle || isJasonBarnett || isGregHyatt;
 }
 
-function doesNameMatchStaff(candidate: string | undefined, staff: StaffUser): boolean {
+export function doesNameMatchStaff(candidate: string | undefined, staff: StaffUser): boolean {
   if (!candidate) return false;
   const cand = candidate.trim().toLowerCase();
   const full = (staff.name || '').trim().toLowerCase();
@@ -621,17 +621,48 @@ export function isMessageRelevantForUser(
     return true;
   }
 
-  // If this message is part of a nested reply thread, check its ancestor chain so replies-to-replies stay visible
-  if (msg.replyToId && Array.isArray(allMessages) && allMessages.length > 0) {
-    const byId = new Map(allMessages.map(m => [m.id, m]));
-    const visited = new Set<string>([msg.id]);
-    let cursorId: string | undefined = msg.replyToId;
-    while (cursorId && !visited.has(cursorId)) {
-      visited.add(cursorId);
-      const parent = byId.get(cursorId);
-      if (!parent) break;
-      if (matchesSingleMessage(parent)) return true;
-      cursorId = parent.replyToId;
+  // Check the full connected conversation thread (root + all nested replies) so if this staff member
+  // participates anywhere in a thread (or gets tagged mid-thread), the entire thread stays intact and visible.
+  if (Array.isArray(allMessages) && allMessages.length > 0) {
+    const byId = new Map<string, ChatMessage>();
+    const childrenByParent = new Map<string, ChatMessage[]>();
+    for (const m of allMessages) {
+      if (!m || m.isHelpDeskTicket || m.channelId === 'help_desk') continue;
+      byId.set(m.id, m);
+      if (m.replyToId) {
+        const list = childrenByParent.get(m.replyToId);
+        if (list) {
+          list.push(m);
+        } else {
+          childrenByParent.set(m.replyToId, [m]);
+        }
+      }
+    }
+
+    // Walk up to the thread root
+    const ancestorVisited = new Set<string>([msg.id]);
+    let root: ChatMessage = msg;
+    while (root.replyToId && byId.has(root.replyToId) && !ancestorVisited.has(root.replyToId)) {
+      ancestorVisited.add(root.replyToId);
+      root = byId.get(root.replyToId)!;
+    }
+
+    // Traverse root and all nested replies in the thread
+    const stack: ChatMessage[] = [root];
+    const visited = new Set<string>();
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (visited.has(current.id)) continue;
+      visited.add(current.id);
+      if (matchesSingleMessage(current)) return true;
+      const children = childrenByParent.get(current.id);
+      if (children) {
+        for (const child of children) {
+          if (!visited.has(child.id)) {
+            stack.push(child);
+          }
+        }
+      }
     }
   }
 
