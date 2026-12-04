@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig, Plugin} from 'vite';
 
-const APP_BUILD_VERSION = 'v2.5';
+const APP_BUILD_VERSION = 'v2.6';
 const APP_BUILD_ID = `${APP_BUILD_VERSION}-${Date.now()}`;
 
 function versionManifestPlugin(): Plugin {

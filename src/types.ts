@@ -247,6 +247,7 @@ export interface StaffUser {
   canManageRoadblocks?: boolean; // Flag and resolve roadblocks on jobs
   canAccessPayroll?: boolean;    // Access payroll table, record payments, view employee compensation checks
   preferredLayout?: 'grid' | 'board' | 'list' | 'table'; // User's default preferred layout view (Grid Cards, Kanban, Lists, Table)
+  notificationPreferences?: NotificationPreferences; // Per-user global notification sound, push & category preferences
   // Real-time Session Presence & Remote Sign-Out Sync
   authUid?: string;              // Linked Firebase Auth UID for deterministic account matching
   emailVerified?: boolean;       // Whether this employee has confirmed their email verification link
@@ -349,6 +350,43 @@ export interface ChatMessage {
   helpDeskAttachmentCount?: number;
 }
 
+export type NotificationSoundId =
+  | 'chime'
+  | 'pop'
+  | 'ding'
+  | 'triple'
+  | 'marimba'
+  | 'pulse'
+  | 'urgent'
+  | 'none';
+
+export type NotificationCategoryKey =
+  | 'mentions'
+  | 'chat'
+  | 'tasks'
+  | 'jobs'
+  | 'help_desk';
+
+export interface NotificationCategoryPreference {
+  enabled: boolean;
+  soundEnabled: boolean;
+  pushEnabled: boolean;
+  sound: NotificationSoundId | 'default';
+}
+
+export interface NotificationPreferences {
+  soundEnabled: boolean;
+  volume: number; // 0 to 1
+  defaultSound: NotificationSoundId;
+  pushEnabled: boolean;
+  onlyPushWhenBackground: boolean;
+  inAppToastsEnabled: boolean;
+  tabTitleBadgeEnabled: boolean;
+  doNotDisturb: boolean;
+  categories: Record<NotificationCategoryKey, NotificationCategoryPreference>;
+  updatedAt?: string;
+}
+
 export interface AppNotification {
   id: string;
   recipientName: string;
@@ -357,7 +395,19 @@ export interface AppNotification {
   message: string;
   timestamp: string;
   read: boolean;
-  type: 'delegation' | 'status_change' | 'roadblock' | 'comment' | 'review_ready' | 'deliverable_uploaded' | 'tag_mention' | 'tag_reply' | 'help_desk_ticket' | 'help_desk_reply';
+  type:
+    | 'delegation'
+    | 'delegated_task'
+    | 'status_change'
+    | 'roadblock'
+    | 'comment'
+    | 'review_ready'
+    | 'deliverable_uploaded'
+    | 'tag_mention'
+    | 'tag_reply'
+    | 'chat_message'
+    | 'help_desk_ticket'
+    | 'help_desk_reply';
   jobId?: string;
   jobNumber?: string;
   taskId?: string;

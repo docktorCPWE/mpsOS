@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown, LifeBuoy } from 'lucide-react';
-import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard } from '../types';
+import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, BellOff, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown, LifeBuoy, Volume2, VolumeX, Sliders } from 'lucide-react';
+import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard, NotificationPreferences } from '../types';
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
 import { getStaffActiveWork, formatSecondsToHHMMSS, isStaffOnlineWithActivity } from '../utils/timeUtils';
 import { doesNotificationMatchStaff } from '../utils/mentionUtils';
+import { getBrowserPushPermission, requestBrowserPushPermission, BrowserPushPermissionStatus } from '../utils/browserPush';
+import { isPushPromptDismissed, setPushPromptDismissed } from '../utils/notificationPrefs';
 import { User as FirebaseUser } from 'firebase/auth';
 
 interface HeaderNavProps {
@@ -38,6 +40,9 @@ interface HeaderNavProps {
   onToggleChat?: () => void;
   isChatOpen?: boolean;
   unreadChatCount?: number;
+  notificationPreferences?: NotificationPreferences;
+  onOpenNotificationSettings?: () => void;
+  onUpdateNotificationPreferences?: (next: NotificationPreferences) => void;
   isCloudConnected?: boolean;
   authUser?: FirebaseUser | null;
   onSignOut?: () => void;
@@ -74,6 +79,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onToggleChat,
   isChatOpen = false,
   unreadChatCount = 0,
+  notificationPreferences,
+  onOpenNotificationSettings,
+  onUpdateNotificationPreferences,
   isCloudConnected = true,
   authUser = null,
   onSignOut
@@ -82,9 +90,17 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [notifFilterTab, setNotifFilterTab] = useState<'unread' | 'all'>('unread');
   const [restrictedModalOpen, setRestrictedModalOpen] = useState(false);
+  const [pushPermStatus, setPushPermStatus] = useState<BrowserPushPermissionStatus>(() => getBrowserPushPermission());
+  const [pushBannerDismissed, setPushBannerDismissed] = useState<boolean>(() => isPushPromptDismissed());
 
   const staffDropdownRef = useRef<HTMLDivElement>(null);
   const notifDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (showNotifDropdown) {
+      setPushPermStatus(getBrowserPushPermission());
+    }
+  }, [showNotifDropdown]);
 
   // Close dropdowns on click outside
   useEffect(() => {
@@ -769,10 +785,22 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                     setShowNotifDropdown(!showNotifDropdown);
                     setShowStaffDropdown(false);
                   }}
-                  className="p-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition relative cursor-pointer"
-                  title="View Notifications & Delegated Tasks"
+                  className={`p-1.5 border rounded-lg transition relative cursor-pointer ${
+                    notificationPreferences?.doNotDisturb
+                      ? 'bg-amber-950/70 hover:bg-amber-900/70 border-amber-600/60'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700'
+                  }`}
+                  title={
+                    notificationPreferences?.doNotDisturb
+                      ? 'Notifications (Do Not Disturb active — click to open inbox & settings)'
+                      : 'View Notifications, Sound & Push Alert Settings'
+                  }
                 >
-                  <Bell className="w-4 h-4 text-slate-300" />
+                  {notificationPreferences?.doNotDisturb ? (
+                    <BellOff className="w-4 h-4 text-amber-300" />
+                  ) : (
+                    <Bell className="w-4 h-4 text-slate-300" />
+                  )}
                   {unreadCount > 0 && (
                     <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-bold w-4 h-4 rounded-full flex items-center justify-center animate-pulse">
                       {unreadCount}
@@ -792,43 +820,60 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           </span>
                           <span className="text-[10px] text-slate-400 font-mono">
                             {unreadCount > 0 ? `${unreadCount} unread alert${unreadCount > 1 ? 's' : ''}` : 'All caught up'}
+                            {notificationPreferences?.doNotDisturb
+                              ? ' • DND On'
+                              : notificationPreferences && !notificationPreferences.soundEnabled
+                              ? ' • Muted'
+                              : ''}
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {unreadCount > 0 && onMarkAllNotificationsRead && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {/* Quick Mute / Unmute Sound Toggle */}
+                          {notificationPreferences && onUpdateNotificationPreferences && (
                             <button
                               type="button"
-                              onClick={() => onMarkAllNotificationsRead(currentStaff.name)}
-                              className="text-[10px] font-semibold text-blue-400 hover:text-blue-200 bg-blue-950/70 hover:bg-blue-900/80 px-2 py-1 rounded transition border border-blue-800/50 flex items-center gap-1 cursor-pointer"
-                              title="Mark all alerts as read"
+                              onClick={() =>
+                                onUpdateNotificationPreferences({
+                                  ...notificationPreferences,
+                                  soundEnabled: !notificationPreferences.soundEnabled,
+                                })
+                              }
+                              className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                                notificationPreferences.soundEnabled && !notificationPreferences.doNotDisturb
+                                  ? 'text-emerald-300 bg-emerald-950/60 border-emerald-800/60 hover:bg-emerald-900/70'
+                                  : 'text-slate-400 bg-slate-900 border-slate-700 hover:text-white'
+                              }`}
+                              title={
+                                notificationPreferences.soundEnabled
+                                  ? 'Notification sounds ON (click to mute)'
+                                  : 'Notification sounds MUTED (click to unmute)'
+                              }
                             >
-                              <CheckCheck className="w-3 h-3" />
-                              <span className="hidden sm:inline">Mark all read</span>
+                              {notificationPreferences.soundEnabled && !notificationPreferences.doNotDisturb ? (
+                                <Volume2 className="w-3.5 h-3.5" />
+                              ) : (
+                                <VolumeX className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           )}
-                          {readNotifications.length > 0 && onClearReadNotifications && (
+
+                          {/* Open Full Notification & Sound Preferences Modal */}
+                          {onOpenNotificationSettings && (
                             <button
                               type="button"
-                              onClick={() => onClearReadNotifications(currentStaff.name)}
-                              className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-2 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
-                              title="Clear all read notifications"
+                              onClick={() => {
+                                setShowNotifDropdown(false);
+                                onOpenNotificationSettings();
+                              }}
+                              className="text-[10px] font-bold text-sky-300 hover:text-white bg-sky-950/70 hover:bg-sky-800/80 px-2 py-1 rounded-lg transition border border-sky-800/60 flex items-center gap-1 cursor-pointer"
+                              title="Customize notification sounds, volume, event types & desktop push"
                             >
-                              <Trash2 className="w-3 h-3" />
-                              <span className="hidden sm:inline">Clear read</span>
+                              <Sliders className="w-3 h-3" />
+                              <span>Settings</span>
                             </button>
                           )}
-                          {userNotifications.length > 0 && onClearAllNotifications && (
-                            <button
-                              type="button"
-                              onClick={() => onClearAllNotifications(currentStaff.name)}
-                              className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-1.5 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
-                              title="Clear all alerts for this user"
-                            >
-                              <Trash2 className="w-3 h-3 text-rose-400" />
-                              <span className="hidden sm:inline">Clear all</span>
-                            </button>
-                          )}
+
                           <button
                             type="button"
                             onClick={() => setShowNotifDropdown(false)}
@@ -839,6 +884,81 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           </button>
                         </div>
                       </div>
+
+                      {/* Bulk inbox actions row */}
+                      {(unreadCount > 0 || readNotifications.length > 0 || userNotifications.length > 0) && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {unreadCount > 0 && onMarkAllNotificationsRead && (
+                            <button
+                              type="button"
+                              onClick={() => onMarkAllNotificationsRead(currentStaff.name)}
+                              className="text-[10px] font-semibold text-blue-400 hover:text-blue-200 bg-blue-950/70 hover:bg-blue-900/80 px-2 py-1 rounded transition border border-blue-800/50 flex items-center gap-1 cursor-pointer"
+                              title="Mark all alerts as read"
+                            >
+                              <CheckCheck className="w-3 h-3" />
+                              <span>Mark all read</span>
+                            </button>
+                          )}
+                          {readNotifications.length > 0 && onClearReadNotifications && (
+                            <button
+                              type="button"
+                              onClick={() => onClearReadNotifications(currentStaff.name)}
+                              className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-2 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
+                              title="Clear all read notifications"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Clear read</span>
+                            </button>
+                          )}
+                          {userNotifications.length > 0 && onClearAllNotifications && (
+                            <button
+                              type="button"
+                              onClick={() => onClearAllNotifications(currentStaff.name)}
+                              className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-2 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
+                              title="Clear all alerts for this user"
+                            >
+                              <Trash2 className="w-3 h-3 text-rose-400" />
+                              <span>Clear all</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* 1-Click Desktop Push Notification Opt-In Prompt */}
+                      {pushPermStatus === 'default' && !pushBannerDismissed && (
+                        <div className="bg-blue-950/70 border border-blue-700/60 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
+                          <div className="text-[10px] text-blue-100 leading-snug">
+                            <strong className="text-white block">Enable Desktop Push Alerts?</strong>
+                            Get alerts for chats &amp; @mentions even in other windows.
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await requestBrowserPushPermission();
+                                setPushPermStatus(res.status);
+                                if (res.status === 'granted' && notificationPreferences && onUpdateNotificationPreferences) {
+                                  onUpdateNotificationPreferences({ ...notificationPreferences, pushEnabled: true });
+                                }
+                              }}
+                              className="text-[10px] font-extrabold bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded-md transition cursor-pointer"
+                            >
+                              Enable
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPushBannerDismissed(true);
+                                setPushPromptDismissed(true);
+                              }}
+                              className="p-1 text-blue-300 hover:text-white rounded cursor-pointer"
+                              title="Dismiss"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Filter Tabs: Unread vs All */}
                       <div className="flex items-center gap-1.5 pt-1 border-t border-slate-800/70">
@@ -906,11 +1026,23 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                                   </span>
                                 ) : notif.type === 'tag_reply' ? (
                                   <span className="bg-indigo-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full flex items-center gap-0.5 shrink-0">
-                                    ↩️ FOLLOW-UP
+                                    FOLLOW-UP
                                   </span>
-                                ) : notif.type === 'delegated_task' ? (
+                                ) : notif.type === 'delegation' || notif.type === 'delegated_task' ? (
                                   <span className="bg-amber-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">
-                                    ⚡ TASK
+                                    TASK
+                                  </span>
+                                ) : notif.type === 'chat_message' ? (
+                                  <span className="bg-sky-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">
+                                    CHAT
+                                  </span>
+                                ) : notif.type === 'help_desk_ticket' || notif.type === 'help_desk_reply' ? (
+                                  <span className="bg-cyan-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">
+                                    HELP DESK
+                                  </span>
+                                ) : notif.type === 'roadblock' ? (
+                                  <span className="bg-rose-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">
+                                    ROADBLOCK
                                   </span>
                                 ) : null}
 

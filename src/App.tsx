@@ -1,7 +1,15 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply } from './types';
-import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
-import { extractMentionedStaff } from './utils/mentionUtils';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
+import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
+import { extractMentionedStaff, doesNotificationMatchStaff } from './utils/mentionUtils';
+import { initNotificationAudioUnlock, playNotificationSound } from './utils/notificationSound';
+import { showBrowserPushNotification } from './utils/browserPush';
+import {
+  getStoredNotificationPreferences,
+  saveStoredNotificationPreferences,
+  mapNotificationTypeToCategory,
+  resolveSoundForCategory
+} from './utils/notificationPrefs';
 import { 
   isUserGregHyatt, 
   getStoredGregDevCards, 
@@ -88,6 +96,8 @@ import { GregDevProjectCardsSection } from './components/GregDevProjectCardsSect
 import { GregDevTimeReviewModal } from './components/GregDevTimeReviewModal';
 import { HelpDeskModal, generateNextHelpDeskTicketNumber } from './components/HelpDeskModal';
 import { GregHelpDeskBoardsSection, formatHelpDeskReplyWithInstructions } from './components/GregHelpDeskBoardsSection';
+import { NotificationSettingsModal } from './components/NotificationSettingsModal';
+import { LiveNotificationToasts, LiveToastItem } from './components/LiveNotificationToasts';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { getLocalDateString, isShiftForStaff, formatTimeOnly } from './utils/timeCardExport';
 import {
@@ -176,6 +186,11 @@ export default function App() {
   });
   const [isHelpDeskModalOpen, setIsHelpDeskModalOpen] = useState(false);
   const [highlightedHelpDeskTicketId, setHighlightedHelpDeskTicketId] = useState<string | null>(null);
+  const [isNotificationSettingsOpen, setIsNotificationSettingsOpen] = useState(false);
+  const [liveToasts, setLiveToasts] = useState<LiveToastItem[]>([]);
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() =>
+    getStoredNotificationPreferences(getStoredStaff().filter(s => !isStaffDeleted(s))[0] || STAFF_USERS[0])
+  );
   const devCardsCloudDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const devCardNotesDebounceMapRef = useRef<Record<string, NodeJS.Timeout>>({});
   const devCardsRef = useRef<GregDevProjectCard[]>(devCards);
@@ -217,10 +232,34 @@ export default function App() {
   const pendingNotifSendRef = useRef<Record<string, { atMs: number; notif: AppNotification }>>({});
   const pendingNotifReadRef = useRef<Record<string, { atMs: number; read: boolean }>>({});
   const pendingNotifDeleteRef = useRef<Record<string, number>>({});
+  const hasReceivedNotifSnapshotRef = useRef<boolean>(false);
+  const hasReceivedChatSnapshotRef = useRef<boolean>(false);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const seenChatMessageIdsRef = useRef<Set<string>>(new Set());
+  const lastNotifBaselineOwnerIdRef = useRef<string>('');
+  const lastChatBaselineOwnerIdRef = useRef<string>('');
+  const recentMentionAlertAtRef = useRef<number>(0);
+  const pendingChatAlertTimersRef = useRef<Record<string, number>>({});
+  const isChatOpenRef = useRef<boolean>(isChatOpen);
+  const notificationPrefsRef = useRef<NotificationPreferences>(notificationPrefs);
+  const activeNotifOwner = authenticatedStaff || currentStaff;
+  const activeNotifOwnerRef = useRef<StaffUser>(activeNotifOwner);
 
   useEffect(() => {
     authenticatedStaffRef.current = authenticatedStaff;
   }, [authenticatedStaff]);
+
+  useEffect(() => {
+    isChatOpenRef.current = isChatOpen;
+  }, [isChatOpen]);
+
+  useEffect(() => {
+    notificationPrefsRef.current = notificationPrefs;
+  }, [notificationPrefs]);
+
+  useEffect(() => {
+    activeNotifOwnerRef.current = activeNotifOwner;
+  }, [activeNotifOwner]);
 
   useEffect(() => {
     staffListRef.current = staffList;
@@ -229,6 +268,30 @@ export default function App() {
   useEffect(() => {
     jobsRef.current = jobs;
   }, [jobs]);
+
+  // Unlock Web Audio API on first user interaction so incoming notification chimes play reliably
+  useEffect(() => {
+    return initNotificationAudioUnlock();
+  }, []);
+
+  // Hydrate & sync per-user notification preferences whenever active user or their Firestore profile updates
+  useEffect(() => {
+    const owner = authenticatedStaff || currentStaff;
+    if (!owner) return;
+    const latestRosterDoc =
+      staffList.find(
+        s =>
+          s.id === owner.id ||
+          (owner.email && s.email && s.email.toLowerCase().trim() === owner.email.toLowerCase().trim())
+      ) || owner;
+    const resolved = getStoredNotificationPreferences(latestRosterDoc);
+    setNotificationPrefs(resolved);
+    notificationPrefsRef.current = resolved;
+  }, [
+    authenticatedStaff?.id,
+    currentStaff?.id,
+    staffList
+  ]);
 
   // Automatically retry any unsynced chat messages (including persisted outbox messages from before a reload/network blip)
   useEffect(() => {
@@ -1018,6 +1081,7 @@ export default function App() {
       const reconciled = Array.from(cloudById.values()).sort(
         (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
       );
+      hasReceivedChatSnapshotRef.current = true;
       setChatMessages(reconciled);
       saveStoredChatMessages(reconciled);
     });
@@ -1228,6 +1292,7 @@ export default function App() {
       const mergedList = Array.from(mergedById.values()).sort(
         (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
       );
+      hasReceivedNotifSnapshotRef.current = true;
       setNotifications(mergedList);
       saveStoredNotifications(mergedList);
     });
@@ -1804,6 +1869,352 @@ export default function App() {
       console.warn('[Firestore] Dispatch notifications notice:', err)
     );
   };
+
+  // Save per-user global notification preferences locally AND to Firestore staff/{staffId}
+  const handleUpdateNotificationPreferences = useCallback((nextPrefs: NotificationPreferences) => {
+    const owner = activeNotifOwnerRef.current;
+    const stamped: NotificationPreferences = {
+      ...nextPrefs,
+      updatedAt: new Date().toISOString(),
+    };
+    setNotificationPrefs(stamped);
+    notificationPrefsRef.current = stamped;
+
+    if (!owner) return;
+    saveStoredNotificationPreferences(owner, stamped);
+
+    const isMatchStaff = (s: StaffUser) =>
+      s.id === owner.id ||
+      Boolean(owner.email && s.email && s.email.toLowerCase().trim() === owner.email.toLowerCase().trim());
+
+    setStaffList(prevList => {
+      const updatedList = prevList.map(s => {
+        if (!isMatchStaff(s)) return s;
+        const updatedStaff = { ...s, notificationPreferences: stamped };
+        saveStaffToFirestore(updatedStaff).catch(err =>
+          console.warn('[Firestore] Error saving notification preferences:', err)
+        );
+        return updatedStaff;
+      });
+      saveStoredStaff(updatedList);
+      return updatedList;
+    });
+
+    setCurrentStaff(prev => (isMatchStaff(prev) ? { ...prev, notificationPreferences: stamped } : prev));
+    setAuthenticatedStaff(prev => (prev && isMatchStaff(prev) ? { ...prev, notificationPreferences: stamped } : prev));
+  }, []);
+
+  const handleDismissLiveToast = useCallback((toastId: string) => {
+    setLiveToasts(prev => prev.filter(t => t.id !== toastId));
+  }, []);
+
+  // Unified click handler for live toast banners and OS browser push notifications
+  const handleOpenNotificationTarget = useCallback((notif: AppNotification) => {
+    if (!notif.id.startsWith('toast-chat-') && !notif.id.startsWith('test-notif-')) {
+      handleMarkNotificationRead(notif.id);
+    }
+
+    if (notif.type === 'help_desk_ticket') {
+      handleJumpToHelpDeskTicket(notif.ticketId);
+      return;
+    }
+
+    if (notif.type === 'help_desk_reply' || notif.type === 'chat_message') {
+      setIsChatOpen(true);
+      return;
+    }
+
+    const isStudioChatNotif =
+      notif.id.startsWith('notif-chat-') ||
+      notif.id.startsWith('notif-reply-') ||
+      (notif.title || '').toLowerCase().includes('studio chat');
+
+    const liveJobs = jobsRef.current;
+    const targetJob = liveJobs.find(
+      j => (notif.jobId && j.id === notif.jobId) || (notif.jobNumber && j.job_number === notif.jobNumber)
+    );
+
+    if (isStudioChatNotif && !targetJob) {
+      setIsChatOpen(true);
+      return;
+    }
+
+    if (targetJob) {
+      const targetTab =
+        notif.type === 'tag_mention' || notif.type === 'tag_reply' || notif.type === 'comment'
+          ? 'comments'
+          : notif.type === 'deliverable_uploaded'
+          ? 'deliverables'
+          : 'overview';
+      handleOpenJobDetail(targetJob, { initialTab: targetTab, highlightCommentId: notif.commentId });
+    } else {
+      setIsChatOpen(true);
+    }
+  }, []);
+
+  // Delivers sound, OS push notification, and clickable in-app toast according to the user's preferences
+  const deliverLiveAlert = useCallback(
+    (
+      notif: AppNotification,
+      options?: {
+        overridePrefs?: NotificationPreferences;
+        isTest?: boolean;
+        isChatMessage?: boolean;
+        skipToastIfChatOpen?: boolean;
+      }
+    ) => {
+      const prefs = options?.overridePrefs || notificationPrefsRef.current;
+      const category = mapNotificationTypeToCategory(notif.type);
+      const catPref = prefs.categories[category];
+
+      if (!options?.isTest) {
+        if (prefs.doNotDisturb) return;
+        if (!catPref || !catPref.enabled) return;
+      }
+
+      // 1. Play user's selected Web Audio sound for this category
+      const soundId = options?.isTest
+        ? prefs.soundEnabled
+          ? prefs.defaultSound
+          : 'none'
+        : resolveSoundForCategory(prefs, category);
+
+      if (soundId !== 'none') {
+        playNotificationSound(soundId, prefs.volume, { bypassThrottle: Boolean(options?.isTest) });
+      }
+
+      // 2. Show slide-in in-app toast banner
+      const shouldSkipToast = Boolean(options?.skipToastIfChatOpen && isChatOpenRef.current && !document.hidden);
+      if ((options?.isTest || prefs.inAppToastsEnabled) && !shouldSkipToast) {
+        const toastId = `toast-${notif.id}-${Date.now()}`;
+        setLiveToasts(prev => [
+          ...prev.slice(-3),
+          {
+            id: toastId,
+            notification: notif,
+            createdAtMs: Date.now(),
+            isChatMessage: options?.isChatMessage,
+          },
+        ]);
+      }
+
+      // 3. Dispatch native browser / OS push notification (if permitted & enabled)
+      const shouldPush =
+        prefs.pushEnabled &&
+        (options?.isTest || catPref.pushEnabled) &&
+        (options?.isTest || !prefs.onlyPushWhenBackground || document.hidden || !document.hasFocus());
+
+      if (shouldPush) {
+        const cleanTitle = (notif.title || 'My Plan Store OS').replace(/^\s*[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]+\s*/u, '').trim() || 'My Plan Store OS';
+        showBrowserPushNotification({
+          title: cleanTitle,
+          body: notif.message || `New update from ${notif.senderName || 'My Plan Store OS'}`,
+          tag: notif.id,
+          // Keep OS notification silent if we already played our custom Web Audio chime
+          silent: soundId !== 'none',
+          onClick: () => {
+            if (!options?.isTest) {
+              handleOpenNotificationTarget(notif);
+            }
+          },
+        });
+      }
+    },
+    [handleOpenNotificationTarget]
+  );
+
+  const handleSendTestNotification = useCallback(
+    (testPrefs: NotificationPreferences) => {
+      const owner = activeNotifOwnerRef.current;
+      const sampleNotif: AppNotification = {
+        id: `test-notif-${Date.now()}`,
+        recipientName: owner?.name || 'Team Member',
+        recipientEmail: owner?.email || '',
+        title: 'Test Notification — My Plan Store OS',
+        message: 'Sound, push alerts, and live popups are configured for your workspace.',
+        timestamp: new Date().toISOString(),
+        read: false,
+        type: 'tag_mention',
+        senderName: 'My Plan Store OS',
+      };
+      deliverLiveAlert(sampleNotif, { overridePrefs: testPrefs, isTest: true });
+    },
+    [deliverLiveAlert]
+  );
+
+  // Real-time watcher for incoming AppNotifications (mentions, replies, delegations, roadblocks, job notes, Help Desk)
+  useEffect(() => {
+    const owner = authenticatedStaff || currentStaff;
+    if (!owner?.id) return;
+
+    // Reset baseline when switching the real signed-in owner so historical alerts never replay
+    if (lastNotifBaselineOwnerIdRef.current !== owner.id) {
+      seenNotificationIdsRef.current = new Set(notifications.map(n => n.id));
+      lastNotifBaselineOwnerIdRef.current = owner.id;
+      return;
+    }
+
+    // Wait until the first cloud snapshot arrives before treating items as "live new arrivals"
+    if (!hasReceivedNotifSnapshotRef.current) {
+      notifications.forEach(n => seenNotificationIdsRef.current.add(n.id));
+      return;
+    }
+
+    const nowMs = Date.now();
+    const newlyArrived: AppNotification[] = [];
+
+    for (const notif of notifications) {
+      if (seenNotificationIdsRef.current.has(notif.id)) continue;
+      seenNotificationIdsRef.current.add(notif.id);
+
+      if (notif.read) continue;
+      if (!doesNotificationMatchStaff(notif, owner)) continue;
+
+      // Never alert the user about an action they just performed themselves
+      if (notif.senderName && doesNameMatchStaff(notif.senderName, owner)) continue;
+
+      // Guard against stale historical records arriving late on initial hydrate (2-minute freshness window)
+      const tsMs = new Date(notif.timestamp || 0).getTime();
+      if (Number.isFinite(tsMs) && tsMs > 0 && nowMs - tsMs > 120_000) continue;
+
+      newlyArrived.push(notif);
+    }
+
+    if (newlyArrived.length > 0) {
+      const hasMentionOrHelpDesk = newlyArrived.some(
+        n => n.type === 'tag_mention' || n.type === 'tag_reply' || n.type === 'help_desk_ticket' || n.type === 'help_desk_reply'
+      );
+      if (hasMentionOrHelpDesk) {
+        recentMentionAlertAtRef.current = Date.now();
+      }
+      // Deliver newest alerts (cap burst to 3 to keep audio/toast clean)
+      newlyArrived.slice(0, 3).forEach(n => deliverLiveAlert(n));
+    }
+  }, [notifications, authenticatedStaff?.id, currentStaff?.id, deliverLiveAlert]);
+
+  // Real-time watcher for incoming Studio Team Chat messages (including general messages without @mentions)
+  useEffect(() => {
+    const owner = authenticatedStaff || currentStaff;
+    if (!owner?.id) return;
+
+    if (lastChatBaselineOwnerIdRef.current !== owner.id) {
+      seenChatMessageIdsRef.current = new Set(chatMessages.map(m => m.id));
+      lastChatBaselineOwnerIdRef.current = owner.id;
+      return;
+    }
+
+    if (!hasReceivedChatSnapshotRef.current) {
+      chatMessages.forEach(m => seenChatMessageIdsRef.current.add(m.id));
+      return;
+    }
+
+    const nowMs = Date.now();
+    const ownerFirst = (owner.name || '').trim().split(/\s+/)[0].toLowerCase();
+
+    for (const msg of chatMessages) {
+      if (seenChatMessageIdsRef.current.has(msg.id)) continue;
+      seenChatMessageIdsRef.current.add(msg.id);
+
+      const isOwnMsg =
+        msg.senderId === owner.id ||
+        Boolean(msg.senderAuthUid && owner.authUid && msg.senderAuthUid === owner.authUid) ||
+        doesNameMatchStaff(msg.senderName, owner);
+      if (isOwnMsg) continue;
+
+      if ((msg.readByStaffIds || []).includes(owner.id)) continue;
+      if (!isMessageRelevantForUser(msg, owner, jobsRef.current, chatMessages)) continue;
+
+      // Freshness guard (2 minutes)
+      const tsMs = new Date(msg.timestamp || 0).getTime();
+      if (Number.isFinite(tsMs) && tsMs > 0 && nowMs - tsMs > 120_000) continue;
+
+      // Help Desk messages always emit a dedicated AppNotification — skip duplicate chat alert
+      if (msg.isHelpDeskTicket || msg.channelId === 'help_desk') continue;
+
+      const mentionsMe =
+        (msg.mentions || []).some(m => doesNameMatchStaff(m, owner)) ||
+        (ownerFirst.length >= 3 &&
+          new RegExp(`@${ownerFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(msg.text || '')) ||
+        Boolean(msg.replyToMessage && doesNameMatchStaff(msg.replyToMessage.senderName, owner));
+
+      const planSuffix =
+        msg.referencedJobNumbers && msg.referencedJobNumbers.length > 0
+          ? ` (${msg.referencedJobNumbers.slice(0, 2).join(', ')})`
+          : '';
+
+      const syntheticChatNotif: AppNotification = {
+        id: `toast-chat-${msg.id}`,
+        recipientName: owner.name,
+        recipientEmail: owner.email || '',
+        title: `${msg.senderName} in Studio Chat${planSuffix}`,
+        message: `"${(msg.text || '').slice(0, 140)}${(msg.text || '').length > 140 ? '...' : ''}"`,
+        timestamp: msg.timestamp || new Date().toISOString(),
+        read: false,
+        type: mentionsMe ? 'tag_mention' : 'chat_message',
+        senderName: msg.senderName,
+      };
+
+      if (mentionsMe) {
+        // Dedicated tag_mention / tag_reply AppNotification usually arrives within ~100ms.
+        // Wait briefly and only fire fallback if no AppNotification arrived for it.
+        const scheduledAt = Date.now();
+        const timerId = window.setTimeout(() => {
+          delete pendingChatAlertTimersRef.current[msg.id];
+          if (recentMentionAlertAtRef.current >= scheduledAt - 1500) {
+            return;
+          }
+          deliverLiveAlert(syntheticChatNotif, { isChatMessage: true });
+        }, 550);
+        pendingChatAlertTimersRef.current[msg.id] = timerId;
+      } else {
+        deliverLiveAlert(syntheticChatNotif, {
+          isChatMessage: true,
+          skipToastIfChatOpen: true,
+        });
+      }
+    }
+  }, [chatMessages, authenticatedStaff?.id, currentStaff?.id, deliverLiveAlert]);
+
+  // Clean up any pending chat alert timers on unmount
+  useEffect(() => {
+    return () => {
+      (Object.values(pendingChatAlertTimersRef.current) as number[]).forEach(id => window.clearTimeout(id));
+      pendingChatAlertTimersRef.current = {};
+    };
+  }, []);
+
+  // Live Browser Tab Title unread badge so users notice new messages/alerts even on minimized tabs
+  useEffect(() => {
+    const owner = authenticatedStaff || currentStaff;
+    if (!notificationPrefs.tabTitleBadgeEnabled || !owner) {
+      document.title = 'My Plan Store OS';
+      return;
+    }
+    const unreadNotifs = notifications.filter(n => !n.read && doesNotificationMatchStaff(n, owner)).length;
+    const unreadChats = chatMessages.filter(m => {
+      const isOwn =
+        m.senderId === owner.id ||
+        Boolean(m.senderAuthUid && owner.authUid && m.senderAuthUid === owner.authUid) ||
+        doesNameMatchStaff(m.senderName, owner);
+      return (
+        !isOwn &&
+        isMessageRelevantForUser(m, owner, jobs, chatMessages) &&
+        !(m.readByStaffIds || []).includes(owner.id)
+      );
+    }).length;
+    const total = unreadNotifs + unreadChats;
+    document.title = total > 0 ? `(${total}) My Plan Store OS` : 'My Plan Store OS';
+    return () => {
+      document.title = 'My Plan Store OS';
+    };
+  }, [
+    notifications,
+    chatMessages,
+    jobs,
+    authenticatedStaff,
+    currentStaff,
+    notificationPrefs.tabTitleBadgeEnabled,
+  ]);
 
   // Timer Start Handler (prompts for required note if not provided)
   const handleStartTimer = (jobId: string, taskNote?: string, delegatedTaskId?: string) => {
@@ -5421,7 +5832,7 @@ export default function App() {
               Update Ready ({availableUpdateVersion})
             </span>
             <span className="font-medium">
-              A newer version of My Plan Store OS is live (includes Help Desk &amp; chat stability fixes). Refresh now to load the latest build.
+              A newer version of My Plan Store OS is live (includes global sound &amp; push notifications). Refresh now to load the latest build.
             </span>
           </div>
           <button
@@ -5492,6 +5903,9 @@ export default function App() {
         }}
         isChatOpen={isChatOpen}
         unreadChatCount={unreadChatCount}
+        notificationPreferences={notificationPrefs}
+        onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        onUpdateNotificationPreferences={handleUpdateNotificationPreferences}
         authUser={authUser}
         onSignOut={handleSignOut}
       />
@@ -5897,6 +6311,8 @@ export default function App() {
         unreadHelpDeskTicketCount={isGregOnlyView ? unreadHelpDeskCount : 0}
         onJumpToHelpDeskTicket={isGregOnlyView ? handleJumpToHelpDeskTicket : undefined}
         onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
+        onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        notificationSoundEnabled={notificationPrefs.soundEnabled && !notificationPrefs.doNotDisturb}
       />
 
       {/* MODAL: Help Desk Ticket Submission Modal */}
@@ -5951,6 +6367,27 @@ export default function App() {
         currentStaff={currentStaff}
         devEntries={devEntries}
         onUpdateDevEntries={handleSyncDevEntries}
+      />
+
+      {/* MODAL 11: Global Per-User Notification, Sound & Push Preferences Modal */}
+      <NotificationSettingsModal
+        isOpen={isNotificationSettingsOpen}
+        onClose={() => setIsNotificationSettingsOpen(false)}
+        staff={activeNotifOwner}
+        preferences={notificationPrefs}
+        onUpdatePreferences={handleUpdateNotificationPreferences}
+        onSendTestNotification={handleSendTestNotification}
+      />
+
+      {/* LIVE FLOATING NOTIFICATION TOAST POPUPS (Global for all users) */}
+      <LiveNotificationToasts
+        toasts={liveToasts}
+        onDismiss={handleDismissLiveToast}
+        onClickToast={(toast) => {
+          handleDismissLiveToast(toast.id);
+          handleOpenNotificationTarget(toast.notification);
+        }}
+        onOpenSettings={() => setIsNotificationSettingsOpen(true)}
       />
 
     </div>

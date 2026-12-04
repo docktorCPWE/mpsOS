@@ -25,7 +25,9 @@ import {
   Lightbulb,
   Image as ImageIcon,
   ArrowUpRight,
-  RotateCcw
+  RotateCcw,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { ChatMessage, Job, StaffUser } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser, doesNameMatchStaff } from '../data/mockData';
@@ -53,6 +55,8 @@ interface GeneralChatWidgetProps {
   unreadHelpDeskTicketCount?: number;
   onJumpToHelpDeskTicket?: (ticketId?: string) => void;
   onOpenHelpDesk?: () => void;
+  onOpenNotificationSettings?: () => void;
+  notificationSoundEnabled?: boolean;
 }
 
 interface ChatThread {
@@ -84,7 +88,9 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onRetrySendMessage,
   unreadHelpDeskTicketCount = 0,
   onJumpToHelpDeskTicket,
-  onOpenHelpDesk
+  onOpenHelpDesk,
+  onOpenNotificationSettings,
+  notificationSoundEnabled = true
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
@@ -698,6 +704,25 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenNotificationSettings && (
+              <button
+                type="button"
+                onClick={onOpenNotificationSettings}
+                className={`p-1.5 border rounded-lg transition cursor-pointer ${
+                  notificationSoundEnabled
+                    ? 'text-emerald-300 hover:text-white bg-emerald-950/50 hover:bg-emerald-800/70 border-emerald-700/60'
+                    : 'text-slate-400 hover:text-white bg-slate-800/70 hover:bg-slate-700 border-slate-700/80'
+                }`}
+                title={
+                  notificationSoundEnabled
+                    ? 'Chat & Notification Sound Settings (Sound ON)'
+                    : 'Chat & Notification Sound Settings (Muted / DND)'
+                }
+                aria-label="Notification & Sound Settings"
+              >
+                {notificationSoundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsExpanded(!isExpanded)}
