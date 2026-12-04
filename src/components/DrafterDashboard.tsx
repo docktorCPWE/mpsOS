@@ -269,8 +269,9 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
   // Check if a timer is running for a delegated task
   const isTaskTimerRunning = (task: DelegatedWorkItem, parentJob?: Job): boolean => {
-    // A completed or reviewed task can NEVER have a running timer
-    if (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt)) {
+    const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
+    // A completed or reviewed task can NEVER have a running timer (unless sent back for revisions)
+    if (!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt))) {
       return false;
     }
     if (!parentJob || !parentJob.active_timer_start) {
@@ -603,8 +604,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
          currentStaff.name.toLowerCase().includes(t.assignedTo.toLowerCase())
   );
 
-  // Completed items waiting for Kyle's review (strictly where !t.isReviewed)
+  // Completed items waiting for Kyle's review (strictly where !t.isReviewed and not sent back for revisions)
   const tasksWaitingForKyle = allDelegatedTasks.filter(t => {
+    const isRevisionReq = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+    if (isRevisionReq) return false;
     const isCompleted = t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.completedAt);
     return isCompleted && !t.isReviewed;
   });
@@ -1173,6 +1176,8 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
             // 1. Filter Tasks
             const filteredTasks = allDelegatedTasks.filter(task => {
               if (delegationFilter === 'waiting_kyle') {
+                const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
+                if (isRevisionReq) return false;
                 return (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
               }
               if (delegationFilter === 'revisions_requested') {
@@ -1304,10 +1309,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 (assignedLower === staffLower || assignedLower.includes(staffLower) || staffLower.includes(assignedLower))
               );
               const delegatorName = task.delegatedBy || 'Kyle';
-              const isWaitingReview = (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
               const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
-              const isApproved = task.status === 'Completed' && Boolean(task.isReviewed);
-              const isTaskFinished = isApproved || isWaitingReview || task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt);
+              const isApproved = !isRevisionReq && task.status === 'Completed' && Boolean(task.isReviewed);
+              const isWaitingReview = !isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
+              const isTaskFinished = !isRevisionReq && (isApproved || isWaitingReview || task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt));
               const isTimerActive = isTaskTimerRunning(task, parentJob);
               const timeDisplay = getTaskElapsedTime(task, parentJob);
               const isAuthorizedReviewer = Boolean(
@@ -1357,7 +1362,16 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
                     {/* Dynamic Status Badge + Delete Action for Greg/Kyle/Jason */}
                     <div className="shrink-0 flex items-center gap-1.5">
-                      {isApproved ? (
+                      {isRevisionReq ? (
+                        <span className={`text-[10px] sm:text-[11px] font-bold px-2.5 py-1 rounded-lg bg-orange-600 text-white border border-orange-700 flex items-center gap-1.5 shadow-2xs ${isTimerActive ? 'animate-pulse' : ''}`}>
+                          {isTimerActive ? (
+                            <span className="w-2 h-2 rounded-full bg-white animate-ping"></span>
+                          ) : (
+                            <RotateCcw className="w-3 h-3 text-white" />
+                          )}
+                          <span>Revision Requested</span>
+                        </span>
+                      ) : isApproved ? (
                         <span className="text-[10px] sm:text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-300 flex items-center gap-1 shadow-2xs">
                           <CheckCircle className="w-3 h-3 text-emerald-600" />
                           <span>Approved</span>
@@ -1366,11 +1380,6 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                         <span className="text-[10px] sm:text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 flex items-center gap-1 shadow-2xs">
                           <Clock className="w-3 h-3 text-amber-600" />
                           <span>Under Review</span>
-                        </span>
-                      ) : isRevisionReq ? (
-                        <span className="text-[10px] sm:text-[11px] font-bold px-2.5 py-1 rounded-lg bg-orange-50 text-orange-800 border border-orange-300 flex items-center gap-1 shadow-2xs">
-                          <RotateCcw className="w-3 h-3 text-orange-600" />
-                          <span>Revision</span>
                         </span>
                       ) : isTimerActive ? (
                         <span className="text-[10px] sm:text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1.5 shadow-2xs animate-pulse">
@@ -1541,7 +1550,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   )}
 
                   {/* Completion Details & Review Submission Banner */}
-                  {(task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
+                  {!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
                     <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-3 space-y-2 text-xs text-emerald-950">
                       <div className="flex items-center justify-between font-semibold flex-wrap gap-2">
                         <span className="flex items-center gap-1.5 text-emerald-800">
@@ -1697,10 +1706,16 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                             );
                           })()}
                         </span>
-                        {task.completedAt && (
+                        {!isRevisionReq && task.completedAt && (
                           <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-300 font-bold">
                             <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                             <span>Completed: <strong>{new Date(task.completedAt).toLocaleDateString()}</strong></span>
+                          </span>
+                        )}
+                        {isRevisionReq && task.revisionRequestedAt && (
+                          <span className="inline-flex items-center gap-1 bg-orange-50 text-orange-800 px-1.5 py-0.5 rounded border border-orange-300 font-bold">
+                            <RotateCcw className="w-3 h-3 text-orange-600" />
+                            <span>Revision Req: <strong>{new Date(task.revisionRequestedAt).toLocaleDateString()}</strong></span>
                           </span>
                         )}
                         {task.dueDate && (
@@ -1747,10 +1762,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
             const renderDelegatedTableRow = (task: DelegatedWorkItem) => {
               const parentJob = resolveParentJob(task);
               const jobCustomerName = task.customerName || parentJob?.customer_name || parentJob?.project_name || '';
-              const isWaitingReview = (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
               const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
-              const isApproved = task.status === 'Completed' && Boolean(task.isReviewed);
-              const isTaskFinished = isApproved || isWaitingReview || task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt);
+              const isApproved = !isRevisionReq && task.status === 'Completed' && Boolean(task.isReviewed);
+              const isWaitingReview = !isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
+              const isTaskFinished = !isRevisionReq && (isApproved || isWaitingReview || task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt));
               const isTimerActive = isTaskTimerRunning(task, parentJob);
               const timeDisplay = getTaskElapsedTime(task, parentJob);
 
@@ -1816,9 +1831,14 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                         );
                       })()}
                     </div>
-                    {task.completedAt && (
+                    {!isRevisionReq && task.completedAt && (
                       <div className="text-[10px] text-emerald-700 font-mono font-bold">
                         Completed: {new Date(task.completedAt).toLocaleDateString()}
+                      </div>
+                    )}
+                    {isRevisionReq && task.revisionRequestedAt && (
+                      <div className="text-[10px] text-orange-700 font-mono font-bold">
+                        Revision Req: {new Date(task.revisionRequestedAt).toLocaleDateString()}
                       </div>
                     )}
                     {task.dueDate && <div className="text-[10px] text-slate-400">Due: {task.dueDate}</div>}
@@ -1826,28 +1846,32 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
                   {/* Status Badge */}
                   <td className="p-3">
-                    {isTimerActive ? (
-                      <span className="text-[10px] font-extrabold px-2 py-1 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1 animate-pulse">
+                    {isRevisionReq ? (
+                      <span className={`text-[10px] font-bold px-2.5 py-1 rounded-md bg-orange-600 text-white border border-orange-700 inline-flex items-center gap-1.5 shadow-2xs whitespace-nowrap ${isTimerActive ? 'animate-pulse' : ''}`}>
+                        {isTimerActive ? (
+                          <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping"></span>
+                        ) : (
+                          <RotateCcw className="w-3 h-3 text-white shrink-0" />
+                        )}
+                        <span>Revision Requested</span>
+                      </span>
+                    ) : isTimerActive ? (
+                      <span className="text-[10px] font-extrabold px-2 py-1 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1 animate-pulse whitespace-nowrap">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
                         <span>In Progress</span>
                       </span>
                     ) : isApproved ? (
-                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-300 flex items-center gap-1">
+                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-300 inline-flex items-center gap-1 whitespace-nowrap">
                         <CheckCircle className="w-3 h-3 text-emerald-600" />
                         <span>Approved</span>
                       </span>
                     ) : isWaitingReview ? (
-                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-amber-50 text-amber-800 border border-amber-300 flex items-center gap-1">
+                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-amber-50 text-amber-800 border border-amber-300 inline-flex items-center gap-1 whitespace-nowrap">
                         <Clock className="w-3 h-3 text-amber-600" />
                         <span>Under Review</span>
                       </span>
-                    ) : isRevisionReq ? (
-                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-orange-50 text-orange-800 border border-orange-300 flex items-center gap-1">
-                        <RotateCcw className="w-3 h-3 text-orange-600" />
-                        <span>Revision</span>
-                      </span>
                     ) : (
-                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-slate-100 text-slate-700 border border-slate-300">
+                      <span className="text-[10px] font-bold px-2 py-1 rounded bg-slate-100 text-slate-700 border border-slate-300 whitespace-nowrap">
                         Pending
                       </span>
                     )}
@@ -1861,20 +1885,21 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => handleStopTaskTimer(task, parentJob)}
-                        className="bg-red-600 hover:bg-red-700 text-white font-bold px-2.5 py-1 rounded text-xs flex items-center gap-1 shadow-2xs transition active:scale-95 cursor-pointer animate-pulse"
+                        className="bg-red-600 hover:bg-red-700 text-white font-bold px-2.5 py-1 rounded text-xs flex items-center gap-1 shadow-2xs transition active:scale-95 cursor-pointer animate-pulse whitespace-nowrap"
                       >
-                        <Square className="w-3 h-3 fill-white" />
-                        <span>Stop</span>
+                        <Square className="w-3 h-3 fill-white shrink-0" />
+                        <span>Stop Timer</span>
                         {timeDisplay && <span className="font-mono text-[10px] bg-red-800 px-1 rounded">{timeDisplay}</span>}
                       </button>
                     ) : (
                       <button
                         type="button"
                         onClick={() => handleStartTaskTimer(task, parentJob)}
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-xs flex items-center gap-1 shadow-2xs transition active:scale-95 cursor-pointer"
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-xs flex items-center gap-1 shadow-2xs transition active:scale-95 cursor-pointer whitespace-nowrap"
+                        title="Start drafting timer for this component"
                       >
-                        <Play className="w-3 h-3 fill-white" />
-                        <span>Start</span>
+                        <Play className="w-3 h-3 fill-white shrink-0" />
+                        <span>Start Timer</span>
                       </button>
                     )}
                   </td>
@@ -1953,11 +1978,13 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
               const inProgressTasks = tasks.filter(t => {
                 const parentJob = resolveParentJob(t);
                 const isRunning = isTaskTimerRunning(t, parentJob);
-                return (isRunning || t.status === 'In Progress') && t.status !== 'Completed' && t.status !== 'Under Review';
+                return (isRunning || t.status === 'In Progress') && t.status !== 'Completed' && t.status !== 'Under Review' && t.status !== 'Revision Requested' && !t.revisionRequested;
               });
 
               const underReviewTasks = tasks.filter(t => 
-                (t.status === 'Completed' || t.status === 'Under Review') && !t.isReviewed && !t.revisionRequested
+                !(t.status === 'Revision Requested' || Boolean(t.revisionRequested)) &&
+                (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.completedAt)) &&
+                !t.isReviewed
               );
 
               const revisionTasks = tasks.filter(t => 
@@ -1965,6 +1992,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
               );
 
               const approvedTasks = tasks.filter(t => 
+                !(t.status === 'Revision Requested' || Boolean(t.revisionRequested)) &&
                 t.status === 'Completed' && Boolean(t.isReviewed)
               );
 
@@ -1972,7 +2000,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 { id: 'pending', title: 'Pending', count: pendingTasks.length, items: pendingTasks, color: 'border-slate-300 bg-slate-50/70', badgeColor: 'bg-slate-200 text-slate-800' },
                 { id: 'in_progress', title: 'In Progress', count: inProgressTasks.length, items: inProgressTasks, color: 'border-blue-300 bg-blue-50/40', badgeColor: 'bg-blue-200 text-blue-900', hasPulse: inProgressTasks.some(t => isTaskTimerRunning(t, resolveParentJob(t))) },
                 { id: 'under_review', title: 'Under Review', count: underReviewTasks.length, items: underReviewTasks, color: 'border-amber-300 bg-amber-50/40', badgeColor: 'bg-amber-200 text-amber-900' },
-                { id: 'revisions', title: 'Revisions', count: revisionTasks.length, items: revisionTasks, color: 'border-orange-300 bg-orange-50/40', badgeColor: 'bg-orange-200 text-orange-900' },
+                { id: 'revisions', title: 'Revision Requested', count: revisionTasks.length, items: revisionTasks, color: 'border-orange-300 bg-orange-50/40', badgeColor: 'bg-orange-600 text-white', hasPulse: revisionTasks.some(t => isTaskTimerRunning(t, resolveParentJob(t))) },
                 { id: 'approved', title: 'Approved & Signed Off', count: approvedTasks.length, items: approvedTasks, color: 'border-emerald-300 bg-emerald-50/40', badgeColor: 'bg-emerald-200 text-emerald-900' },
               ];
 
@@ -2049,7 +2077,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       {currentStaff.name.toLowerCase().includes('kyle') ? (
                         <span>Waiting for My Review ({waitingForKyleCount})</span>
                       ) : (
-                        <span>Under Review ({allDelegatedTasks.filter(t => (t.status === 'Completed' || t.status === 'Under Review') && !t.isReviewed && (isIndividualDrafter ? t.assignedTo.toLowerCase().includes(currentStaff.name.toLowerCase()) : true)).length})</span>
+                        <span>Under Review ({allDelegatedTasks.filter(t => !(t.status === 'Revision Requested' || Boolean(t.revisionRequested)) && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.completedAt)) && !t.isReviewed && (isIndividualDrafter ? t.assignedTo.toLowerCase().includes(currentStaff.name.toLowerCase()) : true)).length})</span>
                       )}
                     </button>
 
@@ -2061,7 +2089,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           : 'bg-orange-50 text-orange-900 border border-orange-200 hover:bg-orange-100'
                       }`}
                     >
-                      <RotateCcw className="w-3 h-3 text-orange-600" />
+                      <RotateCcw className={`w-3 h-3 ${delegationFilter === 'revisions_requested' ? 'text-white' : 'text-orange-600'}`} />
                       <span>Revisions Requested ({tasksRevisionsRequested.length})</span>
                     </button>
 

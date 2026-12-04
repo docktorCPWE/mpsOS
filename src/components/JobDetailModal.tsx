@@ -613,8 +613,9 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
       onUpdateJob(updatedJob);
     } else {
-      // Do not restart a timer on an already completed/reviewed task
-      if (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt)) {
+      const isRevisionTask = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
+      // Do not restart a timer on an already completed/reviewed task (unless sent back for revisions)
+      if (!isRevisionTask && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt))) {
         return;
       }
       // Start timer on this task
@@ -623,7 +624,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
         if (t.id === task.id) {
           return {
             ...t,
-            status: 'In Progress' as const,
+            status: isRevisionTask ? ('Revision Requested' as const) : ('In Progress' as const),
             activeTimerStart: startIso,
             activeTimerDrafterName: currentStaff?.name || 'Drafter'
           };
@@ -3249,9 +3250,9 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   <div className="space-y-3">
                     {job.delegated_tasks.map((task) => {
                       const delegatorName = task.delegatedBy || 'Kyle';
-                      const isWaitingReview = (task.status === 'Completed' || task.status === 'Under Review') && !task.isReviewed;
                       const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
-                      const isApproved = task.status === 'Completed' && Boolean(task.isReviewed);
+                      const isApproved = !isRevisionReq && task.status === 'Completed' && Boolean(task.isReviewed);
+                      const isWaitingReview = !isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && !task.isReviewed;
                       const isAuthorizedReviewer = Boolean(
                         currentStaff && (
                           currentStaff.name.toLowerCase().includes('kyle') ||
@@ -3471,7 +3472,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                               )}
 
                               {/* Completed details & Review banner */}
-                              {(task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
+                              {!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
                                 <div className="mt-2.5 bg-emerald-50/90 p-2.5 rounded-lg border border-emerald-300 text-xs text-emerald-950 space-y-2">
                                   <div className="flex items-center justify-between font-semibold flex-wrap gap-2">
                                     <span className="flex items-center gap-1.5 text-emerald-800">
@@ -3757,7 +3758,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                               </div>
 
                               {/* 2. DATE TASK WAS COMPLETED (Box 2 in screenshot: Directly under the status dropdown) */}
-                              {task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt) ? (
+                              {!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) ? (
                                 <div className="flex flex-col items-end gap-1">
                                   <span className="inline-flex items-center gap-1.5 bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded border border-emerald-300 font-bold text-[10px] shadow-2xs">
                                     <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />

@@ -2237,8 +2237,9 @@ export default function App() {
           // If a delegated task was selected, ONLY that specific task is started; never alter completed tasks!
           let matchedTaskId = delegatedTaskId;
           const updatedTasks = (j.delegated_tasks || []).map(t => {
-            // A completed task or task waiting review can NEVER be reverted to In Progress by starting a timer!
-            if (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt)) {
+            const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+            // A completed task or task waiting review can NEVER be reverted to In Progress by starting a timer (unless sent back for revisions)!
+            if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
               return t;
             }
 
@@ -2252,7 +2253,7 @@ export default function App() {
               matchedTaskId = t.id;
               return { 
                 ...t, 
-                status: 'In Progress' as const,
+                status: isRevisionTask ? ('Revision Requested' as const) : ('In Progress' as const),
                 activeTimerStart: startTimestamp,
                 activeTimerDrafterName: currentStaff.name
               };
@@ -2346,8 +2347,9 @@ export default function App() {
 
           // Add workedSeconds to the matched delegated task ONLY
           const updatedTasks = (j.delegated_tasks || []).map(t => {
-            // Completed tasks must NEVER have their status reverted or changed
-            if (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt)) {
+            const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+            // Completed tasks must NEVER have their status reverted or changed (unless sent back for revisions)
+            if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
               return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
             }
 
@@ -2360,7 +2362,7 @@ export default function App() {
               const curWorked = t.workedSeconds || 0;
               return {
                 ...t,
-                status: t.status === 'In Progress' ? 'Pending' as const : t.status,
+                status: isRevisionTask ? ('Revision Requested' as const) : (t.status === 'In Progress' ? 'Pending' as const : t.status),
                 activeTimerStart: undefined,
                 activeTimerDrafterName: undefined,
                 workedSeconds: curWorked + durationSeconds
@@ -3080,8 +3082,9 @@ export default function App() {
 
             // Also stop any delegated task timers belonging to this staff member
             const updatedTasks = (j.delegated_tasks || []).map(t => {
-              // Never alter status of already Completed or Under Review tasks upon clock-out
-              if (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt)) {
+              const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+              // Never alter status of already Completed or Under Review tasks upon clock-out (unless in revisions)
+              if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
                 return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
               }
               if (!isTaskTimerForCurrentStaff(t)) return t;
@@ -3105,7 +3108,7 @@ export default function App() {
               }
               return {
                 ...t,
-                status: t.status === 'In Progress' ? ('Pending' as const) : t.status,
+                status: isRevisionTask ? ('Revision Requested' as const) : (t.status === 'In Progress' ? ('Pending' as const) : t.status),
                 activeTimerStart: undefined,
                 activeTimerDrafterName: undefined,
                 workedSeconds: (t.workedSeconds || 0) + tElapsed
@@ -4900,13 +4903,14 @@ export default function App() {
             if (String(t.id).trim() === String(taskId).trim()) {
               completedTaskTitle = t.componentTitle;
               delegatorName = t.delegatedBy;
+              const isMovingToRevision = newStatus === 'Revision Requested';
               updatedTaskRef = {
                 ...t,
                 status: newStatus,
-                completedAt: newStatus === 'Completed' ? (t.completedAt || new Date().toISOString()) : t.completedAt,
+                completedAt: newStatus === 'Completed' ? new Date().toISOString() : (isMovingToRevision ? undefined : t.completedAt),
                 completedBy: newStatus === 'Completed' ? (t.completedBy || currentStaff.name) : t.completedBy,
-                isReviewed: newStatus === 'Completed' ? false : t.isReviewed,
-                revisionRequested: newStatus === 'Completed' ? false : t.revisionRequested,
+                isReviewed: (newStatus === 'Completed' || isMovingToRevision) ? false : t.isReviewed,
+                revisionRequested: newStatus === 'Completed' ? false : (isMovingToRevision ? true : t.revisionRequested),
                 activeTimerStart: newStatus === 'Completed' ? undefined : t.activeTimerStart,
                 activeTimerDrafterName: newStatus === 'Completed' ? undefined : t.activeTimerDrafterName
               };
@@ -5442,6 +5446,7 @@ export default function App() {
                 ...t,
                 status: 'Revision Requested' as const,
                 isReviewed: false,
+                completedAt: undefined,
                 revisionRequested: true,
                 revisionRequestedBy: currentStaff.name,
                 revisionRequestedAt: nowIso,
