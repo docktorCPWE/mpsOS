@@ -37,7 +37,7 @@ interface JobDetailModalProps {
   onOpenCompleteTaskModal?: (task: DelegatedWorkItem, job: Job) => void;
   onUpdateTaskStatus?: (jobId: string, taskId: string, newStatus: DelegatedWorkItem['status']) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNotes?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
   onDeleteJob?: (jobId: string) => void;
   currentStaff?: StaffUser;
@@ -6320,11 +6320,12 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
           isOpen={Boolean(revisionModalTask)}
           task={revisionModalTask}
           job={job}
-          currentStaff={currentStaff || { id: 's2', name: 'Kyle', role: 'manager', email: 'kyle@myplanstore.com' }}
+          currentStaff={currentStaff || { id: 's2', name: 'Kyle', role: 'drafter_lead', email: 'kyle@myplanstore.com', title: 'Lead Drafter', canAccessFinancials: true, canDelegate: true }}
+          staffList={staffList}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, feedbackNotes) => {
+          onSubmitRevision={(jobId, taskId, feedbackNotes, targetDrafterName) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, feedbackNotes);
+              onRequestTaskRevision(jobId, taskId, feedbackNotes, targetDrafterName);
             }
             setRevisionModalTask(null);
           }}

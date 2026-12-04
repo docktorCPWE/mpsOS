@@ -5418,8 +5418,13 @@ export default function App() {
     }
   };
 
-  // 11. Handle Requesting Revisions on a Delegated Task
-  const handleRequestTaskRevision = (jobId: string, taskId: string, feedbackNote: string) => {
+  // 11. Handle Requesting Revisions on a Delegated Task (with optional drafter reassignment)
+  const handleRequestTaskRevision = (
+    jobId: string,
+    taskId: string,
+    feedbackNote: string,
+    targetDrafterName?: string
+  ) => {
     const currentJobs = jobsRef.current;
     const targetJob = currentJobs.find(j =>
       (j.delegated_tasks && j.delegated_tasks.some(t => String(t.id).trim() === String(taskId).trim())) ||
@@ -5429,9 +5434,24 @@ export default function App() {
     if (!targetJob) return;
     const targetJobId = targetJob.id;
     const nowIso = new Date().toISOString();
+    let originalDrafter = '';
     let assignedDrafter = '';
+    let assignedDrafterEmail = '';
+    let wasReassigned = false;
     let taskTitle = '';
     let currentRevCount = 1;
+
+    const currentStaffRoster = staffListRef.current && staffListRef.current.length > 0 ? staffListRef.current : staffList;
+    const resolveStaffMatch = (name: string) => {
+      const lower = name.trim().toLowerCase();
+      if (!lower) return undefined;
+      return (
+        currentStaffRoster.find(s => s.name.trim().toLowerCase() === lower) ||
+        currentStaffRoster.find(s => s.name.trim().toLowerCase().includes(lower)) ||
+        STAFF_USERS.find(s => s.name.trim().toLowerCase() === lower) ||
+        STAFF_USERS.find(s => s.name.trim().toLowerCase().includes(lower))
+      );
+    };
 
     updateJobsState(prevJobs =>
       prevJobs.map(j => {
@@ -5439,11 +5459,27 @@ export default function App() {
           let revisedTaskRef: DelegatedWorkItem | null = null;
           const updatedTasks = j.delegated_tasks.map(t => {
             if (String(t.id).trim() === String(taskId).trim()) {
-              assignedDrafter = t.assignedTo;
+              originalDrafter = t.assignedTo;
+              const requestedTarget = (targetDrafterName || '').trim() || t.assignedTo;
+              const matchedStaff = resolveStaffMatch(requestedTarget);
+              assignedDrafter = matchedStaff?.name || requestedTarget;
+              wasReassigned =
+                Boolean(originalDrafter) &&
+                Boolean(assignedDrafter) &&
+                assignedDrafter.trim().toLowerCase() !== originalDrafter.trim().toLowerCase();
+              assignedDrafterEmail =
+                matchedStaff?.email ||
+                (!wasReassigned && t.assignedToEmail) ||
+                `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`;
               taskTitle = t.componentTitle;
               currentRevCount = (t.revisionCount || 0) + 1;
+              const reassignmentNotePrefix = wasReassigned
+                ? ` → Reassigned from ${originalDrafter} to ${assignedDrafter}`
+                : '';
               revisedTaskRef = {
                 ...t,
+                assignedTo: assignedDrafter,
+                assignedToEmail: assignedDrafterEmail,
                 status: 'Revision Requested' as const,
                 isReviewed: false,
                 completedAt: undefined,
@@ -5452,7 +5488,7 @@ export default function App() {
                 revisionRequestedAt: nowIso,
                 revisionNotes: feedbackNote,
                 revisionCount: currentRevCount,
-                notes: `${t.notes ? `${t.notes} | ` : ''}Revision Request #${currentRevCount} (${currentStaff.name}): ${feedbackNote}`
+                notes: `${t.notes ? `${t.notes} | ` : ''}Revision Request #${currentRevCount} (${currentStaff.name}${reassignmentNotePrefix}): ${feedbackNote}`
               };
               return revisedTaskRef;
             }
@@ -5472,7 +5508,9 @@ export default function App() {
                 id: `c-rev-req-${Date.now()}`,
                 author: currentStaff.name,
                 role: 'drafter' as const,
-                text: `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount}): ${feedbackNote}`,
+                text: wasReassigned
+                  ? `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount} • Reassigned from ${originalDrafter} to ${assignedDrafter}): ${feedbackNote}`
+                  : `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount}): ${feedbackNote}`,
                 timestamp: nowIso
               }
             ],
@@ -5482,7 +5520,9 @@ export default function App() {
                 action: `Task Revision Requested (#${currentRevCount})`,
                 performedBy: currentStaff.name,
                 timestamp: nowIso,
-                details: `Requested revisions on "${taskTitle}" from ${assignedDrafter}: "${feedbackNote}"`
+                details: wasReassigned
+                  ? `Requested revisions on "${taskTitle}" and reassigned from ${originalDrafter} to ${assignedDrafter}: "${feedbackNote}"`
+                  : `Requested revisions on "${taskTitle}" from ${assignedDrafter}: "${feedbackNote}"`
               },
               ...(j.audit_logs || [])
             ]
@@ -5493,17 +5533,22 @@ export default function App() {
       targetJobId
     );
 
-    // Notify drafter with clear Revision Request notification
+    // Notify target drafter with clear Revision Request notification
     if (assignedDrafter) {
-      const drafterStaff = STAFF_USERS.find(s => s.name.toLowerCase().includes(assignedDrafter.toLowerCase()));
+      const drafterStaff = resolveStaffMatch(assignedDrafter);
       updateNotificationsState(prev => [
         {
           id: `notif-rev-${Date.now()}`,
           recipientName: assignedDrafter,
-          recipientEmail: drafterStaff?.email || `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
+          recipientEmail:
+            assignedDrafterEmail ||
+            drafterStaff?.email ||
+            `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
           senderName: currentStaff.name,
           title: `⚠️ Revision Requested (Rev #${currentRevCount}): ${taskTitle}`,
-          message: `${currentStaff.name} reviewed your submission for "${taskTitle}" on Job #${targetJob.job_number} and requested modifications: "${feedbackNote}"`,
+          message: wasReassigned
+            ? `${currentStaff.name} assigned Revision #${currentRevCount} for "${taskTitle}" (originally submitted by ${originalDrafter}) on Job #${targetJob.job_number} to you: "${feedbackNote}"`
+            : `${currentStaff.name} reviewed your submission for "${taskTitle}" on Job #${targetJob.job_number} and requested modifications: "${feedbackNote}"`,
           jobId: targetJob.id,
           jobNumber: targetJob.job_number,
           timestamp: nowIso,

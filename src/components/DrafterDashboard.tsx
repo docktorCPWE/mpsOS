@@ -25,7 +25,7 @@ interface DrafterDashboardProps {
   onOpenCompleteTaskModal?: (task: DelegatedWorkItem, job: Job) => void;
   onUpdateTaskStatus?: (jobId: string, taskId: string, newStatus: DelegatedWorkItem['status']) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNotes?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
   onReassignDelegatedTask?: (jobId: string, taskId: string, newAssigneeName: string) => void;
   onDeleteJob?: (jobId: string) => void;
@@ -3506,10 +3506,11 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
           task={revisionModalTask.task}
           job={revisionModalTask.job}
           currentStaff={currentStaff}
+          staffList={effectiveStaff}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, notes) => {
+          onSubmitRevision={(jobId, taskId, notes, targetDrafterName) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, notes);
+              onRequestTaskRevision(jobId, taskId, notes, targetDrafterName);
             }
             setRevisionModalTask(null);
           }}

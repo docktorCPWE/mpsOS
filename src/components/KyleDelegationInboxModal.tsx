@@ -38,7 +38,7 @@ interface KyleDelegationInboxModalProps {
   staffList?: StaffUser[];
   onSelectJob: (job: Job) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNote?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNote: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNote: string, targetDrafterName?: string) => void;
   onOpenRevisionModal?: (task: DelegatedWorkItem, job?: Job) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
 }
@@ -597,10 +597,11 @@ export const KyleDelegationInboxModal: React.FC<KyleDelegationInboxModalProps> =
           task={revisionModalTask.task}
           job={revisionModalTask.job}
           currentStaff={currentStaff}
+          staffList={staffList}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, feedbackNote) => {
+          onSubmitRevision={(jobId, taskId, feedbackNote, targetDrafterName) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, feedbackNote);
+              onRequestTaskRevision(jobId, taskId, feedbackNote, targetDrafterName);
             }
             setRevisionModalTask(null);
             setSelectedFilter('revisions');
