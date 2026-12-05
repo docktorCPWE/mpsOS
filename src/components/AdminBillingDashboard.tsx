@@ -39,7 +39,7 @@ import {
 import { Job, JobPhase, JobComment, StaffUser, InvoiceStatus, AppNotification, PayrollEntry, GregDevProjectCard, GregDevTimeEntry } from '../types';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, exportInvoicingCSV } from '../utils/timeUtils';
 import { Lock, ShieldCheck, CreditCard } from 'lucide-react';
-import { STAFF_USERS, canUserAccessPayroll, canViewAllProjectCards } from '../data/mockData';
+import { STAFF_USERS, canUserAccessPayroll, canUserViewFinancials, canViewAllProjectCards } from '../data/mockData';
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
 import { OfficialInvoiceModal } from './OfficialInvoiceModal';
@@ -176,7 +176,7 @@ export const AdminBillingDashboard: React.FC<AdminBillingDashboardProps> = ({
   onOpenDevReviewModal
 }) => {
   const effectiveStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
-  const isFinancialsAuthorized = currentStaff ? !!currentStaff.canAccessFinancials : true;
+  const isFinancialsAuthorized = currentStaff ? canUserViewFinancials(currentStaff) : false;
   const isPayrollAuthorized = currentStaff ? canUserAccessPayroll(currentStaff) : false;
 
   // Active sub-tab state (Default to payroll if user only has payroll permissions)

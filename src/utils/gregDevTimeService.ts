@@ -745,7 +745,7 @@ export function filterGregDevEntries(
 // CSV Export Generator
 export function exportGregDevTimeEntriesCSV(
   entries: GregDevTimeEntry[],
-  period: 'daily' | 'weekly' | 'monthly',
+  period: 'daily' | 'weekly' | 'monthly' | 'pay_period' | 'custom',
   rangeLabel: string,
   projectTypeFilter?: string
 ) {

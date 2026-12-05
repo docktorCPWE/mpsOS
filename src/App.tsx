@@ -6085,6 +6085,7 @@ export default function App() {
           timeCards={timeCards}
           jobs={jobs}
           devCards={devCards}
+          devEntries={devEntries}
           onClockIn={handleClockIn}
           onStartBreak={handleStartBreak}
           onUpdateBreakNote={handleUpdateActiveBreakNote}
@@ -6406,6 +6407,8 @@ export default function App() {
         staffList={staffList}
         timeCards={timeCards}
         jobs={jobs}
+        devEntries={devEntries}
+        devCards={devCards}
         initialSelectedStaffId={timeCardModalStaffId}
         onUpdateTimeCards={handleSyncTimeCards}
       />
@@ -6416,6 +6419,9 @@ export default function App() {
         onClose={() => setIsDevReviewModalOpen(false)}
         currentStaff={currentStaff}
         devEntries={devEntries}
+        devCards={devCards}
+        timeCards={timeCards}
+        jobs={jobs}
         onUpdateDevEntries={handleSyncDevEntries}
       />
 

@@ -93,6 +93,18 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     }
   }, [isFinRestricted, activeTab]);
 
+  // Strip any billing rates, deposits, custom charges, or dollar amounts from notes/audit text for restricted staff (James & Aaron)
+  const sanitizeFinancialText = (text: string): string => {
+    if (!isFinRestricted || !text) return text;
+    return text
+      .replace(/\s*•?\s*(?:Billing Rate|Hourly Rate|at)\s*:?\s*\$[\d,.]+(?:\s*\/\s*hr)?[^.•\n]*/gi, '')
+      .replace(/\s*•?\s*(?:Upfront\s+)?Deposit[^.•\n]*/gi, '')
+      .replace(/\s*•?\s*Custom\s+(?:Job\s+)?Charge[^.•\n]*/gi, '')
+      .replace(/\$[\d,.]+(?:\s*\/\s*hr)?/gi, '[Hidden]')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  };
+
   const [roadblockNoteInput, setRoadblockNoteInput] = useState(job.roadblock_note || '');
   const [newCommentInput, setNewCommentInput] = useState('');
   const [notesFilter, setNotesFilter] = useState<'job_notes' | 'all'>('job_notes');
@@ -5062,7 +5074,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                           </div>
                           {c.replyToText && (
                             <p className="line-clamp-2 text-slate-600 pl-4 text-[11px]">
-                              "{c.replyToText}"
+                              "{sanitizeFinancialText(c.replyToText)}"
                             </p>
                           )}
                         </div>
@@ -5072,7 +5084,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <p className={`whitespace-pre-wrap leading-relaxed ${
                         isRoadblockFlag ? 'font-medium text-red-900' : isRoadblockResolved ? 'font-medium text-emerald-900' : 'text-slate-800'
                       }`}>
-                        {renderTextWithMentions(c.text)}
+                        {renderTextWithMentions(sanitizeFinancialText(c.text))}
                       </p>
 
                       {/* Tagged Staff Pills */}
@@ -6066,15 +6078,6 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 })
               : job.audit_logs;
 
-            const sanitizeAuditDetails = (text: string): string => {
-              if (!isFinRestricted || !text) return text;
-              return text
-                .replace(/\s*•?\s*(?:Billing Rate|at)\s*\$[\d,.]+(?:\/hr)?[^.•]*/gi, '')
-                .replace(/\s*•?\s*(?:Upfront\s+)?Deposit[^.•]*/gi, '')
-                .replace(/\$[\d,.]+(?:\s*\/\s*hr)?/gi, '[Restricted]')
-                .trim();
-            };
-
             return (
               <div className="space-y-2 font-mono text-xs">
                 {visibleAuditLogs.map(log => (
@@ -6083,7 +6086,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <span>{log.action}</span>
                       <span className="text-[10px] text-slate-500">{new Date(log.timestamp).toLocaleString()}</span>
                     </div>
-                    <p className="text-slate-300">{sanitizeAuditDetails(log.details)}</p>
+                    <p className="text-slate-300">{sanitizeFinancialText(log.details)}</p>
                     <p className="text-[10px] text-slate-500 mt-1">By: {log.performedBy}</p>
                   </div>
                 ))}

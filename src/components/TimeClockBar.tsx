@@ -19,7 +19,7 @@ import {
   Check,
   X
 } from 'lucide-react';
-import { StaffUser, TimeCardShift, Job, GregDevProjectCard } from '../types';
+import { StaffUser, TimeCardShift, Job, GregDevProjectCard, GregDevTimeEntry } from '../types';
 import { isStaffExemptFromClock, isFinancialRestrictedStaff } from '../data/mockData';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
 import { 
@@ -29,9 +29,9 @@ import {
   formatMinutesToReadable,
   exportSingleEmployeeTimeCardCSV,
   exportTeamTimeCardsSummaryCSV,
-  getEmployeeWeeklySummary,
+  getBiweeklyPayPeriod,
+  getEmployeeRangeSummary,
   getLocalDateString,
-  getWeekDateRangeLabel,
   isShiftForStaff
 } from '../utils/timeCardExport';
 import { formatSecondsToHHMMSS } from '../utils/timeUtils';
@@ -44,6 +44,7 @@ interface TimeClockBarProps {
   timeCards: TimeCardShift[];
   jobs: Job[];
   devCards?: GregDevProjectCard[];
+  devEntries?: GregDevTimeEntry[];
   onClockIn: (notes?: string) => void;
   onStartBreak: (breakNote?: string) => void;
   onUpdateBreakNote?: (note: string) => void;
@@ -63,6 +64,7 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   timeCards,
   jobs,
   devCards = [],
+  devEntries = [],
   onClockIn,
   onStartBreak,
   onUpdateBreakNote,
@@ -143,8 +145,19 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   const todayWorkSec = todayCompletedShifts.reduce((sum, s) => sum + (s.totalWorkSeconds || 0), 0) + activeShiftWorkSec;
   const todayBreakSec = todayCompletedShifts.reduce((sum, s) => sum + (s.totalBreakSeconds || 0), 0) + activeShiftBreakSec;
 
-  // Weekly stats
-  const weeklySummary = getEmployeeWeeklySummary(currentStaff, timeCards, jobs, nowMs);
+  // Current 2-week biweekly pay period stats (auto-calculates shift hours + drafting/project timer time)
+  const currentPayPeriod = getBiweeklyPayPeriod(new Date(nowMs), 0);
+  const payPeriodSummary = getEmployeeRangeSummary(
+    currentStaff,
+    timeCards,
+    jobs,
+    devEntries,
+    devCards,
+    currentPayPeriod.startDate,
+    currentPayPeriod.endDate,
+    nowMs,
+    80
+  );
 
   // Team summary counts for manager/Jason view
   const teamClockedIn = timeCards.filter(s => s.status === 'clocked_in').length;
@@ -358,8 +371,8 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
               )}
             </div>
 
-            {/* Quick Shift Accumulators */}
-            <div className="flex items-center gap-2 text-xs">
+            {/* Quick Shift & Pay Period Accumulators */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="bg-slate-800/50 border border-slate-700/50 px-2.5 py-1.5 rounded-lg text-slate-300">
                 <span className="text-slate-400 text-[11px]">Today: </span>
                 <strong className="text-white font-mono">{formatMinutesToReadable(todayWorkSec / 60)}</strong>
@@ -368,10 +381,27 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
                 )}
               </div>
 
-              <div className="bg-slate-800/50 border border-slate-700/50 px-2.5 py-1.5 rounded-lg text-slate-300">
-                <span className="text-slate-400 text-[11px]">This Week: </span>
-                <strong className="text-white font-mono">{weeklySummary.totalShiftHours.toFixed(1)} hrs</strong>
-              </div>
+              <button
+                type="button"
+                onClick={() => onOpenTimeCardModal(currentStaff.id)}
+                className="bg-slate-800/60 hover:bg-slate-800 border border-slate-700/70 px-2.5 py-1.5 rounded-lg text-slate-300 transition-colors cursor-pointer text-left"
+                title={`2-Week Pay Period (${currentPayPeriod.label}) — Click to view full pay period breakdown`}
+              >
+                <span className="text-slate-400 text-[11px]">Pay Period ({currentPayPeriod.shortLabel}): </span>
+                <strong className="text-white font-mono">{payPeriodSummary.totalShiftHours.toFixed(1)} hrs</strong>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenTimeCardModal(currentStaff.id)}
+                className="bg-blue-950/50 hover:bg-blue-950/80 border border-blue-700/50 px-2.5 py-1.5 rounded-lg text-blue-200 transition-colors cursor-pointer text-left"
+                title={`Auto-calculated ${isUserGregHyatt(currentStaff) ? 'project & dev timer' : 'drafting'} time for ${currentPayPeriod.label}`}
+              >
+                <span className="text-blue-300/80 text-[11px]">
+                  {isUserGregHyatt(currentStaff) ? 'Period Timers: ' : 'Period Drafting: '}
+                </span>
+                <strong className="text-white font-mono">{payPeriodSummary.totalProjectHours.toFixed(1)} hrs</strong>
+              </button>
 
               {userRunningJobTimer && (
                 <div className="bg-blue-950/60 border border-blue-600/40 text-blue-300 px-2.5 py-1 rounded-lg text-[11px] flex items-center gap-1.5 animate-pulse">
@@ -484,9 +514,25 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
               </button>
 
               <button
-                onClick={() => exportTeamTimeCardsSummaryCSV(staffList, timeCards, jobs)}
+                onClick={() =>
+                  exportTeamTimeCardsSummaryCSV(
+                    staffList,
+                    timeCards,
+                    jobs,
+                    `Pay Period (${currentPayPeriod.label})`,
+                    undefined,
+                    undefined,
+                    {
+                      startDate: currentPayPeriod.startDate,
+                      endDate: currentPayPeriod.endDate,
+                      devEntries,
+                      devCards,
+                      regularHourThreshold: 80
+                    }
+                  )
+                }
                 className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                title="Export company-wide employee time cards to CSV"
+                title={`Export company-wide employee time cards for ${currentPayPeriod.label} to CSV`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Export All Time Cards (CSV)</span>
@@ -608,9 +654,25 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
 
               {/* QUICK CSV EXPORT */}
               <button
-                onClick={() => exportSingleEmployeeTimeCardCSV(currentStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinancialRestrictedStaff(currentStaff) })}
+                onClick={() =>
+                  exportSingleEmployeeTimeCardCSV(
+                    currentStaff,
+                    timeCards,
+                    jobs,
+                    undefined,
+                    undefined,
+                    `Pay Period (${currentPayPeriod.label})`,
+                    {
+                      excludeFinancials: isFinancialRestrictedStaff(currentStaff),
+                      startDate: currentPayPeriod.startDate,
+                      endDate: currentPayPeriod.endDate,
+                      devEntries,
+                      devCards
+                    }
+                  )
+                }
                 className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-emerald-600/90 text-slate-200 hover:text-white rounded-xl text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
-                title="Export personal time card to CSV"
+                title={`Export time card for current pay period (${currentPayPeriod.label}) to CSV`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
                 <span className="hidden sm:inline">Export CSV</span>

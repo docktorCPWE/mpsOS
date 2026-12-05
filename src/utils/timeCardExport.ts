@@ -1,4 +1,4 @@
-import { TimeCardShift, StaffUser, Job, EmployeeWeeklySummary, TimeCardBreak } from '../types';
+import { TimeCardShift, StaffUser, Job, EmployeeWeeklySummary, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry } from '../types';
 
 /**
  * Application Time Zone: Arkansas is located in US Central Time (America/Chicago).
@@ -100,6 +100,156 @@ export function getWeekDateRangeLabel(targetDate: Date = new Date()): string {
     return `${sMonth} ${sDay} – ${eDay}, ${year}`;
   }
   return `${sMonth} ${sDay} – ${eMonth} ${eDay}, ${year}`;
+}
+
+/**
+ * Biweekly Pay Period Anchor:
+ * Company operates on a 2-week (14-day) pay period with Friday paydays.
+ * Confirmed Payday Anchor: Friday, December 4, 2026 ('2026-12-04').
+ * Each 14-day pay period runs Saturday through Payday Friday (e.g. Nov 21 – Dec 4, 2026; Dec 5 – Dec 18, 2026).
+ */
+export const BIWEEKLY_PAYDAY_ANCHOR = '2026-12-04';
+export const BIWEEKLY_PERIOD_DAYS = 14;
+
+function ymdToDayNumber(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return Math.floor(Date.UTC(y, (m || 1) - 1, d || 1) / 86400000);
+}
+
+function dayNumberToYmd(dayNum: number): string {
+  const dt = new Date(dayNum * 86400000);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function formatShortMonthDay(dateStr: string, includeYear: boolean = false): string {
+  if (!dateStr) return '--';
+  const [year, month, day] = dateStr.split('-').map(Number);
+  if (!year || !month || !day) return dateStr;
+  const d = new Date(Date.UTC(year, month - 1, day, 18, 0, 0));
+  return d.toLocaleDateString('en-US', {
+    timeZone: ARKANSAS_TIMEZONE,
+    month: 'short',
+    day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {})
+  });
+}
+
+export function formatDateRangeLabel(startDate: string, endDate: string): string {
+  if (!startDate && !endDate) return 'All History';
+  if (startDate && !endDate) return `From ${formatShortMonthDay(startDate, true)}`;
+  if (!startDate && endDate) return `Through ${formatShortMonthDay(endDate, true)}`;
+  if (startDate === endDate) return formatShortMonthDay(startDate, true);
+
+  const [sy] = startDate.split('-').map(Number);
+  const [ey] = endDate.split('-').map(Number);
+  if (sy === ey) {
+    return `${formatShortMonthDay(startDate, false)} – ${formatShortMonthDay(endDate, true)}`;
+  }
+  return `${formatShortMonthDay(startDate, true)} – ${formatShortMonthDay(endDate, true)}`;
+}
+
+export interface BiweeklyPayPeriod {
+  id: string;
+  startDate: string; // 'YYYY-MM-DD' (Saturday)
+  endDate: string;   // 'YYYY-MM-DD' (Payday Friday)
+  paydayDate: string; // 'YYYY-MM-DD' (Friday)
+  label: string;      // e.g. 'Nov 21 – Dec 4, 2026'
+  shortLabel: string; // e.g. 'Nov 21 – Dec 4'
+  offsetFromCurrent: number; // 0 = current, -1 = previous, +1 = next
+  isCurrent: boolean;
+}
+
+/**
+ * Returns the 2-week (14-day) biweekly pay period containing `referenceDate`,
+ * optionally shifted by `periodOffsetDelta` pay periods (e.g. -1 for previous pay period).
+ */
+export function getBiweeklyPayPeriod(
+  referenceDate: Date | string = new Date(),
+  periodOffsetDelta: number = 0
+): BiweeklyPayPeriod {
+  const todayStr = getLocalDateString(new Date());
+  const refStr = typeof referenceDate === 'string' ? referenceDate : getLocalDateString(referenceDate);
+
+  const anchorEndDay = ymdToDayNumber(BIWEEKLY_PAYDAY_ANCHOR);
+  const anchorStartDay = anchorEndDay - (BIWEEKLY_PERIOD_DAYS - 1); // 2026-11-21 (Saturday)
+
+  const todayPeriodIdx = Math.floor((ymdToDayNumber(todayStr) - anchorStartDay) / BIWEEKLY_PERIOD_DAYS);
+  const refPeriodIdx = Math.floor((ymdToDayNumber(refStr) - anchorStartDay) / BIWEEKLY_PERIOD_DAYS) + periodOffsetDelta;
+
+  const startDay = anchorStartDay + refPeriodIdx * BIWEEKLY_PERIOD_DAYS;
+  const endDay = startDay + (BIWEEKLY_PERIOD_DAYS - 1);
+
+  const startDate = dayNumberToYmd(startDay);
+  const endDate = dayNumberToYmd(endDay);
+  const offsetFromCurrent = refPeriodIdx - todayPeriodIdx;
+
+  return {
+    id: `${startDate}_${endDate}`,
+    startDate,
+    endDate,
+    paydayDate: endDate,
+    label: formatDateRangeLabel(startDate, endDate),
+    shortLabel: `${formatShortMonthDay(startDate, false)} – ${formatShortMonthDay(endDate, false)}`,
+    offsetFromCurrent,
+    isCurrent: offsetFromCurrent === 0
+  };
+}
+
+/**
+ * Generates a list of recent biweekly pay periods (including current, previous periods, and optional next).
+ */
+export function getRecentBiweeklyPayPeriods(periodsBack: number = 10, periodsForward: number = 0): BiweeklyPayPeriod[] {
+  const list: BiweeklyPayPeriod[] = [];
+  for (let delta = periodsForward; delta >= -periodsBack; delta--) {
+    list.push(getBiweeklyPayPeriod(new Date(), delta));
+  }
+  return list;
+}
+
+/**
+ * Checks whether a YYYY-MM-DD local date string falls within optional [startDate, endDate] inclusive bounds.
+ */
+export function isDateInRange(dateStr?: string, startDate?: string, endDate?: string): boolean {
+  if (!dateStr) return false;
+  const clean = dateStr.slice(0, 10);
+  if (startDate && clean < startDate.slice(0, 10)) return false;
+  if (endDate && clean > endDate.slice(0, 10)) return false;
+  return true;
+}
+
+/**
+ * Checks if a shift or log staff name matches a StaffUser cleanly (handles full name or first-name shorthand
+ * without colliding two different people who have different last names).
+ */
+export function doesStaffNameMatch(candidateName: string | undefined | null, staff?: StaffUser | null): boolean {
+  if (!candidateName || !staff) return false;
+  const cand = candidateName.trim().toLowerCase();
+  const full = (staff.name || '').trim().toLowerCase();
+  if (!cand || !full) return false;
+  if (cand === full) return true;
+  const candParts = cand.split(/\s+/).filter(Boolean);
+  const staffParts = full.split(/\s+/).filter(Boolean);
+  if (candParts.length === 1 && staffParts.length >= 1 && candParts[0].length >= 3 && candParts[0] === staffParts[0]) {
+    return true;
+  }
+  if (staffParts.length === 1 && candParts.length >= 1 && staffParts[0].length >= 3 && staffParts[0] === candParts[0]) {
+    return true;
+  }
+  if (cand.includes(full) || full.includes(cand)) {
+    return true;
+  }
+  return false;
+}
+
+export function isStaffGregHyatt(staff?: StaffUser | null): boolean {
+  if (!staff) return false;
+  const id = (staff.id || '').toLowerCase();
+  const email = (staff.email || '').toLowerCase().trim();
+  const name = (staff.name || '').toLowerCase().trim();
+  return id === 'staff-greg' || email === 'arkcwd@gmail.com' || name.includes('greg hyatt');
 }
 
 /**
@@ -224,6 +374,396 @@ export function calculateShiftBreakSeconds(shift: TimeCardBreak[] | TimeCardShif
     const duration = Math.max(0, Math.floor((endMs - startMs) / 1000));
     return sum + duration;
   }, 0);
+}
+
+/**
+ * Unified timer session record covering CAD Job blueprint timers (completed + live)
+ * and Greg Hyatt's Dev Project timers (completed + live).
+ */
+export interface EmployeeTimerSession {
+  id: string;
+  source: 'cad_job' | 'dev_project';
+  itemKey: string;
+  itemTitle: string;
+  itemSublabel?: string;
+  jobId?: string;
+  jobNumber?: string;
+  customerName?: string;
+  projectType?: string;
+  date: string;       // 'YYYY-MM-DD' in Arkansas CT
+  startTime: string;  // ISO string
+  endTime?: string;   // ISO string
+  durationSeconds: number;
+  taskDescription: string;
+  isLive: boolean;
+}
+
+export interface ProjectTimerRollup {
+  itemKey: string;
+  source: 'cad_job' | 'dev_project';
+  itemTitle: string;
+  itemSublabel?: string;
+  jobNumber?: string;
+  customerName?: string;
+  projectType?: string;
+  totalSeconds: number;
+  sessionCount: number;
+  hasLiveTimer: boolean;
+  latestStartTime: string;
+  sessions: EmployeeTimerSession[];
+}
+
+export interface EmployeeDailyActivitySummary {
+  date: string; // 'YYYY-MM-DD'
+  shifts: TimeCardShift[];
+  totalShiftWorkSeconds: number;
+  totalBreakSeconds: number;
+  totalTimerSeconds: number;
+  hasActiveShift: boolean;
+  hasLiveTimer: boolean;
+  items: ProjectTimerRollup[];
+  sessions: EmployeeTimerSession[];
+}
+
+export interface EmployeeRangeSummary extends EmployeeWeeklySummary {
+  startDate?: string;
+  endDate?: string;
+  timerSessions: EmployeeTimerSession[];
+  projectRollups: ProjectTimerRollup[];
+  dailyBreakdown: EmployeeDailyActivitySummary[];
+  totalTimerSeconds: number;
+}
+
+/**
+ * Collects every timer session (completed + live running) executed by `staff`
+ * within optional `[startDate, endDate]` (YYYY-MM-DD in Arkansas Central Time).
+ */
+export function getEmployeeTimerSessionsInRange(
+  staff: StaffUser,
+  jobs: Job[],
+  devEntries: GregDevTimeEntry[] = [],
+  devCards: GregDevProjectCard[] = [],
+  startDate?: string,
+  endDate?: string,
+  nowMs: number = Date.now()
+): EmployeeTimerSession[] {
+  const sessions: EmployeeTimerSession[] = [];
+
+  // 1. CAD Job Blueprint Timers (completed logs + live active timer)
+  jobs.forEach(job => {
+    const cleanJobNum = (job.job_number || '').replace(/^#/, '');
+    const customerLabel = job.project_name || job.customer_name || 'Untitled Project';
+
+    (job.time_logs || []).forEach(log => {
+      if (!doesStaffNameMatch(log.drafterName, staff)) return;
+      const dateStr = log.startTime
+        ? getLocalDateString(new Date(log.startTime))
+        : (log.endTime ? getLocalDateString(new Date(log.endTime)) : '');
+      if (!dateStr || !isDateInRange(dateStr, startDate, endDate)) return;
+
+      sessions.push({
+        id: log.id || `job-log-${job.id}-${log.startTime}`,
+        source: 'cad_job',
+        itemKey: `job:${job.id}`,
+        itemTitle: `#${cleanJobNum}`,
+        itemSublabel: customerLabel,
+        jobId: job.id,
+        jobNumber: cleanJobNum,
+        customerName: customerLabel,
+        date: dateStr,
+        startTime: log.startTime,
+        endTime: log.endTime,
+        durationSeconds: Math.max(0, log.durationSeconds || 0),
+        taskDescription: log.taskDescription || log.delegatedTaskTitle || 'CAD Drafting',
+        isLive: false
+      });
+    });
+
+    // Include currently running active timer on this job if owned by `staff`
+    if (job.active_timer_start) {
+      const hasExplicit = Boolean(job.active_timer_drafter_id || job.active_timer_drafter_name);
+      const isOwnedByStaff =
+        (Boolean(job.active_timer_drafter_id) && job.active_timer_drafter_id === staff.id) ||
+        (Boolean(job.active_timer_drafter_name) && doesStaffNameMatch(job.active_timer_drafter_name, staff)) ||
+        (!hasExplicit && doesStaffNameMatch(job.assigned_drafter, staff));
+
+      if (isOwnedByStaff) {
+        const startMs = new Date(job.active_timer_start).getTime();
+        if (!Number.isNaN(startMs)) {
+          const dateStr = getLocalDateString(new Date(startMs));
+          if (isDateInRange(dateStr, startDate, endDate)) {
+            const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+            sessions.push({
+              id: `live-job-${job.id}`,
+              source: 'cad_job',
+              itemKey: `job:${job.id}`,
+              itemTitle: `#${cleanJobNum}`,
+              itemSublabel: customerLabel,
+              jobId: job.id,
+              jobNumber: cleanJobNum,
+              customerName: customerLabel,
+              date: dateStr,
+              startTime: job.active_timer_start,
+              endTime: undefined,
+              durationSeconds: elapsedSec,
+              taskDescription: job.active_timer_task || `Active Drafting (${job.current_status})`,
+              isLive: true
+            });
+          }
+        }
+      }
+    }
+  });
+
+  // 2. Greg Hyatt Dev Project Timers (completed dev entries + live dev cards)
+  if (isStaffGregHyatt(staff)) {
+    (devEntries || []).forEach(entry => {
+      const entryDate = entry.date
+        ? entry.date.slice(0, 10)
+        : (entry.startTime ? getLocalDateString(new Date(entry.startTime)) : '');
+      if (!entryDate || !isDateInRange(entryDate, startDate, endDate)) return;
+
+      const projName = (entry.projectType || 'Other Dev').trim();
+      sessions.push({
+        id: entry.id || `dev-entry-${entry.startTime}`,
+        source: 'dev_project',
+        itemKey: `dev:${projName.toLowerCase()}`,
+        itemTitle: projName,
+        itemSublabel: 'Dev Project Timer',
+        projectType: projName,
+        date: entryDate,
+        startTime: entry.startTime || `${entryDate}T09:00:00`,
+        endTime: entry.endTime,
+        durationSeconds: Math.max(0, entry.durationSeconds || 0),
+        taskDescription: entry.notes || projName,
+        isLive: false
+      });
+    });
+
+    (devCards || []).forEach(card => {
+      if (!card.isActive || !card.activeTimerStart) return;
+      const startMs = new Date(card.activeTimerStart).getTime();
+      if (Number.isNaN(startMs)) return;
+      const dateStr = getLocalDateString(new Date(startMs));
+      if (!isDateInRange(dateStr, startDate, endDate)) return;
+
+      const projName = (card.projectType || 'Other Dev').trim();
+      const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+      sessions.push({
+        id: `live-dev-${card.id}`,
+        source: 'dev_project',
+        itemKey: `dev:${projName.toLowerCase()}`,
+        itemTitle: projName,
+        itemSublabel: 'Dev Project Timer',
+        projectType: projName,
+        date: dateStr,
+        startTime: card.activeTimerStart,
+        endTime: undefined,
+        durationSeconds: elapsedSec,
+        taskDescription: card.currentNotes || `Active ${projName} Session`,
+        isLive: true
+      });
+    });
+  }
+
+  return sessions.sort(
+    (a, b) => new Date(b.startTime || b.date).getTime() - new Date(a.startTime || a.date).getTime()
+  );
+}
+
+/**
+ * Groups timer sessions by project/item (e.g. each CAD Job or Greg Dev Project) with totals.
+ */
+export function rollupTimerSessionsByItem(sessions: EmployeeTimerSession[]): ProjectTimerRollup[] {
+  const map = new Map<string, ProjectTimerRollup>();
+
+  for (const s of sessions) {
+    const existing = map.get(s.itemKey);
+    if (existing) {
+      existing.totalSeconds += s.durationSeconds;
+      existing.sessionCount += 1;
+      existing.hasLiveTimer = existing.hasLiveTimer || s.isLive;
+      if ((s.startTime || '') > (existing.latestStartTime || '')) {
+        existing.latestStartTime = s.startTime;
+      }
+      existing.sessions.push(s);
+    } else {
+      map.set(s.itemKey, {
+        itemKey: s.itemKey,
+        source: s.source,
+        itemTitle: s.itemTitle,
+        itemSublabel: s.itemSublabel,
+        jobNumber: s.jobNumber,
+        customerName: s.customerName,
+        projectType: s.projectType,
+        totalSeconds: s.durationSeconds,
+        sessionCount: 1,
+        hasLiveTimer: s.isLive,
+        latestStartTime: s.startTime,
+        sessions: [s]
+      });
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => b.totalSeconds - a.totalSeconds);
+}
+
+/**
+ * Builds day-by-day activity rollups showing every item that had an active timer on that day,
+ * the total duration of each timer item, and the total shift time worked on that day.
+ */
+export function getEmployeeDailyActivityInRange(
+  staff: StaffUser,
+  allShifts: TimeCardShift[],
+  jobs: Job[],
+  devEntries: GregDevTimeEntry[] = [],
+  devCards: GregDevProjectCard[] = [],
+  startDate?: string,
+  endDate?: string,
+  nowMs: number = Date.now()
+): EmployeeDailyActivitySummary[] {
+  const rangeShifts = allShifts.filter(
+    s => isShiftForStaff(s, staff) && isDateInRange(s.date, startDate, endDate)
+  );
+  const rangeSessions = getEmployeeTimerSessionsInRange(
+    staff,
+    jobs,
+    devEntries,
+    devCards,
+    startDate,
+    endDate,
+    nowMs
+  );
+
+  const dayMap = new Map<string, { shifts: TimeCardShift[]; sessions: EmployeeTimerSession[] }>();
+
+  const ensureDay = (dateStr: string) => {
+    if (!dayMap.has(dateStr)) {
+      dayMap.set(dateStr, { shifts: [], sessions: [] });
+    }
+    return dayMap.get(dateStr)!;
+  };
+
+  rangeShifts.forEach(shift => {
+    if (shift.date) ensureDay(shift.date.slice(0, 10)).shifts.push(shift);
+  });
+
+  rangeSessions.forEach(session => {
+    if (session.date) ensureDay(session.date.slice(0, 10)).sessions.push(session);
+  });
+
+  const summaries: EmployeeDailyActivitySummary[] = [];
+  dayMap.forEach((bucket, dateStr) => {
+    const totalShiftWorkSeconds = bucket.shifts.reduce(
+      (sum, sh) => sum + calculateShiftWorkSeconds(sh, nowMs),
+      0
+    );
+    const totalBreakSeconds = bucket.shifts.reduce(
+      (sum, sh) => sum + calculateShiftBreakSeconds(sh, nowMs),
+      0
+    );
+    const totalTimerSeconds = bucket.sessions.reduce(
+      (sum, ses) => sum + (ses.durationSeconds || 0),
+      0
+    );
+    const items = rollupTimerSessionsByItem(bucket.sessions);
+
+    summaries.push({
+      date: dateStr,
+      shifts: bucket.shifts.sort(
+        (a, b) => new Date(a.clockInTime || a.date).getTime() - new Date(b.clockInTime || b.date).getTime()
+      ),
+      totalShiftWorkSeconds,
+      totalBreakSeconds,
+      totalTimerSeconds,
+      hasActiveShift: bucket.shifts.some(s => s.status === 'clocked_in' || s.status === 'on_break'),
+      hasLiveTimer: bucket.sessions.some(s => s.isLive),
+      items,
+      sessions: bucket.sessions
+    });
+  });
+
+  return summaries.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+/**
+ * Generates a full summary for any custom date range or biweekly pay period (or all-time when omitted).
+ */
+export function getEmployeeRangeSummary(
+  staff: StaffUser,
+  allShifts: TimeCardShift[],
+  jobs: Job[],
+  devEntries: GregDevTimeEntry[] = [],
+  devCards: GregDevProjectCard[] = [],
+  startDate?: string,
+  endDate?: string,
+  nowMs: number = Date.now(),
+  regularHourThreshold: number = 80
+): EmployeeRangeSummary {
+  const staffShifts = allShifts
+    .filter(s => isShiftForStaff(s, staff) && isDateInRange(s.date, startDate, endDate))
+    .sort((a, b) => new Date(b.clockInTime || b.date).getTime() - new Date(a.clockInTime || a.date).getTime());
+
+  let totalWorkSec = 0;
+  let totalBreakSec = 0;
+  staffShifts.forEach(shift => {
+    totalWorkSec += calculateShiftWorkSeconds(shift, nowMs);
+    totalBreakSec += calculateShiftBreakSeconds(shift, nowMs);
+  });
+
+  const timerSessions = getEmployeeTimerSessionsInRange(
+    staff,
+    jobs,
+    devEntries,
+    devCards,
+    startDate,
+    endDate,
+    nowMs
+  );
+  const projectRollups = rollupTimerSessionsByItem(timerSessions);
+  const dailyBreakdown = getEmployeeDailyActivityInRange(
+    staff,
+    allShifts,
+    jobs,
+    devEntries,
+    devCards,
+    startDate,
+    endDate,
+    nowMs
+  );
+
+  const totalTimerSeconds = timerSessions.reduce((sum, s) => sum + (s.durationSeconds || 0), 0);
+  const totalShiftHours = Math.round((totalWorkSec / 3600) * 100) / 100;
+  const totalBreakHours = Math.round((totalBreakSec / 3600) * 100) / 100;
+  const totalProjectHours = Math.round((totalTimerSeconds / 3600) * 100) / 100;
+
+  const regularHours = Math.min(regularHourThreshold, totalShiftHours);
+  const overtimeHours = Math.max(0, Math.round((totalShiftHours - regularHourThreshold) * 100) / 100);
+  const rate = staff.hourlyRate || 75;
+  const regularPay = regularHours * rate;
+  const overtimePay = overtimeHours * (rate * 1.5);
+  const estimatedGrossPay = Math.round((regularPay + overtimePay) * 100) / 100;
+
+  return {
+    staffId: staff.id,
+    staffName: staff.name,
+    title: staff.title,
+    department: staff.department || 'Drafting',
+    hourlyRate: rate,
+    totalShiftHours,
+    totalBreakHours,
+    totalProjectHours,
+    regularHours,
+    overtimeHours,
+    estimatedGrossPay,
+    shifts: staffShifts,
+    startDate,
+    endDate,
+    timerSessions,
+    projectRollups,
+    dailyBreakdown,
+    totalTimerSeconds
+  };
 }
 
 /**
@@ -424,7 +964,8 @@ export function getAvailableWeeks(allShifts: TimeCardShift[] = []): AvailableWee
 }
 
 /**
- * Export Individual Employee Time Card to CSV
+ * Export Individual Employee Time Card to CSV (supports biweekly pay period, custom start/end date,
+ * project timer sessions, Greg Hyatt daily breakdown, and strict financial exclusion for James & Aaron)
  */
 export function exportSingleEmployeeTimeCardCSV(
   staff: StaffUser,
@@ -433,16 +974,35 @@ export function exportSingleEmployeeTimeCardCSV(
   weekStart?: Date,
   weekEnd?: Date,
   periodLabel?: string,
-  options?: { excludeFinancials?: boolean }
+  options?: {
+    excludeFinancials?: boolean;
+    startDate?: string;
+    endDate?: string;
+    devEntries?: GregDevTimeEntry[];
+    devCards?: GregDevProjectCard[];
+  }
 ) {
   const excludeFinancials = Boolean(options?.excludeFinancials);
+  const startDate = options?.startDate || (weekStart ? getLocalDateString(weekStart) : undefined);
+  const endDate = options?.endDate || (weekEnd ? getLocalDateString(weekEnd) : undefined);
+
   let staffShifts = allShifts.filter(s => isShiftForStaff(s, staff));
-
-  if (weekStart && weekEnd) {
-    staffShifts = staffShifts.filter(s => isDateInWeek(s.date, weekStart, weekEnd));
+  if (startDate || endDate) {
+    staffShifts = staffShifts.filter(s => isDateInRange(s.date, startDate, endDate));
   }
-
   staffShifts.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  const timerSessions = getEmployeeTimerSessionsInRange(
+    staff,
+    jobs,
+    options?.devEntries || [],
+    options?.devCards || [],
+    startDate,
+    endDate
+  );
+  const totalTimerHours = Math.round(
+    (timerSessions.reduce((sum, s) => sum + (s.durationSeconds || 0), 0) / 3600) * 100
+  ) / 100;
 
   const rate = staff.hourlyRate || 75;
   const headers = excludeFinancials
@@ -494,7 +1054,6 @@ export function exportSingleEmployeeTimeCardCSV(
     sumBreakMins += breakMins;
     sumPay += pay;
 
-    // Format break intervals e.g. "12:00 PM to 12:30 PM (30m) - Lunch"
     const breakDetails = (shift.breaks || []).map(b => {
       const bStart = formatTimeOnly(b.startTime);
       const bEnd = formatTimeOnly(b.endTime);
@@ -556,14 +1115,71 @@ export function exportSingleEmployeeTimeCardCSV(
   ];
   rows.push(
     excludeFinancials
-      ? [...totalsBase, `"Total Sessions: ${staffShifts.length}"`]
-      : [...totalsBase, rate.toFixed(2), sumPay.toFixed(2), `"Total Sessions: ${staffShifts.length}"`]
+      ? [...totalsBase, `"Total Shifts: ${staffShifts.length} | Project/Drafting Timers: ${totalTimerHours.toFixed(2)} hrs"`]
+      : [...totalsBase, rate.toFixed(2), sumPay.toFixed(2), `"Total Shifts: ${staffShifts.length} | Project/Drafting Timers: ${totalTimerHours.toFixed(2)} hrs"`]
   );
+
+  // Project / Dev Timers Breakdown Section (time-only — no dollar columns ever)
+  const timerSectionLines: string[] = [];
+  if (timerSessions.length > 0) {
+    timerSectionLines.push('');
+    timerSectionLines.push('# PROJECT & ITEM TIMERS IN SELECTED PERIOD');
+    timerSectionLines.push('Date,Item / Job,Project / Customer,Type,Start Time,End Time,Duration (Hours),Duration (Readable),Task Notes');
+    timerSessions.forEach(t => {
+      const hrs = (t.durationSeconds / 3600).toFixed(2);
+      const readable = formatMinutesToReadable(t.durationSeconds / 60);
+      timerSectionLines.push([
+        `"${t.date}"`,
+        `"${t.itemTitle.replace(/"/g, '""')}"`,
+        `"${(t.itemSublabel || '').replace(/"/g, '""')}"`,
+        `"${t.source === 'dev_project' ? 'Dev Project' : 'CAD Job'}"`,
+        `"${formatTimeOnly(t.startTime)}"`,
+        `"${t.isLive ? 'IN PROGRESS' : formatTimeOnly(t.endTime)}"`,
+        hrs,
+        `"${readable}"`,
+        `"${(t.taskDescription || '').replace(/"/g, '""')}"`
+      ].join(','));
+    });
+  }
+
+  // Daily Active Timers + Total Worked Breakdown (especially for Greg Hyatt)
+  if (isStaffGregHyatt(staff)) {
+    const daily = getEmployeeDailyActivityInRange(
+      staff,
+      allShifts,
+      jobs,
+      options?.devEntries || [],
+      options?.devCards || [],
+      startDate,
+      endDate
+    );
+    if (daily.length > 0) {
+      timerSectionLines.push('');
+      timerSectionLines.push('# DAILY SUMMARY - ACTIVE TIMERS & TOTAL TIME WORKED');
+      timerSectionLines.push('Date,Total Time Worked (Hours),Total Timer Time (Hours),Active Timer Items Breakdown');
+      daily.forEach(day => {
+        const itemsSummary = day.items.length > 0
+          ? day.items.map(it => `${it.itemTitle}: ${(it.totalSeconds / 3600).toFixed(2)}h (${formatMinutesToReadable(it.totalSeconds / 60)})`).join(' | ')
+          : 'No project timers';
+        timerSectionLines.push([
+          `"${day.date}"`,
+          (day.totalShiftWorkSeconds / 3600).toFixed(2),
+          (day.totalTimerSeconds / 3600).toFixed(2),
+          `"${itemsSummary.replace(/"/g, '""')}"`
+        ].join(','));
+      });
+    }
+  }
+
+  const effectiveRangeLabel =
+    periodLabel ||
+    (startDate || endDate ? formatDateRangeLabel(startDate || '', endDate || '') : 'All History');
 
   const metaLines = [
     `# MY PLAN STORE OS - EMPLOYEE TIME CARD REPORT`,
     `# Employee: ${staff.name} (${staff.title})`,
-    `# Period: ${periodLabel || (weekStart ? getWeekDateRangeLabel(weekStart) : 'All History')}`,
+    `# Period: ${effectiveRangeLabel}`,
+    `# Total Shift Hours: ${sumWorkHours.toFixed(2)} hrs | Project/Drafting Timer Hours: ${totalTimerHours.toFixed(2)} hrs`,
     `# Export Date: ${new Date().toLocaleString()}`
   ];
   if (!excludeFinancials) {
@@ -574,7 +1190,8 @@ export function exportSingleEmployeeTimeCardCSV(
     ...metaLines,
     '',
     headers.join(','),
-    ...rows.map(r => r.join(','))
+    ...rows.map(r => r.join(',')),
+    ...timerSectionLines
   ].join('\n');
 
   downloadCSV(csvContent, `MPS_TimeCard_${staff.name.replace(/\s+/g, '_')}_${getLocalDateString(new Date())}.csv`);
@@ -589,8 +1206,19 @@ export function exportTeamTimeCardsSummaryCSV(
   jobs: Job[],
   dateRangeLabel: string = 'Current Pay Period',
   weekStart?: Date,
-  weekEnd?: Date
+  weekEnd?: Date,
+  options?: {
+    startDate?: string;
+    endDate?: string;
+    devEntries?: GregDevTimeEntry[];
+    devCards?: GregDevProjectCard[];
+    regularHourThreshold?: number;
+  }
 ) {
+  const startDate = options?.startDate || (weekStart ? getLocalDateString(weekStart) : undefined);
+  const endDate = options?.endDate || (weekEnd ? getLocalDateString(weekEnd) : undefined);
+  const regularThreshold = options?.regularHourThreshold ?? 80;
+
   const headers = [
     'Employee ID',
     'Employee Name',
@@ -601,9 +1229,9 @@ export function exportTeamTimeCardsSummaryCSV(
     'Total Shifts',
     'Total Break (Hours)',
     'Total Shift (Hours)',
-    'Regular Hours (<=40)',
-    'Overtime Hours (>40)',
-    'Project Hours Logged',
+    `Regular Hours (<=${regularThreshold})`,
+    `Overtime Hours (>${regularThreshold})`,
+    'Drafting / Project Hours Logged',
     'Estimated Gross Pay ($)'
   ];
 
@@ -614,29 +1242,17 @@ export function exportTeamTimeCardsSummaryCSV(
   let grandTotalShiftsCount = 0;
 
   const rows = staffList.map(staff => {
-    // Jason is salaried exempt
-    const isJason = staff.name.toLowerCase().includes('jason');
-    const summary = weekStart
-      ? getEmployeeWeeklySummary(staff, allShifts, jobs, Date.now(), weekStart)
-      : getEmployeeAllTimeSummary(staff, allShifts, jobs, Date.now());
-
-    if (isJason) {
-      return [
-        `"${staff.id}"`,
-        `"${staff.name}"`,
-        `"${staff.title}"`,
-        `"${staff.department || 'Management'}"`,
-        `"Salaried (Exempt)"`,
-        `"${staff.hourlyRate || 120}.00"`,
-        0,
-        '0.00',
-        '40.00 (Salaried)',
-        '40.00',
-        '0.00',
-        summary.totalProjectHours.toFixed(2),
-        ((staff.hourlyRate || 120) * 40).toFixed(2)
-      ];
-    }
+    const summary = getEmployeeRangeSummary(
+      staff,
+      allShifts,
+      jobs,
+      options?.devEntries || [],
+      options?.devCards || [],
+      startDate,
+      endDate,
+      Date.now(),
+      regularThreshold
+    );
 
     grandTotalHours += summary.totalShiftHours;
     grandTotalBreakHours += summary.totalBreakHours;

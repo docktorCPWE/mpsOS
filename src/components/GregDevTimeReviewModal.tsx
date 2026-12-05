@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   X, 
   Calendar, 
@@ -10,7 +10,6 @@ import {
   Download, 
   Plus, 
   Trash2, 
-  Edit3, 
   Code2, 
   Video, 
   Volume2, 
@@ -18,36 +17,70 @@ import {
   Cpu, 
   DollarSign, 
   Layers,
-  Sparkles,
-  CheckCircle2
+  ArrowUpDown,
+  Briefcase
 } from 'lucide-react';
-import { GregDevTimeEntry, StaffUser } from '../types';
+import { GregDevTimeEntry, GregDevProjectCard, Job, StaffUser, TimeCardShift } from '../types';
 import { 
   PRESET_DEV_PROJECT_TYPES, 
   filterGregDevEntries, 
   exportGregDevTimeEntriesCSV,
   saveStoredGregDevEntries 
 } from '../utils/gregDevTimeService';
-import { formatMinutesToReadable, getLocalDateString } from '../utils/timeCardExport';
+import { 
+  formatMinutesToReadable, 
+  formatDateOnly,
+  formatDateRangeLabel,
+  formatTimeOnly,
+  getBiweeklyPayPeriod,
+  getEmployeeDailyActivityInRange,
+  getLocalDateString,
+  getRecentBiweeklyPayPeriods,
+  isDateInRange
+} from '../utils/timeCardExport';
 
 interface GregDevTimeReviewModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentStaff: StaffUser;
   devEntries: GregDevTimeEntry[];
+  devCards?: GregDevProjectCard[];
+  timeCards?: TimeCardShift[];
+  jobs?: Job[];
   onUpdateDevEntries: (entries: GregDevTimeEntry[]) => void;
 }
+
+type ReviewPeriodMode = 'pay_period' | 'custom' | 'daily' | 'weekly' | 'monthly';
+type DailySortOption = 'date_desc' | 'date_asc' | 'worked_desc' | 'timers_desc';
+type SessionSortOption = 'date_desc' | 'date_asc' | 'duration_desc' | 'duration_asc' | 'project_asc';
 
 export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
   isOpen,
   onClose,
   currentStaff,
   devEntries,
+  devCards = [],
+  timeCards = [],
+  jobs = [],
   onUpdateDevEntries
 }) => {
-  const [periodFilter, setPeriodFilter] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [periodFilter, setPeriodFilter] = useState<ReviewPeriodMode>('pay_period');
+  const [payPeriodOffset, setPayPeriodOffset] = useState<number>(0);
   const [anchorDate, setAnchorDate] = useState<Date>(new Date());
+  const [customStartDate, setCustomStartDate] = useState<string>(() => getBiweeklyPayPeriod(new Date(), 0).startDate);
+  const [customEndDate, setCustomEndDate] = useState<string>(() => getBiweeklyPayPeriod(new Date(), 0).endDate);
   const [projectTypeFilter, setProjectTypeFilter] = useState<string>('all');
+  const [dailySort, setDailySort] = useState<DailySortOption>('date_desc');
+  const [sessionSort, setSessionSort] = useState<SessionSortOption>('date_desc');
+  const [nowMs, setNowMs] = useState<number>(Date.now());
+
+  // Live 1-second tick while modal is open so active shifts and running timers update live
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isOpen]);
   
   // Manual Entry Form state
   const [showManualForm, setShowManualForm] = useState(false);
@@ -56,12 +89,114 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
   const [manualHours, setManualHours] = useState<string>('1.5');
   const [manualNotes, setManualNotes] = useState<string>('');
 
-  // Filter entries based on period and project type
-  const { filtered: filteredEntries, range } = filterGregDevEntries(
-    devEntries,
-    periodFilter,
-    anchorDate,
-    projectTypeFilter
+  const recentPayPeriods = useMemo(() => getRecentBiweeklyPayPeriods(10, 0), []);
+  const activePayPeriod = useMemo(() => getBiweeklyPayPeriod(new Date(nowMs), payPeriodOffset), [nowMs, payPeriodOffset]);
+
+  // Compute effective [startDateStr, endDateStr] and range label
+  const { startDateStr, endDateStr, rangeLabel } = useMemo(() => {
+    if (periodFilter === 'pay_period') {
+      return {
+        startDateStr: activePayPeriod.startDate,
+        endDateStr: activePayPeriod.endDate,
+        rangeLabel: `Pay Period: ${activePayPeriod.label}`
+      };
+    }
+    if (periodFilter === 'custom') {
+      const s = customStartDate && customEndDate && customStartDate > customEndDate ? customEndDate : customStartDate;
+      const e = customStartDate && customEndDate && customStartDate > customEndDate ? customStartDate : customEndDate;
+      return {
+        startDateStr: s || undefined,
+        endDateStr: e || undefined,
+        rangeLabel: formatDateRangeLabel(s, e)
+      };
+    }
+    const { range } = filterGregDevEntries(devEntries, periodFilter, anchorDate, projectTypeFilter);
+    return {
+      startDateStr: getLocalDateString(range.start),
+      endDateStr: getLocalDateString(range.end),
+      rangeLabel: range.label
+    };
+  }, [periodFilter, activePayPeriod, customStartDate, customEndDate, devEntries, anchorDate, projectTypeFilter]);
+
+  // Filter & sort dev entries based on period and project type
+  const filteredEntries = useMemo(() => {
+    let base: GregDevTimeEntry[];
+    if (periodFilter === 'pay_period' || periodFilter === 'custom') {
+      base = devEntries.filter(entry => {
+        const entryDate = entry.date ? entry.date.slice(0, 10) : getLocalDateString(new Date(entry.startTime));
+        if (!isDateInRange(entryDate, startDateStr, endDateStr)) return false;
+        if (projectTypeFilter !== 'all' && entry.projectType.toLowerCase() !== projectTypeFilter.toLowerCase()) {
+          return false;
+        }
+        return true;
+      });
+    } else {
+      base = filterGregDevEntries(devEntries, periodFilter, anchorDate, projectTypeFilter).filtered;
+    }
+
+    const sorted = [...base];
+    sorted.sort((a, b) => {
+      if (sessionSort === 'date_asc') {
+        return new Date(a.startTime || a.date).getTime() - new Date(b.startTime || b.date).getTime();
+      }
+      if (sessionSort === 'duration_desc') {
+        return (b.durationSeconds || 0) - (a.durationSeconds || 0);
+      }
+      if (sessionSort === 'duration_asc') {
+        return (a.durationSeconds || 0) - (b.durationSeconds || 0);
+      }
+      if (sessionSort === 'project_asc') {
+        return (a.projectType || '').localeCompare(b.projectType || '');
+      }
+      return new Date(b.startTime || b.date).getTime() - new Date(a.startTime || a.date).getTime();
+    });
+    return sorted;
+  }, [devEntries, periodFilter, startDateStr, endDateStr, anchorDate, projectTypeFilter, sessionSort]);
+
+  // Daily breakdown: active timer items (dev projects + CAD jobs), total per timer item, and total shift time worked per day
+  const dailyActivity = useMemo(() => {
+    const raw = getEmployeeDailyActivityInRange(
+      currentStaff,
+      timeCards,
+      jobs,
+      devEntries,
+      devCards,
+      startDateStr,
+      endDateStr,
+      nowMs
+    );
+    const filtered = projectTypeFilter === 'all'
+      ? raw
+      : raw
+          .map(day => {
+            const matchingItems = day.items.filter(
+              item => (item.projectType || item.itemTitle).toLowerCase() === projectTypeFilter.toLowerCase()
+            );
+            const matchingSessions = day.sessions.filter(
+              s => (s.projectType || s.itemTitle).toLowerCase() === projectTypeFilter.toLowerCase()
+            );
+            return {
+              ...day,
+              items: matchingItems,
+              sessions: matchingSessions,
+              totalTimerSeconds: matchingSessions.reduce((sum, s) => sum + s.durationSeconds, 0)
+            };
+          })
+          .filter(day => day.items.length > 0 || day.shifts.length > 0);
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (dailySort === 'date_asc') return a.date.localeCompare(b.date);
+      if (dailySort === 'worked_desc') return b.totalShiftWorkSeconds - a.totalShiftWorkSeconds;
+      if (dailySort === 'timers_desc') return b.totalTimerSeconds - a.totalTimerSeconds;
+      return b.date.localeCompare(a.date);
+    });
+    return sorted;
+  }, [currentStaff, timeCards, jobs, devEntries, devCards, startDateStr, endDateStr, nowMs, projectTypeFilter, dailySort]);
+
+  const totalWorkedShiftSeconds = useMemo(
+    () => dailyActivity.reduce((sum, d) => sum + d.totalShiftWorkSeconds, 0),
+    [dailyActivity]
   );
 
   // Totals calculations
@@ -88,6 +223,10 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
 
   // Navigate Period (Prev / Next)
   const handlePrev = () => {
+    if (periodFilter === 'pay_period') {
+      setPayPeriodOffset(prev => prev - 1);
+      return;
+    }
     const nextDate = new Date(anchorDate);
     if (periodFilter === 'daily') {
       nextDate.setDate(nextDate.getDate() - 1);
@@ -100,6 +239,10 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
   };
 
   const handleNext = () => {
+    if (periodFilter === 'pay_period') {
+      setPayPeriodOffset(prev => Math.min(0, prev + 1));
+      return;
+    }
     const nextDate = new Date(anchorDate);
     if (periodFilter === 'daily') {
       nextDate.setDate(nextDate.getDate() + 1);
@@ -111,8 +254,16 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
     setAnchorDate(nextDate);
   };
 
-  const handleToday = () => {
-    setAnchorDate(new Date());
+  const handleResetCurrent = () => {
+    if (periodFilter === 'pay_period') {
+      setPayPeriodOffset(0);
+    } else if (periodFilter === 'custom') {
+      const current = getBiweeklyPayPeriod(new Date(), 0);
+      setCustomStartDate(current.startDate);
+      setCustomEndDate(current.endDate);
+    } else {
+      setAnchorDate(new Date());
+    }
   };
 
   // Delete an entry
@@ -203,14 +354,14 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-lg font-bold tracking-tight">
-                  Greg Hyatt • Dev Project Time Review & Export
+                  Greg Hyatt • Dev Project Time &amp; Daily Activity Review
                 </h2>
                 <span className="text-[11px] bg-slate-800 text-indigo-300 font-semibold px-2.5 py-0.5 rounded-full border border-slate-700">
-                  Daily • Weekly • Monthly
+                  2-Week Pay Period • Custom Range • Daily Timers
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Review and audit logged engineering hours for MPS OS, BigX Media, Sound Extraction, FB Media, and Other Dev
+                Review daily active timer items, per-timer totals, total shift time worked, and export CSV reports
               </p>
             </div>
           </div>
@@ -218,12 +369,12 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
           <div className="flex items-center gap-2 self-end sm:self-auto">
             {/* Export CSV Action Button */}
             <button
-              onClick={() => exportGregDevTimeEntriesCSV(filteredEntries, periodFilter, range.label, projectTypeFilter)}
+              onClick={() => exportGregDevTimeEntriesCSV(filteredEntries, periodFilter, rangeLabel, projectTypeFilter)}
               className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer hover:scale-[1.02]"
-              title={`Export filtered ${periodFilter} time entries to CSV`}
+              title={`Export filtered ${rangeLabel} time entries to CSV`}
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Export {periodFilter.toUpperCase()} CSV</span>
+              <span>Export CSV</span>
             </button>
 
             <button
@@ -236,98 +387,181 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
           </div>
         </div>
 
-        {/* Filter Navigation Bar: Daily / Weekly / Monthly & Project Filter */}
-        <div className="bg-slate-100 border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          
-          {/* Period Segmented Toggle */}
-          <div className="flex items-center gap-1 bg-slate-200/80 p-1 rounded-xl">
-            <button
-              onClick={() => setPeriodFilter('daily')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                periodFilter === 'daily'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Daily
-            </button>
-            <button
-              onClick={() => setPeriodFilter('weekly')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                periodFilter === 'weekly'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Weekly
-            </button>
-            <button
-              onClick={() => setPeriodFilter('monthly')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                periodFilter === 'monthly'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Monthly
-            </button>
-          </div>
-
-          {/* Date Navigator */}
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handlePrev}
-              className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
-              title="Previous period"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-
-            <span className="text-xs font-bold text-slate-800 px-2 py-1 bg-white border border-slate-300 rounded-lg min-w-40 text-center font-mono">
-              {range.label}
-            </span>
-
-            <button
-              onClick={handleNext}
-              className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
-              title="Next period"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-
-            <button
-              onClick={handleToday}
-              className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
-            >
-              Today
-            </button>
-          </div>
-
-          {/* Project Type Filter & Add Manual Button */}
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <Filter className="w-3.5 h-3.5 text-slate-500" />
-              <select
-                value={projectTypeFilter}
-                onChange={(e) => setProjectTypeFilter(e.target.value)}
-                className="bg-white border border-slate-300 text-slate-800 text-xs rounded-lg px-2.5 py-1.5 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-              >
-                <option value="all">All Dev Projects</option>
-                {PRESET_DEV_PROJECT_TYPES.map(p => (
-                  <option key={p.type} value={p.type}>{p.type}</option>
-                ))}
-              </select>
+        {/* Filter Navigation Bar: Pay Period / Custom / Daily / Weekly / Monthly & Project Filter */}
+        <div className="bg-slate-100 border-b border-slate-200 px-4 sm:px-6 py-3 space-y-2.5 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Period Segmented Toggle */}
+            <div className="flex flex-wrap items-center gap-1 bg-slate-200/80 p-1 rounded-xl">
+              {(
+                [
+                  { key: 'pay_period', label: '2-Week Pay Period' },
+                  { key: 'custom', label: 'Custom Dates' },
+                  { key: 'daily', label: 'Daily' },
+                  { key: 'weekly', label: 'Weekly' },
+                  { key: 'monthly', label: 'Monthly' }
+                ] as { key: ReviewPeriodMode; label: string }[]
+              ).map(tab => (
+                <button
+                  key={tab.key}
+                  onClick={() => setPeriodFilter(tab.key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    periodFilter === tab.key
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
-            <button
-              onClick={() => setShowManualForm(!showManualForm)}
-              className="flex items-center gap-1 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold cursor-pointer transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Log Manual</span>
-            </button>
+            {/* Project Type Filter & Add Manual Button */}
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <Filter className="w-3.5 h-3.5 text-slate-500" />
+                <select
+                  value={projectTypeFilter}
+                  onChange={(e) => setProjectTypeFilter(e.target.value)}
+                  className="bg-white border border-slate-300 text-slate-800 text-xs rounded-lg px-2.5 py-1.5 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                >
+                  <option value="all">All Dev Projects</option>
+                  {PRESET_DEV_PROJECT_TYPES.map(p => (
+                    <option key={p.type} value={p.type}>{p.type}</option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                onClick={() => setShowManualForm(!showManualForm)}
+                className="flex items-center gap-1 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold cursor-pointer transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Log Manual</span>
+              </button>
+            </div>
           </div>
 
+          {/* Date Range Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80">
+            {periodFilter === 'custom' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">Date Range:</span>
+                <label className="flex items-center gap-1.5 text-xs text-slate-700">
+                  <span className="text-[11px] font-semibold text-slate-500">Start</span>
+                  <input
+                    type="date"
+                    value={customStartDate}
+                    onChange={(e) => setCustomStartDate(e.target.value)}
+                    className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </label>
+                <span className="text-slate-400 text-xs">to</span>
+                <label className="flex items-center gap-1.5 text-xs text-slate-700">
+                  <span className="text-[11px] font-semibold text-slate-500">End</span>
+                  <input
+                    type="date"
+                    value={customEndDate}
+                    onChange={(e) => setCustomEndDate(e.target.value)}
+                    className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={handleResetCurrent}
+                  className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Current Pay Period
+                </button>
+              </div>
+            ) : periodFilter === 'pay_period' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handlePrev}
+                  className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
+                  title="Previous 2-week pay period"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+
+                <select
+                  value={payPeriodOffset}
+                  onChange={(e) => setPayPeriodOffset(Number(e.target.value))}
+                  className="bg-white border border-slate-300 text-slate-800 text-xs font-bold font-mono rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                >
+                  {recentPayPeriods.map(p => (
+                    <option key={p.id} value={p.offsetFromCurrent}>
+                      {p.label}{p.offsetFromCurrent === 0 ? ' (Current Pay Period)' : p.offsetFromCurrent === -1 ? ' (Last Pay Period)' : ''}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  onClick={handleNext}
+                  disabled={payPeriodOffset >= 0}
+                  className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-40 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
+                  title="Next 2-week pay period"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPayPeriodOffset(-1)}
+                  className={`px-2.5 py-1 border rounded-lg text-xs font-semibold cursor-pointer ${
+                    payPeriodOffset === -1
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white border-slate-300 hover:bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  Last Pay Period
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPayPeriodOffset(0)}
+                  className={`px-2.5 py-1 border rounded-lg text-xs font-semibold cursor-pointer ${
+                    payPeriodOffset === 0
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white border-slate-300 hover:bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  Current Pay Period
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handlePrev}
+                  className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
+                  title="Previous period"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+
+                <span className="text-xs font-bold text-slate-800 px-2.5 py-1 bg-white border border-slate-300 rounded-lg min-w-44 text-center font-mono">
+                  {rangeLabel}
+                </span>
+
+                <button
+                  onClick={handleNext}
+                  className="p-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs transition-colors cursor-pointer"
+                  title="Next period"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+
+                <button
+                  onClick={handleResetCurrent}
+                  className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Today
+                </button>
+              </div>
+            )}
+
+            <span className="text-[11px] font-mono text-slate-500">
+              Showing: <strong className="text-slate-800">{rangeLabel}</strong>
+            </span>
+          </div>
         </div>
 
         {/* Modal Scrollable Body */}
@@ -469,16 +703,128 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
 
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 shadow-xs">
               <div className="flex items-center justify-between text-slate-500 text-xs">
-                <span className="font-semibold uppercase text-[10px] tracking-wider">Top Project Focus</span>
-                <Code2 className="w-4 h-4 text-purple-600" />
+                <span className="font-semibold uppercase text-[10px] tracking-wider">Shift Time Worked</span>
+                <Briefcase className="w-4 h-4 text-purple-600" />
               </div>
-              <p className="text-sm font-bold text-slate-900 mt-1 truncate">
-                {projectBreakdown[0]?.type || 'None'}
+              <p className="text-2xl font-bold font-mono text-slate-900 mt-1">
+                {(totalWorkedShiftSeconds / 3600).toFixed(1)} <span className="text-xs font-normal text-slate-500">hrs</span>
               </p>
               <span className="text-[10px] text-slate-500 font-mono">
-                {projectBreakdown[0] ? `${projectBreakdown[0].hours.toFixed(1)}h (${Math.round(projectBreakdown[0].percentage)}%)` : '--'}
+                {formatMinutesToReadable(totalWorkedShiftSeconds / 60)} across {dailyActivity.length} active day{dailyActivity.length === 1 ? '' : 's'}
               </span>
             </div>
+          </div>
+
+          {/* Daily Active Timer Items & Total Time Worked Breakdown */}
+          <div className="border border-indigo-200 rounded-2xl overflow-hidden shadow-xs bg-white">
+            <div className="bg-indigo-50/80 border-b border-indigo-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-indigo-950 uppercase tracking-wider flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Daily Active Timers &amp; Total Time Worked ({dailyActivity.length} Days)</span>
+                </h3>
+                <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                  Shows every item with an active timer on each day, the total for each timer item, and total shift time worked that day
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <ArrowUpDown className="w-3.5 h-3.5 text-indigo-600" />
+                <select
+                  value={dailySort}
+                  onChange={(e) => setDailySort(e.target.value as DailySortOption)}
+                  className="bg-white border border-indigo-200 text-slate-800 text-xs font-semibold rounded-lg px-2 py-1 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="date_desc">Newest Day First</option>
+                  <option value="date_asc">Oldest Day First</option>
+                  <option value="worked_desc">Most Shift Time Worked</option>
+                  <option value="timers_desc">Most Active Timer Time</option>
+                </select>
+              </div>
+            </div>
+
+            {dailyActivity.length === 0 ? (
+              <div className="py-8 px-4 text-center text-xs text-slate-500">
+                No shifts or active timers recorded during {rangeLabel}.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {dailyActivity.map(day => (
+                  <div key={day.date} className="p-3.5 sm:p-4 hover:bg-slate-50/70 transition-colors">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          {formatDateOnly(day.date)}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                          {day.date}
+                        </span>
+                        {(day.hasActiveShift || day.hasLiveTimer) && (
+                          <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            Live Now
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <div className="bg-slate-900 text-white px-2.5 py-1 rounded-lg font-mono">
+                          <span className="text-slate-400 text-[10px] mr-1.5 font-sans uppercase">Total Worked:</span>
+                          <strong>{formatMinutesToReadable(day.totalShiftWorkSeconds / 60)}</strong>
+                          <span className="text-slate-400 text-[10px] ml-1">({(day.totalShiftWorkSeconds / 3600).toFixed(2)}h)</span>
+                        </div>
+                        <div className="bg-indigo-50 text-indigo-900 border border-indigo-200 px-2.5 py-1 rounded-lg font-mono">
+                          <span className="text-indigo-600 text-[10px] mr-1.5 font-sans uppercase">Timers Total:</span>
+                          <strong>{formatMinutesToReadable(day.totalTimerSeconds / 60)}</strong>
+                          <span className="text-indigo-500 text-[10px] ml-1">({(day.totalTimerSeconds / 3600).toFixed(2)}h)</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {day.items.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 italic">
+                        Clocked shift logged ({day.shifts.map(s => `${formatTimeOnly(s.clockInTime)}–${s.clockOutTime ? formatTimeOnly(s.clockOutTime) : 'Active'}`).join(', ')}), no project timers recorded on this day.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {day.items.map(item => (
+                          <div
+                            key={item.itemKey}
+                            className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                {item.source === 'dev_project' ? (
+                                  getProjectIcon(item.itemTitle)
+                                ) : (
+                                  <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                )}
+                                <span className="text-xs font-bold text-slate-900 truncate">
+                                  {item.itemTitle}
+                                </span>
+                                {item.hasLiveTimer && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                                {item.itemSublabel ? `${item.itemSublabel} • ` : ''}
+                                {item.sessionCount} timer{item.sessionCount === 1 ? '' : 's'}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 font-mono">
+                              <div className="text-xs font-bold text-indigo-700">
+                                {formatMinutesToReadable(item.totalSeconds / 60)}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                {(item.totalSeconds / 3600).toFixed(2)}h
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Visual Distribution Breakdown Bar */}
@@ -486,7 +832,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  Project Type Distribution ({range.label})
+                  Project Type Distribution ({rangeLabel})
                 </span>
                 <span className="text-xs text-slate-500 font-mono">{totalHours.toFixed(1)} total hours</span>
               </div>
@@ -532,14 +878,27 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
 
           {/* Time Entries Table */}
           <div className="border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
-            <div className="bg-slate-100 border-b border-slate-200 px-4 py-2.5 flex items-center justify-between">
+            <div className="bg-slate-100 border-b border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
                 <span>Detailed Dev Session Log ({filteredEntries.length})</span>
-                <span className="text-slate-500 font-normal">for {range.label}</span>
+                <span className="text-slate-500 font-normal">for {rangeLabel}</span>
               </h3>
-              <span className="text-xs text-slate-500 font-mono font-bold">
-                Rate: ${currentStaff.hourlyRate || 150}.00/hr
-              </span>
+              <div className="flex items-center gap-3">
+                <select
+                  value={sessionSort}
+                  onChange={(e) => setSessionSort(e.target.value as SessionSortOption)}
+                  className="bg-white border border-slate-300 text-slate-700 text-[11px] font-semibold rounded-lg px-2 py-1 cursor-pointer"
+                >
+                  <option value="date_desc">Newest First</option>
+                  <option value="date_asc">Oldest First</option>
+                  <option value="duration_desc">Longest Duration</option>
+                  <option value="duration_asc">Shortest Duration</option>
+                  <option value="project_asc">Project A–Z</option>
+                </select>
+                <span className="text-xs text-slate-500 font-mono font-bold">
+                  Rate: ${currentStaff.hourlyRate || 150}.00/hr
+                </span>
+              </div>
             </div>
 
             {filteredEntries.length === 0 ? (
@@ -547,7 +906,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
                 <Clock className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                 <p className="text-sm font-bold text-slate-700">No Dev Time Entries Found</p>
                 <p className="text-xs text-slate-500 mt-1 mb-4">
-                  No sessions were logged for the selected period ({range.label}).
+                  No sessions were logged for the selected period ({rangeLabel}).
                 </p>
                 <button
                   onClick={() => setShowManualForm(true)}
@@ -637,11 +996,11 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
 
           <div className="flex items-center gap-2">
             <button
-              onClick={() => exportGregDevTimeEntriesCSV(filteredEntries, periodFilter, range.label, projectTypeFilter)}
+              onClick={() => exportGregDevTimeEntriesCSV(filteredEntries, periodFilter, rangeLabel, projectTypeFilter)}
               className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-sm transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export {periodFilter.toUpperCase()} CSV</span>
+              <span>Export CSV</span>
             </button>
             <button
               onClick={onClose}

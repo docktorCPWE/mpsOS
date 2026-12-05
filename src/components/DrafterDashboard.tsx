@@ -177,7 +177,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
     isAllCardsAuthorized || 
     canViewTeamProfiles(currentStaff) ||
     canViewTeamProfiles(authenticatedStaff) ||
-    currentStaff?.canAccessFinancials || 
+    canUserViewFinancials(currentStaff) || 
     currentStaff?.name.toLowerCase().includes('drew') ||
     currentStaff?.name.toLowerCase().includes('jason') ||
     currentStaff?.name.toLowerCase().includes('kyle') ||

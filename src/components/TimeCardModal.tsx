@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   X, 
   Calendar, 
@@ -6,37 +6,45 @@ import {
   FileSpreadsheet, 
   Coffee, 
   User, 
-  CheckCircle2, 
-  AlertCircle, 
-  ChevronRight, 
-  TrendingUp, 
+  ChevronLeft,
+  ChevronRight,
   DollarSign, 
   Layers, 
   Users, 
   ShieldCheck,
   Search,
-  Filter,
-  Plus,
   Briefcase,
   Edit2,
   Trash2,
   Save,
-  StickyNote
+  StickyNote,
+  ArrowUpDown,
+  Code2,
+  CalendarRange,
+  ChevronDown,
+  ChevronUp,
+  Activity
 } from 'lucide-react';
-import { StaffUser, TimeCardShift, Job } from '../types';
+import { StaffUser, TimeCardShift, Job, GregDevTimeEntry, GregDevProjectCard } from '../types';
 import { isStaffExemptFromClock, canViewTeamProfiles, isFinancialRestrictedStaff } from '../data/mockData';
 import { 
   formatTimeOnly, 
   formatDateOnly, 
+  formatShortMonthDay,
+  formatDateRangeLabel,
   formatMinutesToReadable,
   calculateShiftWorkSeconds,
   calculateShiftBreakSeconds,
-  getEmployeeWeeklySummary,
-  getEmployeeAllTimeSummary,
-  getWeekDateRangeLabel,
+  getBiweeklyPayPeriod,
+  getRecentBiweeklyPayPeriods,
+  getStartOfWeek,
+  getEndOfWeek,
+  getLocalDateString,
+  getEmployeeRangeSummary,
   exportSingleEmployeeTimeCardCSV,
   exportTeamTimeCardsSummaryCSV,
-  isShiftForStaff
+  isShiftForStaff,
+  isStaffGregHyatt
 } from '../utils/timeCardExport';
 
 interface TimeCardModalProps {
@@ -46,10 +54,18 @@ interface TimeCardModalProps {
   staffList: StaffUser[];
   timeCards: TimeCardShift[];
   jobs: Job[];
+  devEntries?: GregDevTimeEntry[];
+  devCards?: GregDevProjectCard[];
   initialSelectedStaffId?: string;
   onAddManualShift?: (shift: TimeCardShift) => void;
   onUpdateTimeCards?: (shifts: TimeCardShift[]) => void;
 }
+
+type DateScopeMode = 'pay_period' | 'this_week' | 'custom' | 'all_time';
+type ShiftSortOrder = 'date_desc' | 'date_asc' | 'hours_desc' | 'hours_asc';
+type TimerSortOrder = 'date_desc' | 'date_asc' | 'duration_desc' | 'duration_asc' | 'project_asc';
+type TimerViewMode = 'by_project' | 'by_day' | 'all_sessions';
+type GregDailySortOrder = 'date_desc' | 'date_asc' | 'worked_desc' | 'timers_desc';
 
 export const TimeCardModal: React.FC<TimeCardModalProps> = ({
   isOpen,
@@ -58,31 +74,70 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
   staffList,
   timeCards,
   jobs,
+  devEntries = [],
+  devCards = [],
   initialSelectedStaffId,
-  onAddManualShift,
   onUpdateTimeCards
 }) => {
   const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
   const isJason = isStaffExemptFromClock(currentStaff);
-  const isManagerOrAdmin = !isFinRestricted && (isJason || canViewTeamProfiles(currentStaff) || currentStaff.role === 'admin' || currentStaff.canAccessFinancials || currentStaff.canManageStaff);
+  const isManagerOrAdmin =
+    !isFinRestricted &&
+    (isJason ||
+      canViewTeamProfiles(currentStaff) ||
+      currentStaff.role === 'admin' ||
+      currentStaff.canAccessFinancials ||
+      currentStaff.canManageStaff);
 
-  // View tab: 'single_employee' or 'team_matrix' (for managers/Jason)
+  // Live ticker while modal is open so active shifts & running timers stay up to date
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isOpen]);
+
+  // View tab: 'single_employee' or 'team_matrix' (managers/admins only; locked to single_employee for James & Aaron)
   const [activeTab, setActiveTab] = useState<'single_employee' | 'team_matrix'>(
     !isFinRestricted && isJason ? 'team_matrix' : 'single_employee'
   );
 
   // Selected employee for detailed single view
   const [selectedStaffId, setSelectedStaffId] = useState<string>(() => {
+    if (isFinRestricted) return currentStaff.id;
     if (initialSelectedStaffId) return initialSelectedStaffId;
-    if (isJason) {
-      const firstNonJason = staffList.find(s => !isStaffExemptFromClock(s));
-      return firstNonJason ? firstNonJason.id : staffList[0]?.id || currentStaff.id;
-    }
     return currentStaff.id;
   });
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [metricScope, setMetricScope] = useState<'this_week' | 'all_shifts'>('this_week');
+  useEffect(() => {
+    if (!isOpen) return;
+    if (isFinRestricted) {
+      setSelectedStaffId(currentStaff.id);
+      setActiveTab('single_employee');
+    } else if (initialSelectedStaffId) {
+      setSelectedStaffId(initialSelectedStaffId);
+    }
+  }, [isOpen, initialSelectedStaffId, isFinRestricted, currentStaff.id]);
+
+  // Pay Period & Custom Date Range state
+  const currentPayPeriod = useMemo(() => getBiweeklyPayPeriod(new Date(), 0), []);
+  const previousPayPeriod = useMemo(() => getBiweeklyPayPeriod(new Date(), -1), []);
+  const recentPayPeriods = useMemo(() => getRecentBiweeklyPayPeriods(10, 0), []);
+
+  const [scopeMode, setScopeMode] = useState<DateScopeMode>('pay_period');
+  const [payPeriodOffset, setPayPeriodOffset] = useState<number>(0);
+  const [customStartDate, setCustomStartDate] = useState<string>(() => currentPayPeriod.startDate);
+  const [customEndDate, setCustomEndDate] = useState<string>(() => currentPayPeriod.endDate);
+
+  // Sorting & Filtering states
+  const [shiftSort, setShiftSort] = useState<ShiftSortOrder>('date_desc');
+  const [timerViewMode, setTimerViewMode] = useState<TimerViewMode>('by_project');
+  const [timerSort, setTimerSort] = useState<TimerSortOrder>('date_desc');
+  const [timerSearch, setTimerSearch] = useState<string>('');
+  const [gregDailySort, setGregDailySort] = useState<GregDailySortOrder>('date_desc');
+  const [expandedGregDays, setExpandedGregDays] = useState<Record<string, boolean>>({});
+  const [teamSort, setTeamSort] = useState<'name_asc' | 'shift_desc' | 'project_desc'>('shift_desc');
 
   // Shift Editing State
   const [editingShift, setEditingShift] = useState<TimeCardShift | null>(null);
@@ -96,35 +151,247 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
   const [editNotes, setEditNotes] = useState('');
   const [editStatus, setEditStatus] = useState<'clocked_in' | 'clocked_out'>('clocked_out');
 
-  if (!isOpen) return null;
+  // Compute effective [startDate, endDate] and display metadata from selected scope
+  const activeRange = useMemo(() => {
+    if (scopeMode === 'pay_period') {
+      const pp = getBiweeklyPayPeriod(new Date(), payPeriodOffset);
+      return {
+        startDate: pp.startDate,
+        endDate: pp.endDate,
+        label: pp.label,
+        badge: pp.offsetFromCurrent === 0
+          ? `Current 2-Week Pay Period • Payday ${formatShortMonthDay(pp.paydayDate, true)}`
+          : pp.offsetFromCurrent === -1
+          ? `Previous 2-Week Pay Period • Paid ${formatShortMonthDay(pp.paydayDate, true)}`
+          : `2-Week Pay Period • Payday ${formatShortMonthDay(pp.paydayDate, true)}`,
+        regularThreshold: 80
+      };
+    }
+
+    if (scopeMode === 'this_week') {
+      const ws = getLocalDateString(getStartOfWeek(new Date()));
+      const we = getLocalDateString(getEndOfWeek(new Date()));
+      return {
+        startDate: ws,
+        endDate: we,
+        label: formatDateRangeLabel(ws, we),
+        badge: `Current Work Week (${formatDateRangeLabel(ws, we)})`,
+        regularThreshold: 40
+      };
+    }
+
+    if (scopeMode === 'custom') {
+      // Ensure chronological order if user temporarily types end before start
+      let s = customStartDate || undefined;
+      let e = customEndDate || undefined;
+      if (s && e && s > e) {
+        const tmp = s;
+        s = e;
+        e = tmp;
+      }
+      return {
+        startDate: s,
+        endDate: e,
+        label: formatDateRangeLabel(s || '', e || ''),
+        badge: `Custom Date Range • ${formatDateRangeLabel(s || '', e || '')}`,
+        regularThreshold: 80
+      };
+    }
+
+    return {
+      startDate: undefined,
+      endDate: undefined,
+      label: 'All Recorded History',
+      badge: 'All Recorded Shifts & Timers',
+      regularThreshold: 80
+    };
+  }, [scopeMode, payPeriodOffset, customStartDate, customEndDate]);
+
+  // Keep visible date inputs synced with active preset
+  const displayedStartInput = scopeMode === 'custom' ? customStartDate : (activeRange.startDate || '');
+  const displayedEndInput = scopeMode === 'custom' ? customEndDate : (activeRange.endDate || '');
+
+  const handleSelectPayPeriod = (offset: number) => {
+    const pp = getBiweeklyPayPeriod(new Date(), offset);
+    setPayPeriodOffset(offset);
+    setScopeMode('pay_period');
+    setCustomStartDate(pp.startDate);
+    setCustomEndDate(pp.endDate);
+  };
+
+  const handleManualStartDateChange = (val: string) => {
+    const nextEnd = scopeMode === 'custom' ? customEndDate : (activeRange.endDate || getLocalDateString(new Date()));
+    setCustomStartDate(val);
+    if (!customEndDate || scopeMode !== 'custom') {
+      setCustomEndDate(nextEnd);
+    }
+    setScopeMode('custom');
+  };
+
+  const handleManualEndDateChange = (val: string) => {
+    const nextStart = scopeMode === 'custom' ? customStartDate : (activeRange.startDate || currentPayPeriod.startDate);
+    if (!customStartDate || scopeMode !== 'custom') {
+      setCustomStartDate(nextStart);
+    }
+    setCustomEndDate(val);
+    setScopeMode('custom');
+  };
 
   const targetStaff = isFinRestricted
     ? currentStaff
     : (staffList.find(s => s.id === selectedStaffId) || currentStaff);
   const effectiveActiveTab = isFinRestricted ? 'single_employee' : activeTab;
   const isTargetJason = isStaffExemptFromClock(targetStaff);
+  const isTargetGreg = isStaffGregHyatt(targetStaff);
 
-  // Shifts for selected employee sorted by date descending
-  const selectedStaffShifts = timeCards
-    .filter(s => isShiftForStaff(s, targetStaff))
-    .sort((a, b) => new Date(b.clockInTime || b.date).getTime() - new Date(a.clockInTime || a.date).getTime());
+  // Range summary for selected staff (shifts, breaks, drafting/project timers, daily breakdown)
+  const rangeSummary = useMemo(
+    () =>
+      getEmployeeRangeSummary(
+        targetStaff,
+        timeCards,
+        jobs,
+        devEntries,
+        devCards,
+        activeRange.startDate,
+        activeRange.endDate,
+        nowMs,
+        activeRange.regularThreshold
+      ),
+    [targetStaff, timeCards, jobs, devEntries, devCards, activeRange, nowMs]
+  );
 
-  // Weekly calculations for the selected staff
-  const staffSummary = getEmployeeWeeklySummary(targetStaff, timeCards, jobs);
-  const allTimeSummary = getEmployeeAllTimeSummary(targetStaff, timeCards, jobs);
+  // Sorted shifts for the shift punches table
+  const sortedShifts = useMemo(() => {
+    const list = [...rangeSummary.shifts];
+    list.sort((a, b) => {
+      if (shiftSort === 'date_asc') {
+        return new Date(a.clockInTime || a.date).getTime() - new Date(b.clockInTime || b.date).getTime();
+      }
+      if (shiftSort === 'hours_desc') {
+        return calculateShiftWorkSeconds(b, nowMs) - calculateShiftWorkSeconds(a, nowMs);
+      }
+      if (shiftSort === 'hours_asc') {
+        return calculateShiftWorkSeconds(a, nowMs) - calculateShiftWorkSeconds(b, nowMs);
+      }
+      return new Date(b.clockInTime || b.date).getTime() - new Date(a.clockInTime || a.date).getTime();
+    });
+    return list;
+  }, [rangeSummary.shifts, shiftSort, nowMs]);
 
-  const displayWorkHours = metricScope === 'all_shifts' ? allTimeSummary.totalShiftHours : staffSummary.totalShiftHours;
-  const displayBreakHours = metricScope === 'all_shifts' ? allTimeSummary.totalBreakHours : staffSummary.totalBreakHours;
-  const displayProjectHours = metricScope === 'all_shifts' ? allTimeSummary.totalProjectHours : staffSummary.totalProjectHours;
-  const displayGrossPay = metricScope === 'all_shifts' ? allTimeSummary.estimatedGrossPay : staffSummary.estimatedGrossPay;
+  // Filtered & sorted timer sessions for the Project Timers explorer
+  const filteredTimerSessions = useMemo(() => {
+    const q = timerSearch.trim().toLowerCase();
+    const filtered = q
+      ? rangeSummary.timerSessions.filter(s =>
+          s.itemTitle.toLowerCase().includes(q) ||
+          (s.itemSublabel || '').toLowerCase().includes(q) ||
+          (s.taskDescription || '').toLowerCase().includes(q) ||
+          (s.date || '').includes(q)
+        )
+      : [...rangeSummary.timerSessions];
+
+    filtered.sort((a, b) => {
+      if (timerSort === 'date_asc') {
+        return new Date(a.startTime || a.date).getTime() - new Date(b.startTime || b.date).getTime();
+      }
+      if (timerSort === 'duration_desc') {
+        return b.durationSeconds - a.durationSeconds;
+      }
+      if (timerSort === 'duration_asc') {
+        return a.durationSeconds - b.durationSeconds;
+      }
+      if (timerSort === 'project_asc') {
+        return `${a.itemTitle} ${a.itemSublabel || ''}`.localeCompare(`${b.itemTitle} ${b.itemSublabel || ''}`);
+      }
+      return new Date(b.startTime || b.date).getTime() - new Date(a.startTime || a.date).getTime();
+    });
+    return filtered;
+  }, [rangeSummary.timerSessions, timerSearch, timerSort]);
+
+  // Filtered & sorted project rollups
+  const filteredProjectRollups = useMemo(() => {
+    const q = timerSearch.trim().toLowerCase();
+    const filtered = q
+      ? rangeSummary.projectRollups.filter(p =>
+          p.itemTitle.toLowerCase().includes(q) ||
+          (p.itemSublabel || '').toLowerCase().includes(q) ||
+          p.sessions.some(s => (s.taskDescription || '').toLowerCase().includes(q))
+        )
+      : [...rangeSummary.projectRollups];
+
+    filtered.sort((a, b) => {
+      if (timerSort === 'date_asc') {
+        return new Date(a.latestStartTime || 0).getTime() - new Date(b.latestStartTime || 0).getTime();
+      }
+      if (timerSort === 'duration_desc') {
+        return b.totalSeconds - a.totalSeconds;
+      }
+      if (timerSort === 'duration_asc') {
+        return a.totalSeconds - b.totalSeconds;
+      }
+      if (timerSort === 'project_asc') {
+        return `${a.itemTitle} ${a.itemSublabel || ''}`.localeCompare(`${b.itemTitle} ${b.itemSublabel || ''}`);
+      }
+      // Default for project summary when date_desc is selected: newest activity or longest duration
+      return new Date(b.latestStartTime || 0).getTime() - new Date(a.latestStartTime || 0).getTime();
+    });
+    return filtered;
+  }, [rangeSummary.projectRollups, timerSearch, timerSort]);
+
+  // Sorted Daily Activity Breakdown (powers Greg Hyatt's dedicated daily view & By Day tab)
+  const sortedDailyBreakdown = useMemo(() => {
+    const list = [...rangeSummary.dailyBreakdown];
+    list.sort((a, b) => {
+      if (gregDailySort === 'date_asc') return a.date.localeCompare(b.date);
+      if (gregDailySort === 'worked_desc') return b.totalShiftWorkSeconds - a.totalShiftWorkSeconds;
+      if (gregDailySort === 'timers_desc') return b.totalTimerSeconds - a.totalTimerSeconds;
+      return b.date.localeCompare(a.date);
+    });
+    return list;
+  }, [rangeSummary.dailyBreakdown, gregDailySort]);
+
+  // Team Matrix Summaries (Managers / Admins only)
+  const teamSummaries = useMemo(() => {
+    if (isFinRestricted) return [];
+    const list = staffList.map(staff => {
+      const summary = getEmployeeRangeSummary(
+        staff,
+        timeCards,
+        jobs,
+        devEntries,
+        devCards,
+        activeRange.startDate,
+        activeRange.endDate,
+        nowMs,
+        activeRange.regularThreshold
+      );
+      const activeShift = timeCards.find(
+        s => isShiftForStaff(s, staff) && (s.status === 'clocked_in' || s.status === 'on_break')
+      );
+      return { staff, summary, activeShift };
+    });
+
+    list.sort((a, b) => {
+      if (teamSort === 'name_asc') return a.staff.name.localeCompare(b.staff.name);
+      if (teamSort === 'project_desc') return b.summary.totalProjectHours - a.summary.totalProjectHours;
+      return b.summary.totalShiftHours - a.summary.totalShiftHours;
+    });
+    return list;
+  }, [isFinRestricted, staffList, timeCards, jobs, devEntries, devCards, activeRange, nowMs, teamSort]);
+
+  if (!isOpen) return null;
+
+  const toggleGregDayExpanded = (dateStr: string) => {
+    setExpandedGregDays(prev => ({ ...prev, [dateStr]: !prev[dateStr] }));
+  };
 
   // Open Edit Modal for a specific shift
   const handleOpenEdit = (shift: TimeCardShift) => {
     setEditingShift(shift);
     setEditDate(shift.date || '');
     setEditStatus(shift.status === 'clocked_in' ? 'clocked_in' : 'clocked_out');
-    
-    // Extract HH:mm in local time
+
     if (shift.clockInTime) {
       const inD = new Date(shift.clockInTime);
       setEditClockIn(`${String(inD.getHours()).padStart(2, '0')}:${String(inD.getMinutes()).padStart(2, '0')}`);
@@ -162,8 +429,8 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
     const [year, month, day] = editDate.split('-').map(Number);
 
     const inDate = new Date(year, month - 1, day, inHours, inMins, 0, 0);
-    const outDate = editStatus === 'clocked_in' 
-      ? undefined 
+    const outDate = editStatus === 'clocked_in'
+      ? undefined
       : new Date(year, month - 1, day, outHours, outMins, 0, 0);
 
     const grossSec = outDate ? Math.max(0, Math.floor((outDate.getTime() - inDate.getTime()) / 1000)) : 0;
@@ -176,7 +443,6 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
     if (breakSec === 0) {
       updatedBreaks = [];
     } else if (existingBreaks.length > 0 && editBreakMinutes === originalBreakMinutes) {
-      // Preserve exact recorded break timestamps & durations while applying updated per-break notes
       updatedBreaks = existingBreaks.map((b, idx) => {
         const key = b.id || `brk-idx-${idx}`;
         const trimmed = (editBreakNotes[key] || '').trim().slice(0, 500);
@@ -231,18 +497,52 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
     setEditingShift(null);
   };
 
-  // Find project logs associated with this employee
-  const employeeProjectLogs = jobs.flatMap(j => 
-    (j.time_logs || []).filter(l => 
-      l.drafterName.toLowerCase().includes(targetStaff.name.toLowerCase()) ||
-      targetStaff.name.toLowerCase().includes(l.drafterName.toLowerCase())
-    ).map(l => ({ ...l, job: j }))
-  );
+  const handleExportSingleCSV = () => {
+    exportSingleEmployeeTimeCardCSV(
+      targetStaff,
+      timeCards,
+      jobs,
+      undefined,
+      undefined,
+      activeRange.badge,
+      {
+        excludeFinancials: isFinRestricted,
+        startDate: activeRange.startDate,
+        endDate: activeRange.endDate,
+        devEntries,
+        devCards
+      }
+    );
+  };
+
+  const handleExportTeamCSV = () => {
+    if (isFinRestricted) return;
+    exportTeamTimeCardsSummaryCSV(
+      staffList,
+      timeCards,
+      jobs,
+      activeRange.badge,
+      undefined,
+      undefined,
+      {
+        startDate: activeRange.startDate,
+        endDate: activeRange.endDate,
+        devEntries,
+        devCards,
+        regularHourThreshold: activeRange.regularThreshold
+      }
+    );
+  };
+
+  const draftingCoveragePct =
+    rangeSummary.totalShiftHours > 0
+      ? Math.min(100, Math.round((rangeSummary.totalProjectHours / rangeSummary.totalShiftHours) * 100))
+      : 0;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 animate-fadeIn">
-      <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
-        
+      <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
+
         {/* Modal Header */}
         <div className="bg-slate-900 text-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3">
@@ -250,38 +550,37 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
               <Calendar className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-lg font-bold tracking-tight">
                   Employee Time Cards & Work Shift Reports
                 </h2>
                 <span className="text-[11px] bg-slate-800 text-blue-300 font-semibold px-2.5 py-0.5 rounded-full border border-slate-700">
-                  {typeof __APP_BUILD_VERSION__ !== 'undefined' ? __APP_BUILD_VERSION__ : 'v2.5'} Timesheet Engine
+                  Biweekly Pay Period Engine
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                {isJason 
-                  ? 'Operations Manager Portal • Auditing & CSV Export for all staff hours'
-                  : `Reviewing shift punches, breaks, project time correlation, and CSV records`}
+                {isFinRestricted
+                  ? 'Reviewing 2-week pay period hours, clocked shifts, project drafting timers, and custom date history'
+                  : 'Reviewing 2-week pay period hours, shift punches, project timers, custom date history, and CSV exports'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 self-end sm:self-auto">
-            {/* CSV Export Action Button */}
             {effectiveActiveTab === 'single_employee' ? (
               <button
-                onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinRestricted })}
+                onClick={handleExportSingleCSV}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                title="Export this employee's time card to CSV"
+                title={`Export ${targetStaff.name}'s time card for ${activeRange.label} to CSV`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Export {targetStaff.name.split(' ')[0]}'s CSV</span>
               </button>
             ) : (
               <button
-                onClick={() => exportTeamTimeCardsSummaryCSV(staffList, timeCards, jobs)}
+                onClick={handleExportTeamCSV}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                title="Export company-wide timesheet to CSV"
+                title="Export company-wide timesheet for this date range to CSV"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Export Company Summary (CSV)</span>
@@ -298,7 +597,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
           </div>
         </div>
 
-        {/* Tab & Filter Bar (if Manager/Jason has access to both views) */}
+        {/* Manager View Switcher Bar */}
         {isManagerOrAdmin && (
           <div className="bg-slate-100 border-b border-slate-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2">
@@ -311,7 +610,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                 }`}
               >
                 <Users className="w-3.5 h-3.5" />
-                <span>Company Weekly Hours Matrix</span>
+                <span>Company Hours Matrix</span>
               </button>
 
               <button
@@ -327,7 +626,6 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
               </button>
             </div>
 
-            {/* Employee Switcher (when on single employee view or manager) */}
             {activeTab === 'single_employee' && (
               <div className="flex items-center gap-2">
                 <span className="text-xs text-slate-500 font-medium">Select Staff:</span>
@@ -347,22 +645,172 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
           </div>
         )}
 
+        {/* Pay Period & Custom Date Range Selector Bar (Always accessible for historical inspection) */}
+        <div className="bg-slate-50 border-b border-slate-200 px-4 sm:px-6 py-3 space-y-2.5 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            {/* Quick Period Presets */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleSelectPayPeriod(0)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+                  scopeMode === 'pay_period' && payPeriodOffset === 0
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                Current Pay Period ({currentPayPeriod.shortLabel})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelectPayPeriod(-1)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+                  scopeMode === 'pay_period' && payPeriodOffset === -1
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                Last Pay Period ({previousPayPeriod.shortLabel})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setScopeMode('this_week')}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+                  scopeMode === 'this_week'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                This Week
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setScopeMode('all_time')}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+                  scopeMode === 'all_time'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                All History
+              </button>
+            </div>
+
+            {/* Biweekly Pay Period Stepper & Dropdown */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleSelectPayPeriod(scopeMode === 'pay_period' ? payPeriodOffset - 1 : -1)}
+                className="p-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg cursor-pointer transition-colors"
+                title="Previous 2-week pay period"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <select
+                value={scopeMode === 'pay_period' ? String(payPeriodOffset) : ''}
+                onChange={(e) => {
+                  if (e.target.value !== '') {
+                    handleSelectPayPeriod(Number(e.target.value));
+                  }
+                }}
+                className="bg-white border border-slate-300 text-slate-800 text-xs font-semibold rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                title="Jump to any 2-week pay period"
+              >
+                {scopeMode !== 'pay_period' && (
+                  <option value="">Jump to Pay Period...</option>
+                )}
+                {recentPayPeriods.map(pp => (
+                  <option key={pp.id} value={String(pp.offsetFromCurrent)}>
+                    {pp.offsetFromCurrent === 0
+                      ? `Current: ${pp.label} (Payday ${formatShortMonthDay(pp.paydayDate)})`
+                      : pp.offsetFromCurrent === -1
+                      ? `Previous: ${pp.label} (Paid ${formatShortMonthDay(pp.paydayDate)})`
+                      : `${pp.label} (Payday ${formatShortMonthDay(pp.paydayDate)})`}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => handleSelectPayPeriod(scopeMode === 'pay_period' ? payPeriodOffset + 1 : 0)}
+                disabled={scopeMode === 'pay_period' && payPeriodOffset >= 0}
+                className={`p-1.5 border rounded-lg transition-colors ${
+                  scopeMode === 'pay_period' && payPeriodOffset >= 0
+                    ? 'bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed'
+                    : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300 cursor-pointer'
+                }`}
+                title="Next 2-week pay period"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Manual Start Date & End Date Pickers */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold text-slate-700">
+                <CalendarRange className="w-3.5 h-3.5 text-blue-600" />
+                <span>Custom Date Range:</span>
+              </span>
+              <label className="flex items-center gap-1.5 text-slate-600 font-medium">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Start</span>
+                <input
+                  type="date"
+                  value={displayedStartInput}
+                  onChange={(e) => handleManualStartDateChange(e.target.value)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                    scopeMode === 'custom' ? 'border-blue-500 ring-1 ring-blue-200' : 'border-slate-300'
+                  }`}
+                />
+              </label>
+              <span className="text-slate-400 font-bold">to</span>
+              <label className="flex items-center gap-1.5 text-slate-600 font-medium">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-bold">End</span>
+                <input
+                  type="date"
+                  value={displayedEndInput}
+                  onChange={(e) => handleManualEndDateChange(e.target.value)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                    scopeMode === 'custom' ? 'border-blue-500 ring-1 ring-blue-200' : 'border-slate-300'
+                  }`}
+                />
+              </label>
+              {scopeMode === 'custom' && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectPayPeriod(0)}
+                  className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 underline cursor-pointer ml-1"
+                >
+                  Reset to Current Pay Period
+                </button>
+              )}
+            </div>
+
+            <div className="text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg">
+              {activeRange.badge}
+            </div>
+          </div>
+        </div>
+
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
 
           {/* VIEW 1: SINGLE EMPLOYEE DETAILED TIME CARD */}
           {effectiveActiveTab === 'single_employee' && (
             <div className="space-y-6">
-              
-              {/* Employee Summary Card */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 sm:p-5">
+
+              {/* Employee Summary Header + Metric Strip */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
                   <div className="flex items-center gap-3">
                     <div className="w-12 h-12 rounded-xl bg-blue-100 text-blue-700 border border-blue-200 flex items-center justify-center font-bold text-lg">
                       {targetStaff.name.split(' ').map(n => n[0]).join('')}
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-base font-bold text-slate-900">{targetStaff.name}</h3>
                         {isTargetJason ? (
                           <span className="text-[10px] bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-bold">
@@ -390,105 +838,333 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   )}
                 </div>
 
-                {/* 4 Metrics Metric Strip with Scope Toggle */}
-                <div className="flex items-center justify-between pt-4 pb-1">
-                  <span className="text-xs font-bold text-slate-700">Summary Statistics</span>
-                  <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-100 text-xs">
-                    <button
-                      onClick={() => setMetricScope('this_week')}
-                      className={`px-2.5 py-1 rounded-md font-medium text-xs transition-all cursor-pointer ${
-                        metricScope === 'this_week' ? 'bg-white text-slate-900 shadow-xs font-bold' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      This Week ({getWeekDateRangeLabel()})
-                    </button>
-                    <button
-                      onClick={() => setMetricScope('all_shifts')}
-                      className={`px-2.5 py-1 rounded-md font-medium text-xs transition-all cursor-pointer ${
-                        metricScope === 'all_shifts' ? 'bg-white text-slate-900 shadow-xs font-bold' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      All Recorded Shifts ({selectedStaffShifts.length})
-                    </button>
-                  </div>
-                </div>
-
-                <div className={`grid grid-cols-2 ${isFinRestricted ? 'sm:grid-cols-3' : 'sm:grid-cols-4'} gap-3`}>
-                  <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
+                {/* Summary Stat Cards (3 cards for James/Aaron with ZERO dollar values; 4 cards for financial roles) */}
+                <div className={`grid grid-cols-1 sm:grid-cols-2 ${isFinRestricted ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-3`}>
+                  {/* 1. Total Clocked Shift Time */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs">
                     <div className="flex items-center justify-between text-slate-500 text-xs">
-                      <span>Total Shift Work</span>
-                      <Clock className="w-3.5 h-3.5 text-blue-600" />
+                      <span className="font-semibold">Total Clocked Shift Time</span>
+                      <Clock className="w-4 h-4 text-blue-600" />
                     </div>
-                    <p className="text-lg font-bold font-mono text-slate-900 mt-1">
-                      {displayWorkHours.toFixed(1)} <span className="text-xs font-normal text-slate-500">hrs</span>
+                    <p className="text-xl font-bold font-mono text-slate-900 mt-1">
+                      {rangeSummary.totalShiftHours.toFixed(2)}{' '}
+                      <span className="text-xs font-normal text-slate-500">hrs</span>
                     </p>
-                    <span className="text-[10px] text-slate-500">
-                      {metricScope === 'this_week' 
-                        ? `Regular: ${staffSummary.regularHours.toFixed(1)}h ${staffSummary.overtimeHours > 0 ? `• OT: ${staffSummary.overtimeHours.toFixed(1)}h` : ''}`
-                        : `${selectedStaffShifts.length} shifts logged`}
+                    <span className="text-[11px] text-slate-500 block mt-0.5">
+                      {rangeSummary.shifts.length} {rangeSummary.shifts.length === 1 ? 'shift' : 'shifts'} •{' '}
+                      {formatMinutesToReadable(rangeSummary.totalShiftHours * 60)}
+                      {scopeMode !== 'all_time' && rangeSummary.overtimeHours > 0
+                        ? ` • OT: ${rangeSummary.overtimeHours.toFixed(1)}h`
+                        : ''}
                     </span>
                   </div>
 
-                  <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
-                    <div className="flex items-center justify-between text-slate-500 text-xs">
-                      <span>Break Time</span>
-                      <Coffee className="w-3.5 h-3.5 text-amber-600" />
+                  {/* 2. Automatic Pay Period / Range Drafting & Project Timer Time */}
+                  <div className="bg-white border border-indigo-200/80 rounded-xl p-3.5 shadow-xs">
+                    <div className="flex items-center justify-between text-slate-600 text-xs">
+                      <span className="font-semibold">
+                        {isTargetGreg ? 'Active Timer Time (Dev & CAD)' : 'Drafting / Project Timer Time'}
+                      </span>
+                      <Layers className="w-4 h-4 text-indigo-600" />
                     </div>
-                    <p className="text-lg font-bold font-mono text-slate-900 mt-1">
-                      {displayBreakHours.toFixed(1)} <span className="text-xs font-normal text-slate-500">hrs</span>
+                    <p className="text-xl font-bold font-mono text-indigo-700 mt-1">
+                      {rangeSummary.totalProjectHours.toFixed(2)}{' '}
+                      <span className="text-xs font-normal text-slate-500">hrs</span>
                     </p>
-                    <span className="text-[10px] text-slate-500">
-                      Meal & rest periods
+                    <span className="text-[11px] text-slate-500 block mt-0.5">
+                      {formatMinutesToReadable(rangeSummary.totalTimerSeconds / 60)} across{' '}
+                      {rangeSummary.timerSessions.length}{' '}
+                      {rangeSummary.timerSessions.length === 1 ? 'timer' : 'timers'}
+                      {rangeSummary.totalShiftHours > 0 ? ` (${draftingCoveragePct}% of shift)` : ''}
                     </span>
                   </div>
 
-                  <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
+                  {/* 3. Break Time */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs">
                     <div className="flex items-center justify-between text-slate-500 text-xs">
-                      <span>Project Time</span>
-                      <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                      <span className="font-semibold">Break & Meal Time</span>
+                      <Coffee className="w-4 h-4 text-amber-600" />
                     </div>
-                    <p className="text-lg font-bold font-mono text-slate-900 mt-1">
-                      {displayProjectHours.toFixed(1)} <span className="text-xs font-normal text-slate-500">hrs</span>
+                    <p className="text-xl font-bold font-mono text-slate-900 mt-1">
+                      {rangeSummary.totalBreakHours.toFixed(2)}{' '}
+                      <span className="text-xs font-normal text-slate-500">hrs</span>
                     </p>
-                    <span className="text-[10px] text-slate-500">
-                      {metricScope === 'this_week' ? 'Direct drafting on CAD jobs this week' : 'All-time drafting on CAD jobs'}
+                    <span className="text-[11px] text-slate-500 block mt-0.5">
+                      {formatMinutesToReadable(rangeSummary.totalBreakHours * 60)} unpaid rest
                     </span>
                   </div>
 
+                  {/* 4. Estimated Gross — STRICTLY HIDDEN for James & Aaron */}
                   {!isFinRestricted && (
-                    <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
+                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs">
                       <div className="flex items-center justify-between text-slate-500 text-xs">
-                        <span>Estimated Gross</span>
-                        <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                        <span className="font-semibold">Estimated Gross</span>
+                        <DollarSign className="w-4 h-4 text-emerald-600" />
                       </div>
-                      <p className="text-lg font-bold font-mono text-emerald-700 mt-1">
-                        ${displayGrossPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                      <p className="text-xl font-bold font-mono text-emerald-700 mt-1">
+                        ${rangeSummary.estimatedGrossPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                       </p>
-                      <span className="text-[10px] text-slate-500">
-                        Pay period accrual
+                      <span className="text-[11px] text-slate-500 block mt-0.5">
+                        {scopeMode === 'pay_period'
+                          ? `Biweekly (Reg <= 80h)`
+                          : scopeMode === 'this_week'
+                          ? `Weekly (Reg <= 40h)`
+                          : activeRange.label}
                       </span>
                     </div>
                   )}
                 </div>
               </div>
 
+              {/* GREG HYATT DEDICATED DAILY ACTIVE TIMERS & TOTAL WORKED BREAKDOWN */}
+              {isTargetGreg && (
+                <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 overflow-hidden shadow-md">
+                  <div className="p-4 sm:p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Activity className="w-4 h-4 text-indigo-400" />
+                        <h4 className="text-sm font-bold text-white">
+                          Greg Hyatt • Daily Active Timers & Total Time Worked
+                        </h4>
+                        <span className="text-[10px] font-mono bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 px-2 py-0.5 rounded-full">
+                          {sortedDailyBreakdown.length} {sortedDailyBreakdown.length === 1 ? 'Day' : 'Days'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Every item that ran an active timer each day, each timer&apos;s daily total, and total time worked ({activeRange.label})
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                      <select
+                        value={gregDailySort}
+                        onChange={(e) => setGregDailySort(e.target.value as GregDailySortOrder)}
+                        className="bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      >
+                        <option value="date_desc">Sort: Date (Newest First)</option>
+                        <option value="date_asc">Sort: Date (Oldest First)</option>
+                        <option value="worked_desc">Sort: Total Worked (Highest)</option>
+                        <option value="timers_desc">Sort: Active Timers (Highest)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {sortedDailyBreakdown.length === 0 ? (
+                    <div className="p-8 text-center text-slate-400 text-xs space-y-2">
+                      <p>No shifts or active timers found for Greg Hyatt during {activeRange.label}.</p>
+                      {scopeMode === 'pay_period' && payPeriodOffset === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPayPeriod(-1)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold cursor-pointer"
+                        >
+                          View Last Pay Period ({previousPayPeriod.shortLabel})
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-800 max-h-[420px] overflow-y-auto">
+                      {sortedDailyBreakdown.map(day => {
+                        const isExpanded = Boolean(expandedGregDays[day.date]);
+                        const workedHrs = (day.totalShiftWorkSeconds / 3600).toFixed(2);
+                        const timerHrs = (day.totalTimerSeconds / 3600).toFixed(2);
+                        const firstIn = day.shifts[0]?.clockInTime;
+                        const lastShift = day.shifts[day.shifts.length - 1];
+
+                        return (
+                          <div key={day.date} className="p-4 hover:bg-slate-800/40 transition-colors space-y-3">
+                            {/* Day Header Bar */}
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 flex-wrap">
+                                <span className="font-bold text-sm text-white">
+                                  {formatDateOnly(day.date)}
+                                </span>
+                                {day.hasActiveShift && (
+                                  <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-full animate-pulse">
+                                    Shift Active
+                                  </span>
+                                )}
+                                {firstIn && (
+                                  <span className="text-[11px] text-slate-400 font-mono">
+                                    Shift: {formatTimeOnly(firstIn)} –{' '}
+                                    {lastShift?.status === 'clocked_out'
+                                      ? formatTimeOnly(lastShift.clockOutTime)
+                                      : 'In Progress'}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <div className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
+                                  <Clock className="w-3.5 h-3.5 text-blue-400" />
+                                  <span className="text-slate-400">Total Worked:</span>
+                                  <strong className="font-mono text-white">
+                                    {workedHrs} hrs
+                                  </strong>
+                                  <span className="text-[10px] text-slate-400 font-mono">
+                                    ({formatMinutesToReadable(day.totalShiftWorkSeconds / 60)})
+                                  </span>
+                                </div>
+                                <div className="bg-indigo-950/80 border border-indigo-500/40 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
+                                  <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                                  <span className="text-indigo-200">Timers Total:</span>
+                                  <strong className="font-mono text-indigo-300">
+                                    {timerHrs} hrs
+                                  </strong>
+                                  <span className="text-[10px] text-indigo-300/80 font-mono">
+                                    ({day.items.length} {day.items.length === 1 ? 'item' : 'items'})
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Items with Active Timers on This Day */}
+                            {day.items.length > 0 ? (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                {day.items.map(item => {
+                                  const itemHrs = (item.totalSeconds / 3600).toFixed(2);
+                                  const isDev = item.source === 'dev_project';
+                                  return (
+                                    <div
+                                      key={item.itemKey}
+                                      className="bg-slate-800/80 border border-slate-700/80 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span
+                                            className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                                              isDev
+                                                ? 'bg-indigo-950 text-indigo-300 border-indigo-500/40'
+                                                : 'bg-black text-white border-slate-600 font-mono'
+                                            }`}
+                                          >
+                                            {isDev ? <Code2 className="w-3 h-3" /> : <Briefcase className="w-3 h-3" />}
+                                            <span>{item.itemTitle}</span>
+                                          </span>
+                                          {!isDev && item.itemSublabel && (
+                                            <span className="text-xs font-semibold text-slate-200 truncate">
+                                              {item.itemSublabel}
+                                            </span>
+                                          )}
+                                          {item.hasLiveTimer && (
+                                            <span className="inline-flex items-center gap-1 text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded-full animate-pulse">
+                                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                                              ACTIVE
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="text-[11px] text-slate-400 mt-1 truncate">
+                                          {item.sessionCount} {item.sessionCount === 1 ? 'timer run' : 'timer runs'}
+                                          {item.sessions[0]?.taskDescription
+                                            ? ` • ${item.sessions[0].taskDescription}`
+                                            : ''}
+                                        </div>
+                                      </div>
+
+                                      <div className="text-right shrink-0">
+                                        <div className="font-mono font-bold text-sm text-emerald-300">
+                                          {formatMinutesToReadable(item.totalSeconds / 60)}
+                                        </div>
+                                        <div className="font-mono text-[10px] text-slate-400">
+                                          {itemHrs} hrs
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-500 italic bg-slate-800/40 border border-dashed border-slate-700 rounded-lg px-3 py-2">
+                                Clocked shift recorded — no individual project or dev timers were logged on this day.
+                              </div>
+                            )}
+
+                            {/* Optional Session Details Expandable Toggle */}
+                            {day.sessions.length > 0 && (
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleGregDayExpanded(day.date)}
+                                  className="text-[11px] text-indigo-300 hover:text-indigo-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  {isExpanded ? (
+                                    <>
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                      <span>Hide individual timer intervals ({day.sessions.length})</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                      <span>View {day.sessions.length} individual timer {day.sessions.length === 1 ? 'session' : 'sessions'} for this day</span>
+                                    </>
+                                  )}
+                                </button>
+
+                                {isExpanded && (
+                                  <div className="mt-2 space-y-1.5 pl-2 border-l-2 border-indigo-500/40">
+                                    {day.sessions.map(ses => (
+                                      <div
+                                        key={ses.id}
+                                        className="bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                                      >
+                                        <div className="min-w-0">
+                                          <span className="font-mono text-slate-400 mr-2">
+                                            {formatTimeOnly(ses.startTime)} – {ses.isLive ? 'Running' : formatTimeOnly(ses.endTime)}
+                                          </span>
+                                          <strong className="text-slate-100 mr-1.5">{ses.itemTitle}</strong>
+                                          <span className="text-slate-400 truncate">{ses.taskDescription}</span>
+                                        </div>
+                                        <span className="font-mono font-bold text-indigo-300 shrink-0">
+                                          {formatMinutesToReadable(ses.durationSeconds / 60)}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Shift History Punches Table */}
               <div>
-                <div className="flex items-center justify-between mb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                   <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                     <span>Shift Logs & Punch Records</span>
                     <span className="text-xs text-slate-500 font-normal">
-                      ({selectedStaffShifts.length} recorded {selectedStaffShifts.length === 1 ? 'shift' : 'shifts'})
+                      ({sortedShifts.length} {sortedShifts.length === 1 ? 'shift' : 'shifts'} in {activeRange.label})
                     </span>
                   </h4>
 
-                  <button
-                    onClick={() => exportSingleEmployeeTimeCardCSV(targetStaff, timeCards, jobs, undefined, undefined, undefined, { excludeFinancials: isFinRestricted })}
-                    className="text-xs text-blue-600 hover:text-blue-800 font-semibold flex items-center gap-1 cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3.5 h-3.5" />
-                    <span>Download CSV for this time card</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                      <select
+                        value={shiftSort}
+                        onChange={(e) => setShiftSort(e.target.value as ShiftSortOrder)}
+                        className="bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                      >
+                        <option value="date_desc">Date: Newest First</option>
+                        <option value="date_asc">Date: Oldest First</option>
+                        <option value="hours_desc">Work Hours: Highest</option>
+                        <option value="hours_asc">Work Hours: Lowest</option>
+                      </select>
+                    </div>
+
+                    <button
+                      onClick={handleExportSingleCSV}
+                      className="text-xs text-blue-600 hover:text-blue-800 font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Download CSV</span>
+                    </button>
+                  </div>
                 </div>
 
                 {isTargetJason ? (
@@ -501,9 +1177,29 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                       Daily clock punch tracking is not required for Jason. Jason can monitor, audit, and export timesheets for all architectural drafters and team members.
                     </p>
                   </div>
-                ) : selectedStaffShifts.length === 0 ? (
-                  <div className="p-8 text-center bg-slate-50 border border-dashed border-slate-300 rounded-xl text-slate-500 text-xs">
-                    No time card shifts recorded for this employee yet. Clock in to generate shift records.
+                ) : sortedShifts.length === 0 ? (
+                  <div className="p-8 text-center bg-slate-50 border border-dashed border-slate-300 rounded-xl text-slate-500 text-xs space-y-2.5">
+                    <p>No time card shifts recorded for {targetStaff.name} during <strong>{activeRange.label}</strong>.</p>
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      {scopeMode === 'pay_period' && payPeriodOffset === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPayPeriod(-1)}
+                          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold cursor-pointer"
+                        >
+                          View Last Pay Period ({previousPayPeriod.shortLabel})
+                        </button>
+                      )}
+                      {scopeMode !== 'all_time' && (
+                        <button
+                          type="button"
+                          onClick={() => setScopeMode('all_time')}
+                          className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold cursor-pointer"
+                        >
+                          Show All Recorded History
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div className="border border-slate-200 rounded-xl overflow-hidden shadow-xs">
@@ -523,11 +1219,9 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 font-mono">
-                          {selectedStaffShifts.map((shift) => {
-                            const workSec = calculateShiftWorkSeconds(shift);
-                            const breakSec = calculateShiftBreakSeconds(shift);
+                          {sortedShifts.map((shift) => {
+                            const workSec = calculateShiftWorkSeconds(shift, nowMs);
                             const workHours = (workSec / 3600).toFixed(2);
-                            const breakMins = Math.round(breakSec / 60);
                             const rate = targetStaff.hourlyRate || 75;
                             const pay = (parseFloat(workHours) * rate).toFixed(2);
 
@@ -537,23 +1231,24 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                                   {formatDateOnly(shift.date)}
                                 </td>
                                 <td className="py-2.5 px-3 whitespace-nowrap font-sans">
-                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                    shift.status === 'clocked_in'
-                                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
-                                      : shift.status === 'on_break'
-                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                      : shift.missedClockOut
-                                      ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                      : 'bg-slate-100 text-slate-700 border border-slate-200'
-                                  }`}
-                                  title={shift.missedClockOut ? 'Auto-closed after exceeding 16h without clocking out. Click Edit to adjust actual punch.' : undefined}
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                      shift.status === 'clocked_in'
+                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
+                                        : shift.status === 'on_break'
+                                        ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                        : shift.missedClockOut
+                                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                        : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                    }`}
+                                    title={shift.missedClockOut ? 'Auto-closed after exceeding 16h without clocking out. Click Edit to adjust actual punch.' : undefined}
                                   >
-                                    {shift.status === 'clocked_in' 
-                                      ? 'Clocked In' 
-                                      : shift.status === 'on_break' 
-                                      ? 'On Break' 
-                                      : shift.missedClockOut 
-                                      ? 'Auto-Closed (Missed Punch)' 
+                                    {shift.status === 'clocked_in'
+                                      ? 'Clocked In'
+                                      : shift.status === 'on_break'
+                                      ? 'On Break'
+                                      : shift.missedClockOut
+                                      ? 'Auto-Closed (Missed Punch)'
                                       : 'Completed'}
                                   </span>
                                 </td>
@@ -568,8 +1263,8 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                                           <span className="text-[11px] whitespace-nowrap">
                                             {formatTimeOnly(b.startTime)} - {formatTimeOnly(b.endTime)}{' '}
                                             <span className="text-amber-700 font-mono text-[10px]">
-                                              ({b.endTime 
-                                                ? `${Math.round((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m` 
+                                              ({b.endTime
+                                                ? `${Math.round((new Date(b.endTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m`
                                                 : 'in progress'})
                                             </span>
                                           </span>
@@ -623,61 +1318,317 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                 )}
               </div>
 
-              {/* Project Time Logs Comparison */}
-              {employeeProjectLogs.length > 0 && (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
-                  <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                    <Briefcase className="w-3.5 h-3.5 text-blue-600" />
-                    <span>Associated Project Blueprint Timers ({employeeProjectLogs.length} Sessions)</span>
-                  </h4>
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                    {employeeProjectLogs.map((log) => (
-                      <div key={log.id} className="bg-white border border-slate-200 rounded-lg p-2 flex items-center justify-between text-xs">
-                        <div>
-                          <span className="font-mono font-black text-xs bg-black text-white px-2 py-0.5 rounded mr-2 shadow-xs tracking-wide">
-                            #{log.job.job_number.replace(/^#/, '')}
-                          </span>
-                          <span className="text-slate-800">{log.job.customer_name}</span>
-                          <span className="text-slate-500 text-[11px] ml-2">({log.taskDescription || 'CAD Drafting'})</span>
+              {/* HISTORICAL PROJECT & DRAFTING TIMERS EXPLORER (Time-Only — ZERO Dollar Values) */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2 flex-wrap">
+                      <Briefcase className="w-4 h-4 text-blue-600" />
+                      <span>
+                        Project Blueprint & Item Timers ({rangeSummary.timerSessions.length}{' '}
+                        {rangeSummary.timerSessions.length === 1 ? 'Session' : 'Sessions'})
+                      </span>
+                      <span className="font-mono text-[11px] bg-indigo-100 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-md normal-case">
+                        Total: {rangeSummary.totalProjectHours.toFixed(2)} hrs ({formatMinutesToReadable(rangeSummary.totalTimerSeconds / 60)})
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Timers ran during <strong>{activeRange.label}</strong> — filter, sort, or group by project and day
+                    </p>
+                  </div>
+
+                  {/* View Mode Tabs: By Project | By Day | All Sessions */}
+                  <div className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-xs self-start lg:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => setTimerViewMode('by_project')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                        timerViewMode === 'by_project'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      By Project ({rangeSummary.projectRollups.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTimerViewMode('by_day')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                        timerViewMode === 'by_day'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      By Day ({rangeSummary.dailyBreakdown.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTimerViewMode('all_sessions')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                        timerViewMode === 'all_sessions'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      All Sessions ({rangeSummary.timerSessions.length})
+                    </button>
+                  </div>
+                </div>
+
+                {/* Search & Sort Controls for Project Timers */}
+                {rangeSummary.timerSessions.length > 0 && timerViewMode !== 'by_day' && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="relative flex-1 max-w-sm">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={timerSearch}
+                        onChange={(e) => setTimerSearch(e.target.value)}
+                        placeholder="Search job #, customer, project, or task note..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                      <select
+                        value={timerSort}
+                        onChange={(e) => setTimerSort(e.target.value as TimerSortOrder)}
+                        className="bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                      >
+                        <option value="date_desc">Sort: Most Recent</option>
+                        <option value="date_asc">Sort: Oldest First</option>
+                        <option value="duration_desc">Sort: Longest Duration</option>
+                        <option value="duration_asc">Sort: Shortest Duration</option>
+                        <option value="project_asc">Sort: Project / Job (A–Z)</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {/* Empty State */}
+                {rangeSummary.timerSessions.length === 0 ? (
+                  <div className="bg-white border border-dashed border-slate-300 rounded-xl p-6 text-center text-xs text-slate-500 space-y-2">
+                    <p>No project timers were logged for {targetStaff.name} during <strong>{activeRange.label}</strong>.</p>
+                    {scopeMode === 'pay_period' && payPeriodOffset === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPayPeriod(-1)}
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold cursor-pointer"
+                      >
+                        Check Last Pay Period ({previousPayPeriod.shortLabel})
+                      </button>
+                    )}
+                  </div>
+                ) : timerViewMode === 'by_project' ? (
+                  /* BY PROJECT ROLLUP VIEW */
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {filteredProjectRollups.length === 0 ? (
+                      <div className="bg-white border border-slate-200 rounded-xl p-4 text-center text-xs text-slate-400">
+                        No projects match &ldquo;{timerSearch}&rdquo;.
+                      </div>
+                    ) : (
+                      filteredProjectRollups.map(proj => {
+                        const pct = rangeSummary.totalTimerSeconds > 0
+                          ? Math.round((proj.totalSeconds / rangeSummary.totalTimerSeconds) * 100)
+                          : 0;
+                        return (
+                          <div
+                            key={proj.itemKey}
+                            className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span
+                                  className={`font-mono font-black text-xs px-2 py-0.5 rounded tracking-wide ${
+                                    proj.source === 'dev_project'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'bg-black text-white'
+                                  }`}
+                                >
+                                  {proj.itemTitle}
+                                </span>
+                                {proj.source === 'cad_job' && proj.itemSublabel && (
+                                  <span className="font-bold text-slate-900 text-xs">{proj.itemSublabel}</span>
+                                )}
+                                {proj.hasLiveTimer && (
+                                  <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-full animate-pulse">
+                                    Live Timer Running
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 flex items-center gap-2 flex-wrap">
+                                <span>
+                                  {proj.sessionCount} {proj.sessionCount === 1 ? 'timer session' : 'timer sessions'}
+                                </span>
+                                <span>•</span>
+                                <span>Last run: {formatDateOnly(getLocalDateString(new Date(proj.latestStartTime)))}</span>
+                                <span>•</span>
+                                <span>{pct}% of period timer time</span>
+                              </div>
+                            </div>
+
+                            <div className="text-left sm:text-right shrink-0">
+                              <div className="font-mono font-bold text-sm text-slate-900">
+                                {formatMinutesToReadable(proj.totalSeconds / 60)}
+                              </div>
+                              <div className="font-mono text-[11px] text-indigo-700 font-semibold">
+                                {(proj.totalSeconds / 3600).toFixed(2)} hrs
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : timerViewMode === 'by_day' ? (
+                  /* BY DAY VIEW (For any employee to correlate daily clocked time vs projects worked on) */
+                  <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                    {sortedDailyBreakdown.map(day => (
+                      <div key={day.date} className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                          <span className="font-bold text-xs text-slate-900">{formatDateOnly(day.date)}</span>
+                          <div className="flex items-center gap-3 text-[11px] font-mono">
+                            <span className="text-slate-600">
+                              Clocked: <strong className="text-slate-900">{(day.totalShiftWorkSeconds / 3600).toFixed(2)}h</strong>
+                            </span>
+                            <span className="text-indigo-700">
+                              Timers: <strong>{(day.totalTimerSeconds / 3600).toFixed(2)}h</strong>
+                            </span>
+                          </div>
                         </div>
-                        <div className="font-mono font-bold text-slate-900">
-                          {formatMinutesToReadable((log.durationSeconds || 0) / 60)}
-                        </div>
+
+                        {day.items.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {day.items.map(it => (
+                              <div key={it.itemKey} className="flex items-center justify-between gap-2 text-xs">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`font-mono font-black text-[11px] px-2 py-0.5 rounded shrink-0 ${
+                                      it.source === 'dev_project' ? 'bg-indigo-600 text-white' : 'bg-black text-white'
+                                    }`}
+                                  >
+                                    {it.itemTitle}
+                                  </span>
+                                  {it.source === 'cad_job' && it.itemSublabel && (
+                                    <span className="text-slate-800 font-medium truncate">{it.itemSublabel}</span>
+                                  )}
+                                  <span className="text-[11px] text-slate-400 shrink-0">
+                                    ({it.sessionCount} {it.sessionCount === 1 ? 'run' : 'runs'})
+                                  </span>
+                                </div>
+                                <span className="font-mono font-bold text-slate-900 shrink-0">
+                                  {formatMinutesToReadable(it.totalSeconds / 60)}{' '}
+                                  <span className="text-[10px] text-slate-400 font-normal">
+                                    ({(it.totalSeconds / 3600).toFixed(2)}h)
+                                  </span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-400 italic">No project timers logged on this day.</div>
+                        )}
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : (
+                  /* ALL INDIVIDUAL TIMER SESSIONS VIEW */
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                    {filteredTimerSessions.length === 0 ? (
+                      <div className="bg-white border border-slate-200 rounded-xl p-4 text-center text-xs text-slate-400">
+                        No timer sessions match &ldquo;{timerSearch}&rdquo;.
+                      </div>
+                    ) : (
+                      filteredTimerSessions.map((ses) => (
+                        <div
+                          key={ses.id}
+                          className="bg-white border border-slate-200 rounded-xl p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[11px] font-semibold text-slate-500 font-mono">
+                                {formatShortMonthDay(ses.date, true)} • {formatTimeOnly(ses.startTime)}
+                                {ses.isLive ? ' – Live' : ses.endTime ? ` – ${formatTimeOnly(ses.endTime)}` : ''}
+                              </span>
+                              <span
+                                className={`font-mono font-black text-[11px] px-2 py-0.5 rounded tracking-wide ${
+                                  ses.source === 'dev_project' ? 'bg-indigo-600 text-white' : 'bg-black text-white'
+                                }`}
+                              >
+                                {ses.itemTitle}
+                              </span>
+                              {ses.source === 'cad_job' && ses.itemSublabel && (
+                                <span className="text-slate-900 font-semibold">{ses.itemSublabel}</span>
+                              )}
+                              {ses.isLive && (
+                                <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded-full animate-pulse">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {ses.taskDescription}
+                            </p>
+                          </div>
+
+                          <div className="text-left sm:text-right shrink-0 font-mono">
+                            <div className="font-bold text-slate-900">
+                              {formatMinutesToReadable(ses.durationSeconds / 60)}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {(ses.durationSeconds / 3600).toFixed(2)} hrs
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
 
             </div>
           )}
 
-          {/* VIEW 2: TEAM WEEKLY HOURS MATRIX (For Jason, Greg Hyatt, Admins) */}
+          {/* VIEW 2: COMPANY HOURS MATRIX (Managers & Admins ONLY — Hidden for James & Aaron) */}
           {effectiveActiveTab === 'team_matrix' && !isFinRestricted && (
-            <div className="space-y-6">
-              
-              {/* Manager Header Banner */}
+            <div className="space-y-5">
+
               <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <Users className="w-5 h-5 text-blue-400" />
-                    <h3 className="text-base font-bold text-white">Company-Wide Timesheet & Weekly Hours Matrix</h3>
+                    <h3 className="text-base font-bold text-white">Company-Wide Timesheet & Pay Period Matrix</h3>
+                    <span className="text-[11px] bg-blue-600/30 border border-blue-400/40 text-blue-200 px-2 py-0.5 rounded-full font-semibold">
+                      {activeRange.label}
+                    </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1">
-                    Real-time status of all architectural drafters, active shifts, break durations, and estimated payroll calculations.
+                    Clocked shift hours, automatic drafting/project timer totals, break durations, and pay estimates for the selected period.
                   </p>
                 </div>
 
-                <button
-                  onClick={() => exportTeamTimeCardsSummaryCSV(staffList, timeCards, jobs)}
-                  className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition-colors cursor-pointer shrink-0"
-                >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  <span>Export Full Payroll (CSV)</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <select
+                    value={teamSort}
+                    onChange={(e) => setTeamSort(e.target.value as any)}
+                    className="bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-xl px-2.5 py-2 focus:outline-none cursor-pointer"
+                  >
+                    <option value="shift_desc">Sort: Shift Hours</option>
+                    <option value="project_desc">Sort: Drafting / Timer Hours</option>
+                    <option value="name_asc">Sort: Name (A–Z)</option>
+                  </select>
+
+                  <button
+                    onClick={handleExportTeamCSV}
+                    className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition-colors cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>Export Period CSV</span>
+                  </button>
+                </div>
               </div>
 
-              {/* Team Table */}
               <div className="border border-slate-200 rounded-xl overflow-hidden shadow-xs">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -688,25 +1639,19 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                         <th className="py-2.5 px-3">Current Status</th>
                         <th className="py-2.5 px-3 text-right">Hourly Rate</th>
                         <th className="py-2.5 px-3 text-right">Shifts</th>
-                        <th className="py-2.5 px-3 text-right">Total Break</th>
+                        <th className="py-2.5 px-3 text-right">Breaks</th>
                         <th className="py-2.5 px-3 text-right">Shift Hours</th>
-                        <th className="py-2.5 px-3 text-right">Project Hours</th>
+                        <th className="py-2.5 px-3 text-right">Drafting / Timers</th>
                         <th className="py-2.5 px-3 text-right">Estimated Gross</th>
                         <th className="py-2.5 px-3 text-center">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {staffList.map((staff) => {
+                      {teamSummaries.map(({ staff, summary, activeShift }) => {
                         const isThisJason = isStaffExemptFromClock(staff);
-                        const summary = getEmployeeWeeklySummary(staff, timeCards, jobs);
-                        
-                        // Check active status
-                        const activeShift = timeCards.find(
-                          s => isShiftForStaff(s, staff) && (s.status === 'clocked_in' || s.status === 'on_break')
-                        );
-                        const statusLabel = isThisJason 
+                        const statusLabel = isThisJason
                           ? 'Salaried (Exempt)'
-                          : activeShift 
+                          : activeShift
                           ? (activeShift.status === 'clocked_in' ? 'Clocked In' : 'On Break')
                           : 'Clocked Out';
 
@@ -726,15 +1671,17 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                             </td>
                             <td className="py-3 px-3">
                               <div className="flex flex-col items-start gap-1">
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                  isThisJason
-                                    ? 'bg-blue-100 text-blue-800 border border-blue-200'
-                                    : statusLabel === 'Clocked In'
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
-                                    : statusLabel === 'On Break'
-                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    isThisJason
+                                      ? 'bg-blue-100 text-blue-800 border border-blue-200'
+                                      : statusLabel === 'Clocked In'
+                                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200 animate-pulse'
+                                      : statusLabel === 'On Break'
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
                                   {statusLabel}
                                 </span>
                                 {activeShift?.status === 'on_break' && (() => {
@@ -756,16 +1703,16 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                               ${staff.hourlyRate || 75}.00
                             </td>
                             <td className="py-3 px-3 text-right font-mono text-slate-700">
-                              {isThisJason ? '--' : summary.shifts.length}
+                              {summary.shifts.length}
                             </td>
                             <td className="py-3 px-3 text-right font-mono text-slate-600">
-                              {isThisJason ? '--' : `${summary.totalBreakHours.toFixed(1)}h`}
+                              {summary.totalBreakHours.toFixed(1)}h
                             </td>
                             <td className="py-3 px-3 text-right font-mono font-bold text-slate-900">
-                              {isThisJason ? '40.0h (Sal)' : `${summary.totalShiftHours.toFixed(1)}h`}
+                              {summary.totalShiftHours.toFixed(2)}h
                             </td>
-                            <td className="py-3 px-3 text-right font-mono text-blue-700 font-semibold">
-                              {summary.totalProjectHours.toFixed(1)}h
+                            <td className="py-3 px-3 text-right font-mono text-indigo-700 font-semibold">
+                              {summary.totalProjectHours.toFixed(2)}h
                             </td>
                             <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
                               ${summary.estimatedGrossPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
@@ -783,9 +1730,24 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                                   View
                                 </button>
                                 <button
-                                  onClick={() => exportSingleEmployeeTimeCardCSV(staff, timeCards, jobs)}
+                                  onClick={() =>
+                                    exportSingleEmployeeTimeCardCSV(
+                                      staff,
+                                      timeCards,
+                                      jobs,
+                                      undefined,
+                                      undefined,
+                                      activeRange.badge,
+                                      {
+                                        startDate: activeRange.startDate,
+                                        endDate: activeRange.endDate,
+                                        devEntries,
+                                        devCards
+                                      }
+                                    )
+                                  }
                                   className="p-1 text-slate-500 hover:text-emerald-700 transition-colors cursor-pointer"
-                                  title="Download employee CSV"
+                                  title="Download employee CSV for selected date range"
                                 >
                                   <FileSpreadsheet className="w-3.5 h-3.5" />
                                 </button>
@@ -807,7 +1769,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
         {/* Modal Footer */}
         <div className="bg-slate-100 border-t border-slate-200 p-3 sm:p-4 flex items-center justify-between text-xs text-slate-500 shrink-0">
           <div>
-            My Plan Store Operating System • Mandatory Timesheet Logging
+            My Plan Store Operating System • 2-Week Biweekly Pay Period Tracking
           </div>
           <button
             onClick={onClose}
@@ -897,8 +1859,8 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                     disabled={editStatus === 'clocked_in'}
                     onChange={(e) => setEditClockOut(e.target.value)}
                     className={`w-full px-3 py-2 border rounded-xl text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-blue-500 ${
-                      editStatus === 'clocked_in' 
-                        ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed' 
+                      editStatus === 'clocked_in'
+                        ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                         : 'bg-slate-50 border-slate-200 text-slate-900'
                     }`}
                   />
@@ -942,7 +1904,6 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                   </div>
                 </div>
 
-                {/* Optional Break Notes Editor */}
                 {editBreakMinutes > 0 && (
                   <div className="mt-2.5 space-y-2">
                     {editingShift.breaks && editingShift.breaks.length > 0 && editBreakMinutes === originalBreakMinutes ? (
