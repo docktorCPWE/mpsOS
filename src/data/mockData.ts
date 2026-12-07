@@ -525,12 +525,14 @@ export function doesNameMatchStaff(candidate: string | undefined, staff: StaffUs
 }
 
 /**
- * Determines whether a chat message is visible to the currently logged in staff user.
- * - Leadership / Project Managers (Kyle, Greg, Jason, Drew, Ethan, or anyone with canViewAllProjects/canDelegate/admin/drafter_lead)
- *   can view and search all Studio Team Chat conversations.
- * - General team broadcasts (messages with no @mentions targeting specific other people and no replyToId) are visible to all staff.
- * - Direct participation (sender, @mention by full or first name, reply chain participant, or assigned/involved on a referenced plan)
- *   always keeps the message AND its entire nested thread visible.
+ * Determines whether a Studio Team Chat message is visible to the currently logged-in staff user.
+ * Applies equally to ALL staff members (including Greg, Kyle, Jason, Drew, Ethan, and drafters):
+ * - Help Desk messages remain strictly private to Greg Hyatt and the ticket submitter.
+ * - Direct participation (sender, @mention by full or first name, reply to the user, or explicit @everyone/@all/@team)
+ *   makes the message AND its connected reply thread visible.
+ * - Messages that explicitly tag other staff members (without tagging the current user) are hidden from non-participants.
+ * - Untagged messages that reference a specific job (#M26-...) are shown only to staff actively involved on that job.
+ * - Untagged messages with no job reference are not broadcast to unrelated users unless @everyone/@all/@team is tagged.
  */
 export function isMessageRelevantForUser(
   msg: ChatMessage,
@@ -571,17 +573,9 @@ export function isMessageRelevantForUser(
     return isSenderSelf;
   }
 
-  // Leadership, admins, lead drafters, and staff with full project visibility can always see & search all team chats (includes Kyle)
-  if (
-    canViewAllProjectCards(staff) ||
-    staff.role === 'admin' ||
-    staff.role === 'drafter_lead' ||
-    staff.canDelegate === true
-  ) {
-    return true;
-  }
-
   const matchesSingleMessage = (m: ChatMessage): boolean => {
+    const text = typeof m.text === 'string' ? m.text : '';
+
     // 1. Sent by current staff (matches by staff ID, Firebase Auth UID, or normalized name)
     if (
       m.senderId === staff.id ||
@@ -591,32 +585,50 @@ export function isMessageRelevantForUser(
       return true;
     }
 
-    // 2. Mentions current staff (supports full name or first name)
-    if (Array.isArray(m.mentions) && m.mentions.some(name => doesNameMatchStaff(name, staff))) {
+    // 2. Explicitly tagged / @mentioned (supports full name, first name, or @everyone/@all/@team broadcast)
+    if (
+      Array.isArray(m.mentions) &&
+      m.mentions.some(name => {
+        const clean = (name || '').replace(/^@/, '').trim().toLowerCase();
+        return clean === 'everyone' || clean === 'all' || clean === 'team' || doesNameMatchStaff(name, staff);
+      })
+    ) {
       return true;
     }
 
-    // 2b. Inline @mention in text (e.g. "@Kyle")
-    const first = (staff.name || '').trim().split(/\s+/)[0];
-    if (first && first.length >= 3 && typeof m.text === 'string') {
+    // 2b. Inline @mention in text (e.g. "@Greg", "@Greg Hyatt", "@everyone")
+    if (/(?:^|[\s(])@(?:everyone|all|team)\b/i.test(text)) {
+      return true;
+    }
+    const full = (staff.name || '').trim();
+    const first = full.split(/\s+/)[0] || '';
+    if (full.length >= 3) {
+      const escapedFull = full.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|[\\s(])@${escapedFull}(?![A-Za-z0-9])`, 'i').test(text)) {
+        return true;
+      }
+    }
+    if (first.length >= 3) {
       const escapedFirst = first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`@${escapedFirst}\\b`, 'i').test(m.text)) {
+      if (new RegExp(`(?:^|[\\s(])@${escapedFirst}\\b`, 'i').test(text)) {
         return true;
       }
     }
 
-    // 3. Replied to message sent by current staff
+    // 3. Direct reply to a message sent by current staff
     if (m.replyToMessage && doesNameMatchStaff(m.replyToMessage.senderName, staff)) {
       return true;
     }
 
-    // 4. General studio broadcast (no explicit @mentions and not a reply to someone else's private thread)
-    const hasMentions = Array.isArray(m.mentions) && m.mentions.length > 0;
-    if (!hasMentions && !m.replyToId) {
-      return true;
+    // 4. If this message explicitly tags other specific people (and NOT current staff), do NOT show it
+    const hasExplicitMentions =
+      (Array.isArray(m.mentions) && m.mentions.length > 0) ||
+      /(?:^|[\s(])@[A-Za-z][A-Za-z0-9._-]{1,}/.test(text);
+    if (hasExplicitMentions) {
+      return false;
     }
 
-    // 5. Message directly references a job number that this staff member is involved with
+    // 5. Untagged message directly referencing a job number that this staff member is actively involved with
     if (m.referencedJobNumbers && m.referencedJobNumbers.length > 0 && jobs.length > 0) {
       const isUserOnReferencedJob = jobs.some(j => {
         const isMatchingJob = (m.referencedJobNumbers || []).some(rjn => {
@@ -629,7 +641,8 @@ export function isMessageRelevantForUser(
         const isLead = doesNameMatchStaff(j.assigned_drafter, staff);
         const isPM = doesNameMatchStaff(j.project_manager, staff);
         const isDelegated = (j.delegated_tasks || []).some(t =>
-          doesNameMatchStaff(t.assignedTo, staff) || doesNameMatchStaff(t.delegatedBy, staff)
+          doesNameMatchStaff(t.assignedTo, staff) ||
+          Boolean(t.assignedToEmail && staff.email && t.assignedToEmail.trim().toLowerCase() === staff.email.trim().toLowerCase())
         );
         const isTimeLogger = (j.time_logs || []).some(tl => doesNameMatchStaff(tl.drafterName, staff));
 

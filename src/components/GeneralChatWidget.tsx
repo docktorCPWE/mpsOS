@@ -1507,9 +1507,16 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                 value={mentionQuery}
                 onChange={(e) => setMentionQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && filteredStaff.length > 0) {
-                    e.preventDefault();
-                    handleInsertMention(filteredStaff[0].name);
+                  const mq = mentionQuery.trim().toLowerCase();
+                  const matchesEveryone = !mq || 'everyone'.includes(mq) || 'all'.includes(mq) || 'team'.includes(mq);
+                  if (e.key === 'Enter') {
+                    if (filteredStaff.length > 0) {
+                      e.preventDefault();
+                      handleInsertMention(filteredStaff[0].name);
+                    } else if (matchesEveryone) {
+                      e.preventDefault();
+                      handleInsertMention('Everyone');
+                    }
                   } else if (e.key === 'Escape') {
                     setShowMentionPicker(false);
                   }
@@ -1530,19 +1537,44 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </div>
 
           <div className="overflow-y-auto max-h-44 p-1 divide-y divide-slate-800/40">
-            {filteredStaff.length === 0 ? (
-              <div className="text-center py-4 px-2 text-slate-400 text-xs">
-                <p>No staff matching "{mentionQuery}"</p>
-                <button
-                  type="button"
-                  onClick={() => setMentionQuery('')}
-                  className="mt-1 text-[11px] text-blue-400 hover:underline cursor-pointer"
-                >
-                  Clear search
-                </button>
-              </div>
-            ) : (
-              filteredStaff.map((staff) => (
+            {(() => {
+              const mq = mentionQuery.trim().toLowerCase();
+              const showEveryoneOption = !mq || 'everyone'.includes(mq) || 'all'.includes(mq) || 'team'.includes(mq);
+              return (
+                <>
+                  {showEveryoneOption && (
+                    <button
+                      type="button"
+                      onClick={() => handleInsertMention('Everyone')}
+                      className="w-full text-left p-1.5 hover:bg-indigo-600/20 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer group"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-bold shrink-0 bg-indigo-600 text-white">
+                          ALL
+                        </div>
+                        <div className="truncate">
+                          <span className="text-xs font-semibold text-indigo-200 group-hover:text-white block leading-tight truncate">Everyone (Entire Team)</span>
+                          <span className="text-[10px] text-slate-400 block truncate">Broadcast to all studio staff</span>
+                        </div>
+                      </div>
+                      <span className="text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-700/60 px-1.5 py-0.5 rounded font-mono shrink-0">
+                        @Everyone
+                      </span>
+                    </button>
+                  )}
+                  {filteredStaff.length === 0 && !showEveryoneOption ? (
+                    <div className="text-center py-4 px-2 text-slate-400 text-xs">
+                      <p>No staff matching "{mentionQuery}"</p>
+                      <button
+                        type="button"
+                        onClick={() => setMentionQuery('')}
+                        className="mt-1 text-[11px] text-blue-400 hover:underline cursor-pointer"
+                      >
+                        Clear search
+                      </button>
+                    </div>
+                  ) : (
+                    filteredStaff.map((staff) => (
                 <button
                   key={staff.id}
                   type="button"
@@ -1562,8 +1594,11 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                     @{staff.name}
                   </span>
                 </button>
-              ))
-            )}
+                    ))
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -1730,13 +1765,20 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
 
         {/* Live preview of tagged drafters detected in current draft */}
         {(() => {
+          const hasEveryoneTag = /(?:^|[\s(])@(?:everyone|all|team)\b/i.test(inputText);
           const draftTagged = inputText.includes('@')
             ? extractMentionedStaff(inputText, effectiveStaffList)
             : [];
-          if (draftTagged.length === 0) return null;
+          if (!hasEveryoneTag && draftTagged.length === 0) return null;
           return (
             <div className="flex flex-wrap items-center gap-1 mb-2 px-2 py-1 bg-slate-900/90 border border-slate-800 rounded-lg">
               <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Will notify:</span>
+              {hasEveryoneTag && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 border border-indigo-400/50 text-[10px] font-bold">
+                  <AtSign className="w-2.5 h-2.5" />
+                  Everyone (Entire Team)
+                </span>
+              )}
               {draftTagged.map(s => (
                 <span
                   key={s.id}
