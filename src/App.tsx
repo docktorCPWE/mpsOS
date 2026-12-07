@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
-import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
+import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff, doesNotificationMatchStaff } from './utils/mentionUtils';
 import { initNotificationAudioUnlock, playNotificationSound } from './utils/notificationSound';
 import { showBrowserPushNotification } from './utils/browserPush';
@@ -84,6 +84,12 @@ import { JobDetailModal } from './components/JobDetailModal';
 import { EmailSimulatorModal } from './components/EmailSimulatorModal';
 import { NewJobModal } from './components/NewJobModal';
 import { DelegateWorkModal } from './components/DelegateWorkModal';
+import {
+  EditDelegationModal,
+  DelegationReassignedConfirmModal,
+  EditDelegationUpdates,
+  DelegationReassignmentConfirmation
+} from './components/EditDelegationModal';
 import { StartTimerModal } from './components/StartTimerModal';
 import { StopTimerModal } from './components/StopTimerModal';
 import { CompleteTaskModal, CompleteTaskPayload } from './components/CompleteTaskModal';
@@ -167,6 +173,8 @@ export default function App() {
   const [emailModalData, setEmailModalData] = useState<EmailTemplate | null>(null);
   const [isNewJobModalOpen, setIsNewJobModalOpen] = useState(false);
   const [jobToDelegate, setJobToDelegate] = useState<Job | null>(null);
+  const [taskToEditDelegation, setTaskToEditDelegation] = useState<{ task: DelegatedWorkItem; job: Job } | null>(null);
+  const [delegationReassignConfirm, setDelegationReassignConfirm] = useState<DelegationReassignmentConfirmation | null>(null);
   const [taskToComplete, setTaskToComplete] = useState<{ task: DelegatedWorkItem; job: Job } | null>(null);
   const [timerPromptJob, setTimerPromptJob] = useState<{ job: Job; initialNote?: string } | null>(null);
   const [stopTimerPromptJob, setStopTimerPromptJob] = useState<{ job: Job; initialNote?: string } | null>(null);
@@ -4788,7 +4796,7 @@ export default function App() {
         staffList.find(s => s.name.trim().toLowerCase().includes(targetLower)) ||
         STAFF_USERS.find(s => s.name.trim().toLowerCase() === targetLower);
       const newNotification: AppNotification = {
-        id: `notif-${Date.now()}`,
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         recipientName: newTask.assignedTo,
         recipientEmail: assignedStaff?.email || `${newTask.assignedTo.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
         senderName: newTask.delegatedBy,
@@ -4796,81 +4804,267 @@ export default function App() {
         message: `${newTask.delegatedBy} assigned you "${newTask.componentTitle}" on Job #${targetJob.job_number} (${targetJob.customer_name}). ${(newTask.attachments || []).length > 0 ? `Includes ${(newTask.attachments || []).length} reference file(s).` : ''}`,
         jobId: targetJob.id,
         jobNumber: targetJob.job_number,
+        taskId: newTask.id,
         timestamp: new Date().toISOString(),
         read: false,
         type: 'delegation'
       };
 
-      updateNotificationsState(prev => [newNotification, ...prev]);
+      handleDispatchNotifications([newNotification]);
     }
 
     setJobToDelegate(null);
   };
 
-  // 7b. Handle Reassigning an Existing Delegated Task to Another Drafter
-  const handleReassignDelegatedTask = (jobId: string, taskId: string, newAssigneeName: string) => {
-    const cleanAssignee = newAssigneeName.trim();
+  // 7b. Handle Editing and/or Reassigning an Existing Delegated Task (Strictly Kyle Edmonson & Jason Barnett ONLY)
+  const handleEditDelegatedTask = (
+    jobId: string,
+    taskId: string,
+    updates: EditDelegationUpdates,
+    notifyNewAssignee: boolean = true
+  ) => {
+    if (!canUserEditDelegation(currentStaff)) {
+      return;
+    }
+
+    const cleanAssignee = (updates.assignedTo || '').trim();
     if (!cleanAssignee) return;
 
-    const targetJob = jobs.find(
+    const liveJobs = jobsRef.current;
+    const targetJob = liveJobs.find(
       j =>
-        (j.delegated_tasks && j.delegated_tasks.some(t => t.id === taskId)) ||
+        (j.delegated_tasks && j.delegated_tasks.some(t => String(t.id).trim() === String(taskId).trim())) ||
         (jobId && (j.id === jobId || isTargetJob(j, jobId)))
     );
     if (!targetJob) return;
 
-    const existingTask = (targetJob.delegated_tasks || []).find(t => t.id === taskId);
-    if (!existingTask || existingTask.assignedTo.trim().toLowerCase() === cleanAssignee.toLowerCase()) return;
+    const existingTask = (targetJob.delegated_tasks || []).find(
+      t => String(t.id).trim() === String(taskId).trim()
+    );
+    if (!existingTask) return;
 
+    const previousAssignee = existingTask.assignedTo || '';
     const targetLower = cleanAssignee.toLowerCase();
     const assignedStaff =
       staffList.find(s => s.name.trim().toLowerCase() === targetLower) ||
       staffList.find(s => s.name.trim().toLowerCase().includes(targetLower)) ||
       STAFF_USERS.find(s => s.name.trim().toLowerCase() === targetLower);
 
-    const assignedEmail =
-      assignedStaff?.email || `${cleanAssignee.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`;
+    const resolvedAssigneeName = assignedStaff ? assignedStaff.name : cleanAssignee;
+    const resolvedAssigneeEmail =
+      updates.assignedToEmail ||
+      assignedStaff?.email ||
+      `${resolvedAssigneeName.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`;
+
+    const isAssigneeChanged =
+      previousAssignee.trim().toLowerCase() !== resolvedAssigneeName.trim().toLowerCase();
+
+    const nextTitle = (updates.componentTitle || existingTask.componentTitle).trim();
+    const nowIso = new Date().toISOString();
+
+    const shouldStopJobTimer = Boolean(
+      isAssigneeChanged &&
+      (targetJob.active_timer_start || targetJob.paused_by_break) &&
+      String(targetJob.active_timer_delegated_task_id || '').trim() === String(taskId).trim()
+    );
+
+    let updatedJobRef: Job | null = null;
 
     updateJobsState(
       prevJobs =>
         prevJobs.map(j => {
           if (j.id !== targetJob.id || !j.delegated_tasks) return j;
-          return {
+
+          const updatedTasks = j.delegated_tasks.map(t => {
+            if (String(t.id).trim() !== String(taskId).trim()) return t;
+            return {
+              ...t,
+              componentTitle: nextTitle,
+              category: updates.category ?? t.category,
+              priority: updates.priority ?? t.priority,
+              dueDate: updates.dueDate !== undefined ? updates.dueDate : t.dueDate,
+              neededWorkDescription:
+                updates.neededWorkDescription !== undefined
+                  ? updates.neededWorkDescription
+                  : t.neededWorkDescription,
+              notes: updates.notes !== undefined ? updates.notes : t.notes,
+              assignedTo: resolvedAssigneeName,
+              assignedToEmail: resolvedAssigneeEmail,
+              ...(isAssigneeChanged
+                ? {
+                    delegatedBy: currentStaff.name,
+                    reassignedFrom: previousAssignee,
+                    reassignedBy: currentStaff.name,
+                    reassignedAt: nowIso,
+                    activeTimerStart: undefined,
+                    activeTimerDrafterName: undefined,
+                  }
+                : {}),
+            };
+          });
+
+          const reassignmentComment: JobComment | null = isAssigneeChanged
+            ? {
+                id: `c-redel-${Date.now()}`,
+                author: currentStaff.name,
+                authorId: currentStaff.id,
+                role: 'drafter',
+                text: `🔄 DELEGATION REASSIGNED: "${nextTitle}" moved from ${previousAssignee} to ${resolvedAssigneeName} by ${currentStaff.name}.`,
+                timestamp: nowIso,
+              }
+            : null;
+
+          const nextJob: Job = {
             ...j,
-            delegated_tasks: j.delegated_tasks.map(t =>
-              t.id === taskId
-                ? { ...t, assignedTo: cleanAssignee, assignedToEmail: assignedEmail }
-                : t
-            ),
+            delegated_tasks: updatedTasks,
+            active_timer_start: shouldStopJobTimer ? undefined : j.active_timer_start,
+            active_timer_task: shouldStopJobTimer ? undefined : j.active_timer_task,
+            active_timer_drafter_id: shouldStopJobTimer ? undefined : j.active_timer_drafter_id,
+            active_timer_drafter_name: shouldStopJobTimer ? undefined : j.active_timer_drafter_name,
+            active_timer_delegated_task_id: shouldStopJobTimer ? undefined : j.active_timer_delegated_task_id,
+            paused_by_break: shouldStopJobTimer ? false : j.paused_by_break,
+            comments: reassignmentComment ? [...j.comments, reassignmentComment] : j.comments,
             audit_logs: [
               {
                 id: `a-${Date.now()}`,
-                action: 'Delegated Task Reassigned',
+                action: isAssigneeChanged ? 'Delegated Task Reassigned' : 'Delegated Task Updated',
                 performedBy: currentStaff.name,
-                timestamp: new Date().toISOString(),
-                details: `Reassigned "${existingTask.componentTitle}" from ${existingTask.assignedTo} to ${cleanAssignee}.`
+                timestamp: nowIso,
+                details: isAssigneeChanged
+                  ? `Re-delegated "${nextTitle}" from ${previousAssignee} to ${resolvedAssigneeName}.`
+                  : `Updated delegated component "${nextTitle}" (assigned to ${resolvedAssigneeName}).`,
               },
-              ...j.audit_logs
-            ]
+              ...j.audit_logs,
+            ],
           };
+
+          updatedJobRef = nextJob;
+          return nextJob;
         }),
-      targetJob.id
+      targetJob.id,
+      shouldStopJobTimer ? { allowTimerClear: true } : undefined
     );
 
-    const reassignNotif: AppNotification = {
-      id: `notif-${Date.now()}`,
-      recipientName: cleanAssignee,
-      recipientEmail: assignedEmail,
-      senderName: currentStaff.name,
-      title: `Component Reassigned to You: ${existingTask.componentTitle}`,
-      message: `${currentStaff.name} reassigned "${existingTask.componentTitle}" on Job #${targetJob.job_number} (${targetJob.customer_name}) to you.`,
-      jobId: targetJob.id,
-      jobNumber: targetJob.job_number,
-      timestamp: new Date().toISOString(),
-      read: false,
-      type: 'delegation'
-    };
-    updateNotificationsState(prev => [reassignNotif, ...prev]);
+    if (
+      updatedJobRef &&
+      selectedJobForDetail &&
+      (selectedJobForDetail.id === targetJob.id || isTargetJob(selectedJobForDetail, targetJob.id))
+    ) {
+      setSelectedJobForDetail(updatedJobRef);
+    }
+
+    if (isAssigneeChanged) {
+      // Remove stale delegation notifications addressed to the previous assignee for this task
+      const prevLower = previousAssignee.trim().toLowerCase();
+      const prevFirst = prevLower.split(/\s+/)[0] || '';
+      const staleIds: string[] = [];
+      const nowMs = Date.now();
+      updateNotificationsState(prev => {
+        const remaining = prev.filter(n => {
+          const isDelNotif = n.type === 'delegation' || n.type === 'delegated_task';
+          if (!isDelNotif) return true;
+          const matchesJob =
+            (n.jobId && n.jobId === targetJob.id) ||
+            (n.jobNumber && n.jobNumber === targetJob.job_number);
+          if (!matchesJob) return true;
+          const matchesTask =
+            (n.taskId && String(n.taskId).trim() === String(taskId).trim()) ||
+            (existingTask.componentTitle &&
+              (n.title || '').toLowerCase().includes(existingTask.componentTitle.toLowerCase()));
+          if (!matchesTask) return true;
+          const recLower = (n.recipientName || '').trim().toLowerCase();
+          const matchesPrevAssignee = Boolean(
+            recLower &&
+              prevLower &&
+              (recLower === prevLower ||
+                recLower.includes(prevLower) ||
+                prevLower.includes(recLower) ||
+                (prevFirst.length >= 3 && recLower.startsWith(prevFirst)))
+          );
+          if (matchesPrevAssignee) {
+            staleIds.push(n.id);
+            addDismissedNotificationId(n.id);
+            pendingNotifDeleteRef.current[n.id] = nowMs;
+            return false;
+          }
+          return true;
+        });
+        return remaining;
+      });
+      if (staleIds.length > 0) {
+        deleteNotificationsFromFirestore(staleIds).catch(err =>
+          console.warn('[Firestore] Clean stale delegation notifications notice:', err)
+        );
+      }
+
+      // Send real-time Firestore-synced notification to the new assignee
+      if (notifyNewAssignee) {
+        const reassignNotif: AppNotification = {
+          id: `notif-redel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          recipientName: resolvedAssigneeName,
+          recipientEmail: resolvedAssigneeEmail,
+          senderName: currentStaff.name,
+          title: `Component Delegated to You: ${nextTitle}`,
+          message: `${currentStaff.name} delegated "${nextTitle}" on Job #${targetJob.job_number} (${targetJob.customer_name}) to you (reassigned from ${previousAssignee}).`,
+          jobId: targetJob.id,
+          jobNumber: targetJob.job_number,
+          taskId: taskId,
+          timestamp: nowIso,
+          read: false,
+          type: 'delegation',
+        };
+        handleDispatchNotifications([reassignNotif]);
+      }
+
+      const wasAssignedToCurrentUser = doesNameMatchStaff(previousAssignee, currentStaff);
+
+      // Show explicit confirmation modal to Kyle / Jason
+      setDelegationReassignConfirm({
+        taskTitle: nextTitle,
+        jobNumber: targetJob.job_number,
+        customerName: targetJob.customer_name,
+        previousAssignee,
+        newAssignee: resolvedAssigneeName,
+        reassignedBy: currentStaff.name,
+        notifiedNewAssignee: notifyNewAssignee,
+        removedFromCurrentUserView: wasAssignedToCurrentUser,
+      });
+    }
+  };
+
+  // 7c. Quick Reassign Helper (delegates directly to handleEditDelegatedTask with Kyle/Jason guard & confirmation)
+  const handleReassignDelegatedTask = (jobId: string, taskId: string, newAssigneeName: string) => {
+    if (!canUserEditDelegation(currentStaff)) return;
+    const cleanAssignee = newAssigneeName.trim();
+    if (!cleanAssignee) return;
+
+    const liveJobs = jobsRef.current;
+    const targetJob = liveJobs.find(
+      j =>
+        (j.delegated_tasks && j.delegated_tasks.some(t => String(t.id).trim() === String(taskId).trim())) ||
+        (jobId && (j.id === jobId || isTargetJob(j, jobId)))
+    );
+    if (!targetJob) return;
+
+    const existingTask = (targetJob.delegated_tasks || []).find(
+      t => String(t.id).trim() === String(taskId).trim()
+    );
+    if (!existingTask || existingTask.assignedTo.trim().toLowerCase() === cleanAssignee.toLowerCase()) return;
+
+    handleEditDelegatedTask(
+      targetJob.id,
+      taskId,
+      {
+        assignedTo: cleanAssignee,
+        componentTitle: existingTask.componentTitle,
+        category: existingTask.category,
+        priority: existingTask.priority,
+        dueDate: existingTask.dueDate,
+        neededWorkDescription: existingTask.neededWorkDescription,
+        notes: existingTask.notes,
+      },
+      true
+    );
   };
 
   // 8. Handle Updating Delegated Task Status
@@ -6167,6 +6361,7 @@ export default function App() {
                 onRequestTaskRevision={handleRequestTaskRevision}
                 onDeleteDelegatedTask={handleDeleteDelegatedTask}
                 onReassignDelegatedTask={handleReassignDelegatedTask}
+                onEditDelegatedTask={(task, job) => setTaskToEditDelegation({ task, job })}
                 onDeleteJob={handleDeleteJob}
                 onOpenKyleInbox={() => setIsKyleInboxOpen(true)}
                 onSaveDefaultLayout={handleUpdatePreferredLayout}
@@ -6242,6 +6437,7 @@ export default function App() {
           onApproveTaskReview={handleApproveTaskReview}
           onRequestTaskRevision={handleRequestTaskRevision}
           onDeleteDelegatedTask={handleDeleteDelegatedTask}
+          onEditDelegatedTask={(task, job) => setTaskToEditDelegation({ task, job })}
           onDeleteJob={handleDeleteJob}
           currentStaff={currentStaff}
           staffList={staffList}
@@ -6282,6 +6478,25 @@ export default function App() {
           onDelegateTask={handleDelegateTask}
         />
       )}
+
+      {/* MODAL 4b: Edit / Reassign Delegated Component Modal (Kyle & Jason Only) */}
+      {taskToEditDelegation && canUserEditDelegation(currentStaff) && (
+        <EditDelegationModal
+          isOpen={!!taskToEditDelegation}
+          onClose={() => setTaskToEditDelegation(null)}
+          task={taskToEditDelegation.task}
+          job={taskToEditDelegation.job}
+          currentStaff={currentStaff}
+          staffList={staffList}
+          onSaveDelegationEdit={handleEditDelegatedTask}
+        />
+      )}
+
+      {/* MODAL 4c: Re-Delegation Confirmation Modal */}
+      <DelegationReassignedConfirmModal
+        confirmation={delegationReassignConfirm}
+        onClose={() => setDelegationReassignConfirm(null)}
+      />
 
       {/* MODAL 5: Mark Task Completed & Submit for Review Modal */}
       {taskToComplete && (

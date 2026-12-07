@@ -403,6 +403,33 @@ export function canUserDeleteDelegatedItem(userNameOrStaff?: string | StaffUser 
   return name.includes('greg') || name.includes('kyle') || name.includes('jason');
 }
 
+/**
+ * Strictly restricts editing & reassigning delegated work items to Kyle Edmonson and Jason Barnett ONLY.
+ */
+export function canUserEditDelegation(userNameOrStaff?: string | StaffUser | null): boolean {
+  if (!userNameOrStaff) return false;
+  if (typeof userNameOrStaff === 'object') {
+    const id = (userNameOrStaff.id || '').toLowerCase().trim();
+    const email = (userNameOrStaff.email || '').toLowerCase().trim();
+    const name = (userNameOrStaff.name || '').toLowerCase().trim();
+
+    if (id === 'staff-kyle' || id === 'staff-jason') return true;
+    if (
+      email === 'kyle@myplanstore.com' ||
+      email === 'jason@myplanstore.com' ||
+      email.startsWith('kyle@') ||
+      email.startsWith('jason@') ||
+      email.includes('kyle') ||
+      email.includes('jason')
+    ) {
+      return true;
+    }
+    return name.includes('kyle') || name.includes('jason');
+  }
+  const name = String(userNameOrStaff).toLowerCase().trim();
+  return name.includes('kyle') || name.includes('jason');
+}
+
 export function isJobArchived(job: Job): boolean {
   return Boolean(job.is_archived || job.invoice_status === 'Paid');
 }

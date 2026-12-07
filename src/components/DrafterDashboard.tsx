@@ -3,7 +3,7 @@ import { Kanban, Grid, List, Search, Filter, AlertTriangle, Layers, Plus, CheckC
 import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDevTimeEntry, TaskAttachment } from '../types';
 import { JobCard } from './JobCard';
 import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
-import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, isJobArchived, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, isStaffDeleted, canUserViewFinancials } from '../data/mockData';
+import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, isJobArchived, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, doesNameMatchStaff, isStaffDeleted, canUserViewFinancials } from '../data/mockData';
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
@@ -28,6 +28,7 @@ interface DrafterDashboardProps {
   onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
   onReassignDelegatedTask?: (jobId: string, taskId: string, newAssigneeName: string) => void;
+  onEditDelegatedTask?: (task: DelegatedWorkItem, job: Job) => void;
   onDeleteJob?: (jobId: string) => void;
   onOpenKyleInbox?: () => void;
   onSaveDefaultLayout?: (staffId: string, layout: 'board' | 'grid' | 'list' | 'table') => void;
@@ -77,6 +78,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
   onRequestTaskRevision,
   onDeleteDelegatedTask,
   onReassignDelegatedTask,
+  onEditDelegatedTask,
   onDeleteJob,
   onOpenKyleInbox,
   onSaveDefaultLayout,
@@ -92,6 +94,8 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 }) => {
   const effectiveStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const canDelete = canUserDeleteDelegatedItem(currentStaff);
+  // Strictly Kyle Edmonson and Jason Barnett ONLY can edit/reassign delegated items
+  const canEditDelegation = canUserEditDelegation(currentStaff);
   const [taskToDelete, setTaskToDelete] = useState<{ task: DelegatedWorkItem; job?: Job } | null>(null);
   const [jobToDelete, setJobToDelete] = useState<Job | null>(null);
   const [isDeletingJob, setIsDeletingJob] = useState(false);
@@ -410,7 +414,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       });
     }
 
-    // 2. Delegated tasks: assignees, completedBy, and delegators
+    // 2. Delegated tasks: current assignees and drafters who completed work (not delegators, so re-delegating removes it from the delegator's personal filter)
     (job.delegated_tasks || []).forEach(t => {
       if (t.assignedTo) {
         const c = canonicalizeDrafterName(t.assignedTo);
@@ -418,10 +422,6 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       }
       if (t.completedBy) {
         const c = canonicalizeDrafterName(t.completedBy);
-        if (c) namesSet.add(c);
-      }
-      if (t.delegatedBy) {
-        const c = canonicalizeDrafterName(t.delegatedBy);
         if (c) namesSet.add(c);
       }
     });
@@ -598,10 +598,15 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
     setJobNumberSort(prev => (prev === 'asc' ? 'desc' : 'asc'));
   };
   
-  // Delegated tasks assigned to the current active user
+  // Delegated tasks currently assigned to the active staff user
   const myAssignedTasks = allDelegatedTasks.filter(
-    t => t.assignedTo.toLowerCase().includes(currentStaff.name.toLowerCase()) ||
-         currentStaff.name.toLowerCase().includes(t.assignedTo.toLowerCase())
+    t =>
+      doesNameMatchStaff(t.assignedTo, currentStaff) ||
+      Boolean(
+        t.assignedToEmail &&
+          currentStaff.email &&
+          t.assignedToEmail.trim().toLowerCase() === currentStaff.email.trim().toLowerCase()
+      )
   );
 
   // Completed items waiting for Kyle's review (strictly where !t.isReviewed and not sent back for revisions)
@@ -1187,21 +1192,34 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 return task.status === 'Completed' && Boolean(task.isReviewed);
               }
 
-              // If a specific drafter is selected or active, filter by that drafter
+              // If a specific drafter is selected or active, show only tasks currently assigned to that drafter
               if (activeDrafterTarget !== 'all') {
-                const drafterLower = activeDrafterTarget.toLowerCase();
-                if (!task.assignedTo.toLowerCase().includes(drafterLower) && !task.delegatedBy.toLowerCase().includes(drafterLower)) {
+                const targetLower = activeDrafterTarget.trim().toLowerCase();
+                const targetFirst = targetLower.split(/\s+/)[0] || '';
+                const assignedLower = (task.assignedTo || '').trim().toLowerCase();
+                const assignedFirst = assignedLower.split(/\s+/)[0] || '';
+                const matchesTargetAssignee = Boolean(
+                  assignedLower &&
+                    targetLower &&
+                    (assignedLower === targetLower ||
+                      assignedLower.includes(targetLower) ||
+                      targetLower.includes(assignedLower) ||
+                      (targetFirst.length >= 3 && (assignedFirst === targetFirst || assignedLower === targetFirst)))
+                );
+                if (!matchesTargetAssignee) {
                   return false;
                 }
               }
 
               if (delegationFilter === 'my_assigned') {
-                const assignedLower = (task.assignedTo || '').trim().toLowerCase();
-                const staffLower = (currentStaff.name || '').trim().toLowerCase();
-                if (!assignedLower || !staffLower) return false;
-                return assignedLower === staffLower ||
-                       assignedLower.includes(staffLower) ||
-                       staffLower.includes(assignedLower);
+                return (
+                  doesNameMatchStaff(task.assignedTo, currentStaff) ||
+                  Boolean(
+                    task.assignedToEmail &&
+                      currentStaff.email &&
+                      task.assignedToEmail.trim().toLowerCase() === currentStaff.email.trim().toLowerCase()
+                  )
+                );
               }
               if (delegationFilter === 'pending') {
                 return task.status !== 'Completed' || !task.isReviewed;
@@ -1396,6 +1414,21 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                         </span>
                       )}
 
+                      {canEditDelegation && onEditDelegatedTask && parentJob && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditDelegatedTask(task, parentJob);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200 transition cursor-pointer"
+                          title="Edit delegation or change who this task is delegated to (Kyle & Jason only)"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                      )}
+
                       {canDelete && (
                         <button
                           type="button"
@@ -1432,7 +1465,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                     {/* Delegated Metadata Line */}
                     <div className="text-[11px] text-slate-600 flex items-center gap-2 flex-wrap font-mono pt-0.5">
                       <span>Delegated by: <strong className="text-slate-800">{task.delegatedBy}</strong></span>
-                      {canDelegate && onReassignDelegatedTask && !isTaskFinished ? (
+                      {canEditDelegation && onReassignDelegatedTask && !isTaskFinished ? (
                         <span className="inline-flex items-center gap-1">
                           <span>• Assigned to:</span>
                           <select
@@ -1443,7 +1476,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                             }}
                             onClick={(e) => e.stopPropagation()}
                             className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded px-1.5 py-0.5 text-[11px] font-bold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer font-sans"
-                            title="Reassign this delegated component to another drafter"
+                            title="Reassign this delegated component to another drafter (Kyle & Jason only)"
                           >
                             {!effectiveStaff.some(s => s.name === task.assignedTo) && (
                               <option value={task.assignedTo}>{task.assignedTo}</option>
@@ -1811,10 +1844,32 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
                   {/* Drafter */}
                   <td className="p-3">
-                    <div className="flex items-center gap-1 font-semibold text-slate-800">
-                      <User className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>{task.assignedTo}</span>
-                    </div>
+                    {canEditDelegation && onReassignDelegatedTask && !isTaskFinished ? (
+                      <div className="flex items-center gap-1.5">
+                        <User className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        <select
+                          value={task.assignedTo}
+                          onChange={(e) => {
+                            e.stopPropagation();
+                            onReassignDelegatedTask(parentJob?.id || task.jobId, task.id, e.target.value);
+                          }}
+                          className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded px-1.5 py-0.5 text-[11px] font-bold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                          title="Reassign delegated component (Kyle & Jason only)"
+                        >
+                          {!effectiveStaff.some(s => s.name === task.assignedTo) && (
+                            <option value={task.assignedTo}>{task.assignedTo}</option>
+                          )}
+                          {effectiveStaff.map(s => (
+                            <option key={s.id} value={s.name}>{s.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1 font-semibold text-slate-800">
+                        <User className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>{task.assignedTo}</span>
+                      </div>
+                    )}
                   </td>
 
                   {/* Delegated By & Due */}
@@ -1949,6 +2004,16 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           className="text-[11px] font-bold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded transition cursor-pointer"
                         >
                           Open Plan
+                        </button>
+                      )}
+                      {canEditDelegation && onEditDelegatedTask && parentJob && (
+                        <button
+                          type="button"
+                          onClick={() => onEditDelegatedTask(task, parentJob)}
+                          className="p-1 text-indigo-600 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 rounded transition cursor-pointer border border-indigo-200"
+                          title="Edit delegation or reassign drafter (Kyle & Jason only)"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
                         </button>
                       )}
                       {canDelete && (

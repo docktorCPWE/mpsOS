@@ -130,6 +130,9 @@ export interface DelegatedWorkItem {
   workedSeconds?: number;
   activeTimerStart?: string;
   activeTimerDrafterName?: string;
+  reassignedFrom?: string;
+  reassignedBy?: string;
+  reassignedAt?: string;
 }
 
 export type StaffDepartment = 

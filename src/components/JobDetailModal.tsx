@@ -4,7 +4,7 @@ import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnaps
 import { BlueprintCanvas } from './BlueprintCanvas';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
-import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
+import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserEditDelegation, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
 import { OfficialInvoiceModal } from './OfficialInvoiceModal';
 import { deleteFileFromJobInFirestore } from '../services/firebase';
@@ -39,6 +39,7 @@ interface JobDetailModalProps {
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNotes?: string) => void;
   onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
+  onEditDelegatedTask?: (task: DelegatedWorkItem, job: Job) => void;
   onDeleteJob?: (jobId: string) => void;
   currentStaff?: StaffUser;
   staffList?: StaffUser[];
@@ -73,6 +74,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   onApproveTaskReview,
   onRequestTaskRevision,
   onDeleteDelegatedTask,
+  onEditDelegatedTask,
   onDeleteJob,
   currentStaff,
   staffList = [],
@@ -115,6 +117,8 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   const [showDeleteProjectConfirm, setShowDeleteProjectConfirm] = useState(false);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
   const canDeleteDelegated = canUserDeleteDelegatedItem(currentStaff);
+  // Strictly Kyle Edmonson and Jason Barnett ONLY can edit/reassign delegated tasks
+  const canEditDelegation = canUserEditDelegation(currentStaff);
 
   // Custom Dollar Amount Charges (Strictly Kyle, Jason, or Drew ONLY)
   const canAddCustomCharge = !isFinRestricted && canUserAddCustomJobCharge(currentStaff);
@@ -3342,8 +3346,25 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                               )}
 
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-slate-600 font-mono mt-2 pt-2 border-t border-slate-200/70">
-                                <span>Assigned to: <strong className="text-slate-800">{task.assignedTo}</strong></span>
+                                {canEditDelegation && onEditDelegatedTask ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditDelegatedTask(task, job)}
+                                    className="inline-flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 px-2 py-0.5 rounded border border-indigo-200 text-[11px] transition cursor-pointer group"
+                                    title="Edit delegation or reassign to another drafter (Kyle & Jason only)"
+                                  >
+                                    <span>Assigned to: <strong className="text-indigo-950">{task.assignedTo}</strong></span>
+                                    <Edit3 className="w-3 h-3 text-indigo-600 group-hover:scale-110 transition-transform" />
+                                  </button>
+                                ) : (
+                                  <span>Assigned to: <strong className="text-slate-800">{task.assignedTo}</strong></span>
+                                )}
                                 <span>• Delegated by: <strong className="text-slate-800">{task.delegatedBy}</strong></span>
+                                {task.reassignedFrom && (
+                                  <span className="text-[10px] bg-slate-100 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded font-sans">
+                                    Reassigned from {task.reassignedFrom}
+                                  </span>
+                                )}
 
                                 {/* 1. DATE TASK WAS DELEGATED (Box 1 in screenshot) */}
                                 <span className="inline-flex items-center gap-1.5 bg-slate-100/90 hover:bg-slate-200/70 text-slate-700 px-2 py-0.5 rounded border border-slate-200 text-[10px] transition">
@@ -3756,6 +3777,18 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                                       : `Sent back to ${delegatorName} for Review`}
                                   </option>
                                 </select>
+
+                                {canEditDelegation && onEditDelegatedTask && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditDelegatedTask(task, job)}
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200 transition cursor-pointer shadow-2xs"
+                                    title="Edit delegation or reassign who this task is delegated to (Kyle & Jason only)"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>Edit Delegation</span>
+                                  </button>
+                                )}
 
                                 {canDeleteDelegated && (
                                   <button
