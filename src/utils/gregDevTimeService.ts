@@ -669,7 +669,7 @@ export function getStoredGregDevEntries(): GregDevTimeEntry[] {
     if (Array.isArray(parsed) && parsed.length > 0) {
       const isTestEntry = (e: GregDevTimeEntry) => {
         const text = (e.notes || '').toLowerCase();
-        return text.includes('dsp testing') || text.includes('test card') || text.includes('dummy') || text.includes('m26-1000') || text.includes('m26-300');
+        return text.includes('dsp testing') || text.includes('test card') || text.includes('testing dummy');
       };
       const cleaned = parsed.filter(e => !isTestEntry(e));
       localStorage.setItem(GREG_DEV_STORAGE_ENTRIES_KEY, JSON.stringify(cleaned));

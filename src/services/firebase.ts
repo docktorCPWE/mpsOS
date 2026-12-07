@@ -1434,23 +1434,13 @@ export async function markChatMessagesAsReadInFirestore(messageIds: string[], st
 }
 
 /**
- * Clean up testing cards, test jobs, and test data from Firestore
- * (such as M26-1000 Smiley McSmileypants, M26-8800, M26-300 Chelsey O'Thompson test cards,
- * M26-195 Testing Dummy, test delegated tasks, test attachments, and test dev entries)
- * while leaving real drafters and users strictly intact.
+ * Clean up unmistakable legacy dummy test records (e.g. Smiley McSmileypants, Chelsey O'Thompson,
+ * Testing Dummy) while NEVER blocking or deleting real plan numbers (such as M26-300 / 300)
+ * or real staff accounts.
  */
 export async function purgeDummyDataFromFirestore(): Promise<void> {
   if (!db) return;
   try {
-    // 1. Delete explicit known testing job IDs if present
-    const explicitTestIds = ['job-1', 'job-m26-1000', 'job-m26-8800', 'job-m26-300', 'job-m26-195'];
-    for (const testId of explicitTestIds) {
-      try {
-        await deleteDoc(doc(db, 'jobs', testId)).catch(() => {});
-      } catch {
-        // Ignored
-      }
-    }
 
     // 2. Preserve and verify real staff users (core + all real accounts, plus auto-recover any
     // previously purged real drafter like James or Aaron whose real activity exists in Firestore)
@@ -1546,7 +1536,7 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
             if (jobsActivitySnap) {
               jobsActivitySnap.forEach(d => {
                 const job = d.data() as Job;
-                if (isTestJob(job) || explicitTestIds.includes(d.id)) return;
+                if (isTestJob(job)) return;
 
                 if (job.assigned_drafter) {
                   job.assigned_drafter.split(',').forEach(part => {
@@ -1627,7 +1617,7 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
       const jobsSnap = await getDocs(collection(db, 'jobs'));
       for (const d of jobsSnap.docs) {
         const j = d.data() as Job;
-        if (isTestJob(j) || explicitTestIds.includes(d.id)) {
+        if (isTestJob(j)) {
           await deleteDoc(doc(db, 'jobs', d.id));
           console.log(`[Firestore] Purged testing job doc: ${d.id} (${j.job_number || ''})`);
           continue;
@@ -1704,10 +1694,7 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
         if (
           text.includes('dsp testing') ||
           text.includes('test card') ||
-          text.includes('dummy') ||
-          text.includes('m26-1000') ||
-          text.includes('m26-300') ||
-          text.includes('m26-8800')
+          text.includes('testing dummy')
         ) {
           await deleteDoc(doc(db, 'dev_time_entries', d.id));
           console.log(`[Firestore] Purged test dev time entry: ${d.id}`);

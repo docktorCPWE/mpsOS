@@ -711,24 +711,23 @@ export function isMessageRelevantForUser(
 
 export function isTestJob(job: Partial<Job> | Record<string, any>): boolean {
   if (!job) return false;
-  const num = (job.job_number || '').trim().toUpperCase();
-  const name = (job.project_name || '').toLowerCase();
-  const cust = (job.customer_name || '').toLowerCase();
-  const id = (job.id || '').toLowerCase();
+  const name = (job.project_name || '').toLowerCase().trim();
+  const cust = (job.customer_name || '').toLowerCase().trim();
 
-  if (id === 'job-1' || id === 'job-m26-1000' || id === 'job-m26-8800' || id === 'job-m26-300' || id === 'job-m26-195') {
+  // Only match unmistakable dummy/test customer names — NEVER block or purge by job_number
+  // so real plan numbers (including 300 / M26-300, 195, 1000, 8800) are always preserved.
+  if (
+    cust.includes('smiley mcsmileypants') ||
+    name.includes('smiley mcsmileypants') ||
+    cust.includes('smileypants') ||
+    name.includes('smileypants')
+  ) {
     return true;
   }
-  if (num === 'M26-1000' || num === '1000' || num === 'M26-8800' || num === '8800' || num === 'M26-300' || num === '300' || num === 'M26-195' || num === '195') {
+  if (cust.includes("chelsey o'thompson") || name.includes("chelsey o'thompson")) {
     return true;
   }
-  if (cust.includes('smiley') || name.includes('smiley') || cust.includes('smileypants')) {
-    return true;
-  }
-  if (cust.includes('chelsey o\'thompson') || cust.includes('chelsey thompson') || name.includes('chelsey o\'thompson')) {
-    return true;
-  }
-  if (cust.includes('testing dummy') || name.includes('testing dummy') || cust.includes('test job') || name.includes('test job')) {
+  if (cust.includes('testing dummy') || name.includes('testing dummy') || cust === 'test job' || name === 'test job') {
     return true;
   }
   if (name.includes('— testing') || name.includes('testing —') || cust === 'testing') {
@@ -742,13 +741,15 @@ export function isTestDelegatedTask(task: Partial<DelegatedWorkItem> | Record<st
   const title = (task.componentTitle || '').toLowerCase();
   const desc = (task.neededWorkDescription || '').toLowerCase();
   const notes = (task.notes || '').toLowerCase();
-  const jobNum = (task.jobNumber || '').toUpperCase();
-  const cust = (task.customerName || '').toLowerCase();
+  const cust = (task.customerName || '').toLowerCase().trim();
 
-  if (jobNum === 'M26-1000' || jobNum === '1000' || jobNum === 'M26-8800' || jobNum === '8800' || jobNum === 'M26-300' || jobNum === '300' || jobNum === 'M26-195' || jobNum === '195') {
-    return true;
-  }
-  if (cust.includes('smiley') || cust.includes('chelsey') || cust.includes('testing')) {
+  if (
+    cust.includes('smiley mcsmileypants') ||
+    cust.includes('smileypants') ||
+    cust.includes("chelsey o'thompson") ||
+    cust.includes('testing dummy') ||
+    cust === 'testing'
+  ) {
     return true;
   }
   if (
@@ -790,15 +791,11 @@ export function isTestDeliverable(del: any): boolean {
 export function isTestComment(comment: any): boolean {
   if (!comment) return false;
   const text = (comment.text || '').toLowerCase();
-  // Only match unmistakable dummy/test job identifiers — NEVER match normal drafting phrases!
+  // Only match unmistakable dummy/test customer names — NEVER match real job numbers or normal drafting phrases!
   if (
     text.includes('testing dummy') ||
-    text.includes('m26-1000') ||
-    text.includes('m26-8800') ||
-    text.includes('m26-300') ||
-    text.includes('m26-195') ||
     text.includes('smiley mcsmileypants') ||
-    text.includes('chelsey o\'thompson')
+    text.includes("chelsey o'thompson")
   ) {
     return true;
   }
@@ -1810,13 +1807,9 @@ export function getStoredNotifications(): AppNotification[] {
       const cleaned = parsed.filter(n => {
         if (dismissedIds.includes(n.id) || n.id === 'notif-greg-welcome') return false;
         const text = (n.message || '').toLowerCase();
-        const isTest = 
-          text.includes('m26-1000') ||
-          text.includes('m26-8800') ||
-          text.includes('m26-300') ||
-          text.includes('m26-195') ||
-          text.includes('smiley') ||
-          text.includes('chelsey') ||
+        const isTest =
+          text.includes('smiley mcsmileypants') ||
+          text.includes("chelsey o'thompson") ||
           text.includes('testing dummy') ||
           text.includes('draw prelim based on customer plan') ||
           text.includes('mock staff profiles removed');
