@@ -24,7 +24,7 @@ import {
   ChevronRight,
   Trash2
 } from 'lucide-react';
-import { Job, DelegatedWorkItem, DeliverableFile, StaffUser } from '../types';
+import { Job, DelegatedWorkItem, DeliverableFile, StaffUser, TaskAttachment } from '../types';
 import { STAFF_USERS, canUserDeleteDelegatedItem } from '../data/mockData';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { UniversalFileViewerModal, ViewableFile } from './UniversalFileViewerModal';
@@ -38,7 +38,7 @@ interface KyleDelegationInboxModalProps {
   staffList?: StaffUser[];
   onSelectJob: (job: Job) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNote?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNote: string, targetDrafterName?: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNote: string, targetDrafterName?: string, revisionAttachments?: TaskAttachment[]) => void;
   onOpenRevisionModal?: (task: DelegatedWorkItem, job?: Job) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
 }
@@ -467,6 +467,86 @@ export const KyleDelegationInboxModal: React.FC<KyleDelegationInboxModalProps> =
                   </div>
                 </div>
 
+                {/* Revision Request Callout (when active task is in Revision Requested) */}
+                {(activeTask.status === 'Revision Requested' || activeTask.revisionRequested) && activeTask.revisionNotes && (() => {
+                  const revFiles = (activeTask.attachments || []).filter(f => f.isRevisionAttachment);
+                  return (
+                    <div className="bg-amber-950/40 border border-amber-700/70 rounded-xl p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                          <RotateCcw className="w-4 h-4 text-amber-400" />
+                          <span>Revision Requested by {activeTask.revisionRequestedBy || 'Reviewer'} (Rev #{activeTask.revisionCount || 1})</span>
+                        </span>
+                        {activeTask.revisionRequestedAt && (
+                          <span className="text-[10px] text-amber-400/80 font-mono">
+                            {new Date(activeTask.revisionRequestedAt).toLocaleDateString()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="bg-slate-950/90 border border-amber-800/70 p-3 rounded-lg text-amber-100 text-xs italic leading-relaxed">
+                        "{activeTask.revisionNotes}"
+                      </div>
+                      {revFiles.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+                            <Paperclip className="w-3 h-3 text-amber-400" />
+                            <span>Attached Revision Files ({revFiles.length})</span>
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {revFiles.map((file) => (
+                              <div
+                                key={file.id}
+                                className="flex items-center justify-between p-2 bg-slate-950 rounded-lg border border-amber-800/70 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <div className="w-6 h-6 rounded bg-amber-900/50 text-amber-300 flex items-center justify-center shrink-0">
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="font-bold text-amber-100 truncate" title={file.name}>{file.name}</p>
+                                    <span className="text-[10px] text-slate-400 font-mono">
+                                      Rev #{file.revisionNumber || activeTask.revisionCount || 1} • {file.size}
+                                    </span>
+                                  </div>
+                                </div>
+                                {file.url && (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewFile({
+                                        id: file.id,
+                                        name: file.name,
+                                        url: file.url || '',
+                                        size: file.size,
+                                        type: file.type,
+                                        title: `Revision #${file.revisionNumber || activeTask.revisionCount || 1}: ${file.name}`,
+                                        category: 'Revision Redlines',
+                                        uploadedAt: file.uploadedAt || activeTask.revisionRequestedAt
+                                      })}
+                                      className="p-1 text-amber-300 hover:text-amber-100 rounded transition cursor-pointer"
+                                      title="View revision file"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => downloadFileFromUrl(file.url || '', file.name)}
+                                      className="p-1 text-slate-400 hover:text-emerald-400 rounded transition cursor-pointer"
+                                      title="Download revision file"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Attached Deliverables & Files */}
                 <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-3">
                   <div className="flex items-center justify-between">
@@ -484,12 +564,21 @@ export const KyleDelegationInboxModal: React.FC<KyleDelegationInboxModalProps> =
                           className="flex items-center justify-between p-2.5 bg-slate-950 rounded-lg border border-slate-800 text-xs group hover:border-slate-700 transition"
                         >
                           <div className="flex items-center gap-2 min-w-0">
-                            <div className="w-7 h-7 rounded bg-blue-900/50 text-blue-400 flex items-center justify-center shrink-0">
+                            <div className={`w-7 h-7 rounded flex items-center justify-center shrink-0 ${file.isRevisionAttachment ? 'bg-amber-900/50 text-amber-400' : 'bg-blue-900/50 text-blue-400'}`}>
                               <FileText className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
-                              <p className="font-bold text-slate-200 truncate">{file.name}</p>
-                              <span className="text-[10px] text-slate-500 font-mono">{file.size}</span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-bold text-slate-200 truncate">{file.name}</p>
+                                {file.isRevisionAttachment && (
+                                  <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700 shrink-0">
+                                    Rev #{file.revisionNumber || activeTask.revisionCount || 1}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-slate-500 font-mono">
+                                {file.size}{file.uploadedBy ? ` • ${file.uploadedBy}` : ''}
+                              </span>
                             </div>
                           </div>
 
@@ -599,9 +688,9 @@ export const KyleDelegationInboxModal: React.FC<KyleDelegationInboxModalProps> =
           currentStaff={currentStaff}
           staffList={staffList}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, feedbackNote, targetDrafterName) => {
+          onSubmitRevision={(jobId, taskId, feedbackNote, targetDrafterName, revisionAttachments) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, feedbackNote, targetDrafterName);
+              onRequestTaskRevision(jobId, taskId, feedbackNote, targetDrafterName, revisionAttachments);
             }
             setRevisionModalTask(null);
             setSelectedFilter('revisions');

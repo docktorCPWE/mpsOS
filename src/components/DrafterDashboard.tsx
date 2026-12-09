@@ -25,7 +25,7 @@ interface DrafterDashboardProps {
   onOpenCompleteTaskModal?: (task: DelegatedWorkItem, job: Job) => void;
   onUpdateTaskStatus?: (jobId: string, taskId: string, newStatus: DelegatedWorkItem['status']) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNotes?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string, revisionAttachments?: TaskAttachment[]) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
   onReassignDelegatedTask?: (jobId: string, taskId: string, newAssigneeName: string) => void;
   onEditDelegatedTask?: (task: DelegatedWorkItem, job: Job) => void;
@@ -1563,24 +1563,84 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   )}
 
                   {/* Revision Request Highlight Callout */}
-                  {isRevisionReq && task.revisionNotes && (
-                    <div className="bg-orange-50 border border-orange-300 rounded-xl p-3 space-y-2 text-xs text-orange-950">
-                      <div className="flex items-center justify-between font-bold">
-                        <span className="flex items-center gap-1.5 text-orange-900">
-                          <RotateCcw className="w-4 h-4 text-orange-600" />
-                          <span>Revision Requested by <strong>{task.revisionRequestedBy || delegatorName}</strong></span>
-                        </span>
-                        {task.revisionRequestedAt && (
-                          <span className="text-[10px] text-orange-800 font-mono">
-                            {new Date(task.revisionRequestedAt).toLocaleDateString()}
+                  {isRevisionReq && task.revisionNotes && (() => {
+                    const revFiles = (task.attachments || []).filter(att => att.isRevisionAttachment);
+                    return (
+                      <div className="bg-orange-50 border border-orange-300 rounded-xl p-3 space-y-2 text-xs text-orange-950">
+                        <div className="flex items-center justify-between font-bold">
+                          <span className="flex items-center gap-1.5 text-orange-900">
+                            <RotateCcw className="w-4 h-4 text-orange-600" />
+                            <span>Revision Requested by <strong>{task.revisionRequestedBy || delegatorName}</strong></span>
                           </span>
+                          {task.revisionRequestedAt && (
+                            <span className="text-[10px] text-orange-800 font-mono">
+                              {new Date(task.revisionRequestedAt).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="bg-white/90 p-2 rounded border border-orange-200 text-orange-900 text-xs italic">
+                          "{task.revisionNotes}"
+                        </div>
+                        {revFiles.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-orange-900 flex items-center gap-1">
+                              <Paperclip className="w-3 h-3 text-orange-600" />
+                              <span>Attached Revision Files ({revFiles.length})</span>
+                            </span>
+                            <div className="space-y-1">
+                              {revFiles.map((file) => (
+                                <div
+                                  key={file.id}
+                                  className="flex items-center justify-between p-1.5 bg-white rounded-lg border border-orange-200 hover:border-orange-400 text-xs shadow-2xs transition"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <div className="w-6 h-6 rounded bg-orange-100 text-orange-700 flex items-center justify-center shrink-0 border border-orange-200">
+                                      <FileText className="w-3.5 h-3.5" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="font-bold text-slate-900 text-[11px] truncate max-w-[180px] sm:max-w-xs" title={file.name}>
+                                        {file.name}
+                                      </p>
+                                      <span className="text-[10px] text-slate-500 font-mono">
+                                        Rev #{file.revisionNumber || task.revisionCount || 1} • {file.size}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {file.url && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewingAttachment({
+                                          file,
+                                          taskTitle: `${task.componentTitle} (Rev #${file.revisionNumber || task.revisionCount || 1})`,
+                                          jobNumber: parentJob?.job_number || task.jobNumber
+                                        })}
+                                        className="px-2 py-1 text-[10px] font-bold text-orange-800 bg-orange-50 hover:bg-orange-100 rounded-md transition flex items-center gap-1 cursor-pointer border border-orange-200"
+                                        title="View revision file"
+                                      >
+                                        <Eye className="w-3 h-3" />
+                                        <span>View</span>
+                                      </button>
+                                    )}
+                                    {file.url && (
+                                      <button
+                                        type="button"
+                                        onClick={() => downloadFileFromUrl(file.url || '', file.name)}
+                                        className="px-2 py-1 text-[10px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition flex items-center gap-1 cursor-pointer border border-slate-200"
+                                        title="Download revision file"
+                                      >
+                                        <Download className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
                         )}
                       </div>
-                      <div className="bg-white/90 p-2 rounded border border-orange-200 text-orange-900 text-xs italic">
-                        "{task.revisionNotes}"
-                      </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Completion Details & Review Submission Banner */}
                   {!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
@@ -1677,14 +1737,23 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                             className="flex items-center justify-between p-2 bg-white rounded-lg border border-blue-200/80 hover:border-blue-400 text-xs shadow-2xs transition group"
                           >
                             <div className="flex items-center gap-2 min-w-0">
-                              <div className="w-7 h-7 rounded bg-blue-100/70 text-blue-700 flex items-center justify-center shrink-0 border border-blue-200">
+                              <div className={`w-7 h-7 rounded flex items-center justify-center shrink-0 border ${file.isRevisionAttachment ? 'bg-amber-100/80 text-amber-700 border-amber-300' : 'bg-blue-100/70 text-blue-700 border-blue-200'}`}>
                                 <FileText className="w-4 h-4" />
                               </div>
                               <div className="min-w-0">
-                                <p className="font-bold text-slate-900 text-xs truncate max-w-[200px] sm:max-w-xs" title={file.name}>
-                                  {file.name}
-                                </p>
-                                <span className="text-[10px] text-slate-500 font-mono">{file.size}</span>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="font-bold text-slate-900 text-xs truncate max-w-[200px] sm:max-w-xs" title={file.name}>
+                                    {file.name}
+                                  </p>
+                                  {file.isRevisionAttachment && (
+                                    <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 shrink-0">
+                                      Rev #{file.revisionNumber || task.revisionCount || 1}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  {file.size}{file.uploadedBy ? ` • ${file.uploadedBy}` : ''}
+                                </span>
                               </div>
                             </div>
 
@@ -3573,9 +3642,9 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
           currentStaff={currentStaff}
           staffList={effectiveStaff}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, notes, targetDrafterName) => {
+          onSubmitRevision={(jobId, taskId, notes, targetDrafterName, revisionAttachments) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, notes, targetDrafterName);
+              onRequestTaskRevision(jobId, taskId, notes, targetDrafterName, revisionAttachments);
             }
             setRevisionModalTask(null);
           }}

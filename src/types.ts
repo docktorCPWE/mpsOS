@@ -96,6 +96,8 @@ export interface TaskAttachment {
   uploadedAt?: string;
   uploadedBy?: string;
   category?: string;
+  isRevisionAttachment?: boolean;
+  revisionNumber?: number;
 }
 
 export interface DelegatedWorkItem {

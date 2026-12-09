@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
+import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, TaskAttachment, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
 import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff, doesNotificationMatchStaff } from './utils/mentionUtils';
 import { initNotificationAudioUnlock, playNotificationSound } from './utils/notificationSound';
@@ -688,6 +688,8 @@ export default function App() {
                 (cloudTask.completedAt || '') === (expected.completedAt || '') &&
                 Boolean(cloudTask.isReviewed) === Boolean(expected.isReviewed) &&
                 Boolean(cloudTask.revisionRequested) === Boolean(expected.revisionRequested) &&
+                (cloudTask.revisionCount || 0) === (expected.revisionCount || 0) &&
+                (cloudTask.revisionNotes || '') === (expected.revisionNotes || '') &&
                 (cloudTask.assignedTo || '') === (expected.assignedTo || '') &&
                 (cloudTask.completionNotes || '') === (expected.completionNotes || '') &&
                 cloudHasAllExpectedAttachments
@@ -5612,12 +5614,13 @@ export default function App() {
     }
   };
 
-  // 11. Handle Requesting Revisions on a Delegated Task (with optional drafter reassignment)
+  // 11. Handle Requesting Revisions on a Delegated Task (with optional drafter reassignment & file attachments)
   const handleRequestTaskRevision = (
     jobId: string,
     taskId: string,
     feedbackNote: string,
-    targetDrafterName?: string
+    targetDrafterName?: string,
+    revisionAttachments?: TaskAttachment[]
   ) => {
     const currentJobs = jobsRef.current;
     const targetJob = currentJobs.find(j =>
@@ -5634,6 +5637,9 @@ export default function App() {
     let wasReassigned = false;
     let taskTitle = '';
     let currentRevCount = 1;
+    let taggedRevisionFiles: TaskAttachment[] = [];
+
+    const incomingAttachments = (revisionAttachments || []).filter(att => Boolean(att && att.name));
 
     const currentStaffRoster = staffListRef.current && staffListRef.current.length > 0 ? staffListRef.current : staffList;
     const resolveStaffMatch = (name: string) => {
@@ -5667,9 +5673,34 @@ export default function App() {
                 `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`;
               taskTitle = t.componentTitle;
               currentRevCount = (t.revisionCount || 0) + 1;
+
+              taggedRevisionFiles = incomingAttachments.map((att, idx) => ({
+                id: att.id || `rev-att-${Date.now()}-${idx}`,
+                name: att.name,
+                size: att.size || '—',
+                type: att.type || 'application/octet-stream',
+                url: att.url || '',
+                uploadedAt: att.uploadedAt || nowIso,
+                uploadedBy: att.uploadedBy || currentStaff.name,
+                category: att.category || 'Revision Redlines',
+                isRevisionAttachment: true,
+                revisionNumber: currentRevCount
+              }));
+
+              const existingAttachments = t.attachments || [];
+              const existingIds = new Set(existingAttachments.map(a => a.id));
+              const mergedAttachments = [
+                ...existingAttachments,
+                ...taggedRevisionFiles.filter(a => !existingIds.has(a.id))
+              ];
+
               const reassignmentNotePrefix = wasReassigned
                 ? ` → Reassigned from ${originalDrafter} to ${assignedDrafter}`
                 : '';
+              const filesSummary = taggedRevisionFiles.length > 0
+                ? ` [${taggedRevisionFiles.length} revision file${taggedRevisionFiles.length === 1 ? '' : 's'} attached: ${taggedRevisionFiles.map(f => f.name).join(', ')}]`
+                : '';
+
               revisedTaskRef = {
                 ...t,
                 assignedTo: assignedDrafter,
@@ -5682,7 +5713,8 @@ export default function App() {
                 revisionRequestedAt: nowIso,
                 revisionNotes: feedbackNote,
                 revisionCount: currentRevCount,
-                notes: `${t.notes ? `${t.notes} | ` : ''}Revision Request #${currentRevCount} (${currentStaff.name}${reassignmentNotePrefix}): ${feedbackNote}`
+                attachments: mergedAttachments,
+                notes: `${t.notes ? `${t.notes} | ` : ''}Revision Request #${currentRevCount} (${currentStaff.name}${reassignmentNotePrefix}): ${feedbackNote}${filesSummary}`
               };
               return revisedTaskRef;
             }
@@ -5693,20 +5725,32 @@ export default function App() {
             recordPendingTaskMutation(j.id, revisedTaskRef);
           }
 
+          const commentAttachmentSuffix = taggedRevisionFiles.length > 0
+            ? `\n📎 Attached ${taggedRevisionFiles.length} revision file${taggedRevisionFiles.length === 1 ? '' : 's'}: ${taggedRevisionFiles.map(f => f.name).join(', ')}`
+            : '';
+          const firstAttachedFile = taggedRevisionFiles.find(f => Boolean(f.url));
+
+          const newRevComment: JobComment = {
+            id: `c-rev-req-${Date.now()}`,
+            author: currentStaff.name,
+            role: 'drafter' as const,
+            text: (wasReassigned
+              ? `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount} • Reassigned from ${originalDrafter} to ${assignedDrafter}): ${feedbackNote}`
+              : `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount}): ${feedbackNote}`) + commentAttachmentSuffix,
+            timestamp: nowIso,
+            ...(firstAttachedFile ? { attachmentUrl: firstAttachedFile.url, attachmentName: firstAttachedFile.name } : {})
+          };
+
+          const auditAttachmentSuffix = taggedRevisionFiles.length > 0
+            ? ` (Attached ${taggedRevisionFiles.length} file${taggedRevisionFiles.length === 1 ? '' : 's'}: ${taggedRevisionFiles.map(f => f.name).join(', ')})`
+            : '';
+
           return {
             ...j,
             delegated_tasks: updatedTasks,
             comments: [
               ...(j.comments || []),
-              {
-                id: `c-rev-req-${Date.now()}`,
-                author: currentStaff.name,
-                role: 'drafter' as const,
-                text: wasReassigned
-                  ? `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount} • Reassigned from ${originalDrafter} to ${assignedDrafter}): ${feedbackNote}`
-                  : `🔄 REVISION REQUESTED on "${taskTitle}" (Rev #${currentRevCount}): ${feedbackNote}`,
-                timestamp: nowIso
-              }
+              newRevComment
             ],
             audit_logs: [
               {
@@ -5714,9 +5758,9 @@ export default function App() {
                 action: `Task Revision Requested (#${currentRevCount})`,
                 performedBy: currentStaff.name,
                 timestamp: nowIso,
-                details: wasReassigned
+                details: (wasReassigned
                   ? `Requested revisions on "${taskTitle}" and reassigned from ${originalDrafter} to ${assignedDrafter}: "${feedbackNote}"`
-                  : `Requested revisions on "${taskTitle}" from ${assignedDrafter}: "${feedbackNote}"`
+                  : `Requested revisions on "${taskTitle}" from ${assignedDrafter}: "${feedbackNote}"`) + auditAttachmentSuffix
               },
               ...(j.audit_logs || [])
             ]
@@ -5727,9 +5771,12 @@ export default function App() {
       targetJobId
     );
 
-    // Notify target drafter with clear Revision Request notification
+    // Notify target drafter with clear Revision Request notification (including attached file count)
     if (assignedDrafter) {
       const drafterStaff = resolveStaffMatch(assignedDrafter);
+      const notifAttachmentSuffix = taggedRevisionFiles.length > 0
+        ? ` 📎 ${taggedRevisionFiles.length} revision file${taggedRevisionFiles.length === 1 ? '' : 's'} attached (${taggedRevisionFiles.map(f => f.name).join(', ')}).`
+        : '';
       updateNotificationsState(prev => [
         {
           id: `notif-rev-${Date.now()}`,
@@ -5740,11 +5787,12 @@ export default function App() {
             `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
           senderName: currentStaff.name,
           title: `⚠️ Revision Requested (Rev #${currentRevCount}): ${taskTitle}`,
-          message: wasReassigned
+          message: (wasReassigned
             ? `${currentStaff.name} assigned Revision #${currentRevCount} for "${taskTitle}" (originally submitted by ${originalDrafter}) on Job #${targetJob.job_number} to you: "${feedbackNote}"`
-            : `${currentStaff.name} reviewed your submission for "${taskTitle}" on Job #${targetJob.job_number} and requested modifications: "${feedbackNote}"`,
+            : `${currentStaff.name} reviewed your submission for "${taskTitle}" on Job #${targetJob.job_number} and requested modifications: "${feedbackNote}"`) + notifAttachmentSuffix,
           jobId: targetJob.id,
           jobNumber: targetJob.job_number,
+          taskId,
           timestamp: nowIso,
           read: false,
           type: 'status_change'

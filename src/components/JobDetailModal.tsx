@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, AlertTriangle, CheckCircle2, Clock, FileText, Send, Plus, Trash2, Mail, ShieldAlert, Layers, User, Phone, MapPin, DollarSign, Calendar, RefreshCw, Play, Square, Download, FileSpreadsheet, History, Image, Upload, Paperclip, Sparkles, Maximize2, ExternalLink, FileCode, Edit3, Share2, ListTodo, Lock, RotateCcw, CheckCircle, Archive, Coffee, Receipt, AtSign, Reply, Bell, Users, CornerDownRight, MessageSquare, ChevronDown, Check, Tag, Building, Eye, List, LayoutGrid, Loader2 } from 'lucide-react';
-import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge } from '../types';
+import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, TaskAttachment, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge } from '../types';
 import { BlueprintCanvas } from './BlueprintCanvas';
 import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
@@ -37,7 +37,7 @@ interface JobDetailModalProps {
   onOpenCompleteTaskModal?: (task: DelegatedWorkItem, job: Job) => void;
   onUpdateTaskStatus?: (jobId: string, taskId: string, newStatus: DelegatedWorkItem['status']) => void;
   onApproveTaskReview?: (jobId: string, taskId: string, reviewNotes?: string) => void;
-  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string) => void;
+  onRequestTaskRevision?: (jobId: string, taskId: string, feedbackNotes: string, targetDrafterName?: string, revisionAttachments?: TaskAttachment[]) => void;
   onDeleteDelegatedTask?: (jobId: string, taskId: string) => void;
   onEditDelegatedTask?: (task: DelegatedWorkItem, job: Job) => void;
   onDeleteJob?: (jobId: string) => void;
@@ -3425,10 +3425,19 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                                     {task.attachments.map((att) => (
                                       <div key={att.id} className="bg-white p-2 rounded-lg border border-blue-200 flex items-center justify-between gap-2 shadow-2xs">
                                         <div className="flex items-center gap-2 min-w-0">
-                                          <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                                          <FileText className={`w-4 h-4 shrink-0 ${att.isRevisionAttachment ? 'text-amber-600' : 'text-blue-600'}`} />
                                           <div className="min-w-0">
-                                            <p className="text-xs font-bold text-slate-800 truncate" title={att.name}>{att.name}</p>
-                                            <p className="text-[10px] text-slate-500 font-mono">{att.size}</p>
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              <p className="text-xs font-bold text-slate-800 truncate" title={att.name}>{att.name}</p>
+                                              {att.isRevisionAttachment && (
+                                                <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 shrink-0">
+                                                  Rev #{att.revisionNumber || task.revisionCount || 1}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <p className="text-[10px] text-slate-500 font-mono">
+                                              {att.size}{att.uploadedBy ? ` • ${att.uploadedBy}` : ''}
+                                            </p>
                                           </div>
                                         </div>
                                         <div className="flex items-center gap-1 shrink-0">
@@ -3485,24 +3494,84 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                               )}
 
                               {/* Revision Request Banner */}
-                              {isRevisionReq && task.revisionNotes && (
-                                <div className="mt-2 bg-orange-50 p-2.5 rounded-lg border border-orange-200 text-xs text-orange-950 space-y-1.5">
-                                  <div className="flex items-center justify-between font-bold">
-                                    <span className="flex items-center gap-1.5 text-orange-900">
-                                      <RotateCcw className="w-3.5 h-3.5 text-orange-600" />
-                                      <span>Revision Requested by <strong>{task.revisionRequestedBy || delegatorName}</strong></span>
-                                    </span>
-                                    {task.revisionRequestedAt && (
-                                      <span className="text-[10px] text-orange-800 font-mono">
-                                        {new Date(task.revisionRequestedAt).toLocaleDateString()}
+                              {isRevisionReq && task.revisionNotes && (() => {
+                                const revFiles = (task.attachments || []).filter(att => att.isRevisionAttachment);
+                                return (
+                                  <div className="mt-2 bg-orange-50 p-2.5 rounded-lg border border-orange-200 text-xs text-orange-950 space-y-2">
+                                    <div className="flex items-center justify-between font-bold">
+                                      <span className="flex items-center gap-1.5 text-orange-900">
+                                        <RotateCcw className="w-3.5 h-3.5 text-orange-600" />
+                                        <span>Revision Requested by <strong>{task.revisionRequestedBy || delegatorName}</strong></span>
                                       </span>
+                                      {task.revisionRequestedAt && (
+                                        <span className="text-[10px] text-orange-800 font-mono">
+                                          {new Date(task.revisionRequestedAt).toLocaleDateString()}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="bg-white/90 p-2 rounded border border-orange-200 text-orange-900 text-xs italic">
+                                      "{task.revisionNotes}"
+                                    </p>
+                                    {revFiles.length > 0 && (
+                                      <div className="space-y-1.5 pt-1">
+                                        <span className="text-[10px] font-bold uppercase tracking-wider text-orange-900 flex items-center gap-1">
+                                          <Paperclip className="w-3 h-3 text-orange-600" />
+                                          <span>Attached Revision Files ({revFiles.length})</span>
+                                        </span>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                          {revFiles.map((att) => (
+                                            <div key={att.id} className="bg-white p-1.5 rounded-lg border border-orange-200 flex items-center justify-between gap-2 shadow-2xs">
+                                              <div className="flex items-center gap-1.5 min-w-0">
+                                                <FileText className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                                                <div className="min-w-0">
+                                                  <p className="text-[11px] font-bold text-slate-800 truncate" title={att.name}>{att.name}</p>
+                                                  <p className="text-[10px] text-slate-500 font-mono">
+                                                    Rev #{att.revisionNumber || task.revisionCount || 1} • {att.size}
+                                                  </p>
+                                                </div>
+                                              </div>
+                                              <div className="flex items-center gap-1 shrink-0">
+                                                {att.url && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => setPreviewModalFile({
+                                                      id: att.id,
+                                                      title: `Revision #${att.revisionNumber || task.revisionCount || 1}: ${att.name}`,
+                                                      category: 'CAD / DWG File',
+                                                      version: `Rev #${att.revisionNumber || task.revisionCount || 1}`,
+                                                      uploadedAt: att.uploadedAt || task.revisionRequestedAt || task.delegatedAt,
+                                                      fileSize: att.size,
+                                                      previewType: att.name.toLowerCase().match(/\.(jpg|jpeg|png|webp|gif)$/) ? 'render_image' : 'cad_file',
+                                                      fileUrl: att.url,
+                                                      fileName: att.name,
+                                                      changeNotes: task.revisionNotes || `Revision attachment from ${att.uploadedBy || task.revisionRequestedBy || delegatorName}`,
+                                                      authorDrafter: att.uploadedBy || task.revisionRequestedBy || delegatorName
+                                                    })}
+                                                    className="text-[10px] font-bold text-orange-700 hover:text-orange-900 bg-orange-50 hover:bg-orange-100 px-2 py-1 rounded transition flex items-center gap-1 cursor-pointer border border-orange-200"
+                                                  >
+                                                    <Eye className="w-3 h-3" />
+                                                    <span>View</span>
+                                                  </button>
+                                                )}
+                                                {att.url && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => downloadFileFromUrl(att.url || '', att.name)}
+                                                    className="text-[10px] font-semibold text-slate-600 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 px-1.5 py-1 rounded transition cursor-pointer border border-slate-200"
+                                                    title="Download revision file"
+                                                  >
+                                                    <Download className="w-3 h-3" />
+                                                  </button>
+                                                )}
+                                              </div>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
                                     )}
                                   </div>
-                                  <p className="bg-white/90 p-2 rounded border border-orange-200 text-orange-900 text-xs italic">
-                                    "{task.revisionNotes}"
-                                  </p>
-                                </div>
-                              )}
+                                );
+                              })()}
 
                               {/* Completed details & Review banner */}
                               {!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.completedAt)) && (
@@ -6359,9 +6428,9 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
           currentStaff={currentStaff || { id: 's2', name: 'Kyle', role: 'drafter_lead', email: 'kyle@myplanstore.com', title: 'Lead Drafter', canAccessFinancials: true, canDelegate: true }}
           staffList={staffList}
           onClose={() => setRevisionModalTask(null)}
-          onSubmitRevision={(jobId, taskId, feedbackNotes, targetDrafterName) => {
+          onSubmitRevision={(jobId, taskId, feedbackNotes, targetDrafterName, revisionAttachments) => {
             if (onRequestTaskRevision) {
-              onRequestTaskRevision(jobId, taskId, feedbackNotes, targetDrafterName);
+              onRequestTaskRevision(jobId, taskId, feedbackNotes, targetDrafterName, revisionAttachments);
             }
             setRevisionModalTask(null);
           }}

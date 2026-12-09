@@ -6,10 +6,27 @@ import {
   Send, 
   CheckCircle,
   UserCheck,
-  ArrowRightLeft
+  ArrowRightLeft,
+  Paperclip,
+  Upload,
+  FileCheck,
+  AlertCircle,
+  Loader2,
+  RefreshCw,
+  Trash2,
+  Eye
 } from 'lucide-react';
-import { Job, DelegatedWorkItem, StaffUser } from '../types';
+import { Job, DelegatedWorkItem, StaffUser, TaskAttachment } from '../types';
 import { STAFF_USERS, isStaffDeleted } from '../data/mockData';
+import { processFileForAttachment } from '../utils/attachmentUtils';
+import { UniversalFileViewerModal, ViewableFile } from './UniversalFileViewerModal';
+
+interface StagedRevisionFile extends TaskAttachment {
+  uploadStatus: 'uploading' | 'ready' | 'error';
+  uploadProgress: number;
+  uploadError?: string;
+  rawFile?: File;
+}
 
 interface RequestRevisionModalProps {
   isOpen: boolean;
@@ -18,7 +35,13 @@ interface RequestRevisionModalProps {
   job?: Job | null;
   currentStaff: StaffUser;
   staffList?: StaffUser[];
-  onSubmitRevision: (jobId: string, taskId: string, feedbackNote: string, targetDrafterName?: string) => void;
+  onSubmitRevision: (
+    jobId: string,
+    taskId: string,
+    feedbackNote: string,
+    targetDrafterName?: string,
+    revisionAttachments?: TaskAttachment[]
+  ) => void;
 }
 
 const REVISION_REASON_PRESETS = [
@@ -95,25 +118,37 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
   const [feedbackNote, setFeedbackNote] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
+  const [attachedFiles, setAttachedFiles] = useState<StagedRevisionFile[]>([]);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [previewFile, setPreviewFile] = useState<ViewableFile | null>(null);
 
-  // Track initialization per task session so Firestore staffList presence heartbeats never reset the reviewer's pick
+  // Track initialization per task session so Firestore staffList presence heartbeats never reset the reviewer's pick or uploaded files
   const initializedTaskIdRef = useRef<string | null>(null);
   const userPickedDrafterRef = useRef<boolean>(false);
+  const sessionTokenRef = useRef<number>(0);
 
   useEffect(() => {
     if (!isOpen || !task) {
       initializedTaskIdRef.current = null;
       userPickedDrafterRef.current = false;
+      sessionTokenRef.current += 1;
+      setAttachedFiles([]);
+      setIsDraggingOver(false);
+      setPreviewFile(null);
       return;
     }
 
     if (initializedTaskIdRef.current !== task.id) {
       initializedTaskIdRef.current = task.id;
       userPickedDrafterRef.current = false;
+      sessionTokenRef.current += 1;
       setSelectedDrafter(resolveOriginalDrafterName(task));
       setFeedbackNote('');
       setSelectedPreset(null);
       setErrorMsg('');
+      setAttachedFiles([]);
+      setIsDraggingOver(false);
+      setPreviewFile(null);
     }
   }, [isOpen, task?.id]);
 
@@ -141,6 +176,177 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
     s => s.name.trim().toLowerCase() === targetDrafterName.toLowerCase()
   );
 
+  const uploadingCount = attachedFiles.filter(f => f.uploadStatus === 'uploading').length;
+  const failedCount = attachedFiles.filter(f => f.uploadStatus === 'error').length;
+  const readyFiles = attachedFiles.filter(f => f.uploadStatus === 'ready');
+  const isUploading = uploadingCount > 0;
+
+  const uploadSingleRevisionFile = async (fileId: string, file: File, sessionToken: number) => {
+    try {
+      const res = await processFileForAttachment(file, {
+        jobId: job?.id || task.jobId,
+        uploadedBy: currentStaff.name,
+        onProgress: (percent) => {
+          if (sessionTokenRef.current !== sessionToken) return;
+          setAttachedFiles(prev =>
+            prev.map(item =>
+              item.id === fileId
+                ? { ...item, uploadProgress: Math.max(item.uploadProgress, percent) }
+                : item
+            )
+          );
+        }
+      });
+
+      if (sessionTokenRef.current !== sessionToken) return;
+
+      if (!res.url) {
+        setAttachedFiles(prev =>
+          prev.map(item =>
+            item.id === fileId
+              ? {
+                  ...item,
+                  name: res.name,
+                  size: res.size,
+                  type: res.type,
+                  url: '',
+                  uploadStatus: 'error',
+                  uploadProgress: 0,
+                  uploadError: res.uploadError || 'Cloud upload did not finish. Click Retry to try again.'
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      setAttachedFiles(prev =>
+        prev.map(item =>
+          item.id === fileId
+            ? {
+                ...item,
+                name: res.name,
+                size: res.size,
+                type: res.type,
+                url: res.url,
+                uploadedAt: new Date().toISOString(),
+                uploadedBy: currentStaff.name,
+                uploadStatus: 'ready',
+                uploadProgress: 100,
+                uploadError: undefined
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      console.warn('Error uploading revision attachment:', err);
+      if (sessionTokenRef.current !== sessionToken) return;
+      setAttachedFiles(prev =>
+        prev.map(item =>
+          item.id === fileId
+            ? {
+                ...item,
+                uploadStatus: 'error',
+                uploadProgress: 0,
+                uploadError: 'Unexpected error while uploading this file. Click Retry to try again.'
+              }
+            : item
+        )
+      );
+    }
+  };
+
+  const queueRevisionFiles = (fileList: File[]) => {
+    if (!fileList || fileList.length === 0) return;
+    setErrorMsg('');
+
+    const sessionToken = sessionTokenRef.current;
+    const now = Date.now();
+
+    const newStaged: StagedRevisionFile[] = fileList.map((file, idx) => {
+      const formattedSize = file.size < 1024 * 1024
+        ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+        : `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+      return {
+        id: `rev-att-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        size: formattedSize,
+        type: file.type || 'application/octet-stream',
+        url: '',
+        uploadedAt: new Date().toISOString(),
+        uploadedBy: currentStaff.name,
+        category: 'Revision Redlines',
+        isRevisionAttachment: true,
+        revisionNumber: currentRevNumber,
+        uploadStatus: 'uploading',
+        uploadProgress: 5,
+        rawFile: file
+      };
+    });
+
+    setAttachedFiles(prev => [...prev, ...newStaged]);
+
+    newStaged.forEach((staged) => {
+      if (staged.rawFile) {
+        void uploadSingleRevisionFile(staged.id, staged.rawFile, sessionToken);
+      }
+    });
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    queueRevisionFiles(Array.from(files));
+    e.target.value = '';
+  };
+
+  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+    if (e.dataTransfer?.files?.length) {
+      queueRevisionFiles(Array.from(e.dataTransfer.files));
+    }
+  };
+
+  const handlePasteFiles = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+    const pastedFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file') {
+        const file = items[i].getAsFile();
+        if (file) {
+          pastedFiles.push(file);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      queueRevisionFiles(pastedFiles);
+    }
+  };
+
+  const handleRetryFile = (fileId: string) => {
+    const target = attachedFiles.find(f => f.id === fileId);
+    if (!target || !target.rawFile) return;
+    const sessionToken = sessionTokenRef.current;
+    setErrorMsg('');
+    setAttachedFiles(prev =>
+      prev.map(item =>
+        item.id === fileId
+          ? { ...item, uploadStatus: 'uploading', uploadProgress: 5, uploadError: undefined }
+          : item
+      )
+    );
+    void uploadSingleRevisionFile(fileId, target.rawFile, sessionToken);
+  };
+
+  const handleRemoveFile = (fileId: string) => {
+    setAttachedFiles(prev => prev.filter(f => f.id !== fileId));
+    setErrorMsg('');
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!feedbackNote.trim()) {
@@ -148,12 +354,46 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
       return;
     }
 
-    onSubmitRevision(task.jobId, task.id, feedbackNote.trim(), targetDrafterName);
+    if (isUploading) {
+      setErrorMsg(`Please wait for ${uploadingCount} file${uploadingCount === 1 ? '' : 's'} to finish uploading before submitting.`);
+      return;
+    }
+
+    if (failedCount > 0) {
+      setErrorMsg(`${failedCount} attached file${failedCount === 1 ? '' : 's'} failed to upload. Click "Retry" or remove ${failedCount === 1 ? 'it' : 'them'} before submitting.`);
+      return;
+    }
+
+    const cleanAttachments: TaskAttachment[] = readyFiles
+      .filter(f => Boolean(f.url))
+      .map(f => ({
+        id: f.id,
+        name: f.name,
+        size: f.size,
+        type: f.type,
+        url: f.url,
+        uploadedAt: f.uploadedAt || new Date().toISOString(),
+        uploadedBy: f.uploadedBy || currentStaff.name,
+        category: f.category || 'Revision Redlines',
+        isRevisionAttachment: true,
+        revisionNumber: currentRevNumber
+      }));
+
+    onSubmitRevision(
+      task.jobId,
+      task.id,
+      feedbackNote.trim(),
+      targetDrafterName,
+      cleanAttachments.length > 0 ? cleanAttachments : undefined
+    );
     onClose();
   };
 
   return (
-    <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
+    <div
+      onPaste={handlePasteFiles}
+      className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto"
+    >
       <div className="bg-white w-full max-w-xl rounded-2xl shadow-2xl border border-amber-300 overflow-hidden my-6 animate-in zoom-in-95 duration-150 flex flex-col max-h-[90vh]">
         
         {/* Modal Header */}
@@ -353,17 +593,182 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
               rows={4}
               placeholder={`Specify what ${targetDrafterName} needs to correct or adjust before you can sign off and approve...`}
               className={`w-full p-3 rounded-xl border text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none transition leading-relaxed ${
-                errorMsg ? 'border-red-400 bg-red-50/20' : 'border-slate-300 bg-slate-50/50 focus:bg-white'
+                errorMsg && !feedbackNote.trim() ? 'border-red-400 bg-red-50/20' : 'border-slate-300 bg-slate-50/50 focus:bg-white'
               }`}
             />
+          </div>
 
-            {errorMsg && (
-              <p className="text-red-600 font-semibold flex items-center gap-1 text-[11px]">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>{errorMsg}</span>
-              </p>
+          {/* Attach Revision Files / Redlines Section (Drag & Drop, File Picker, or Paste Screenshot) */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOver(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOver(false);
+            }}
+            onDrop={handleDropFiles}
+            className={`p-4 rounded-xl border-2 border-dashed space-y-3 transition ${
+              isDraggingOver
+                ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-200'
+                : 'bg-amber-50/40 border-amber-300/80 hover:border-amber-400'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h4 className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
+                  <Paperclip className="w-4 h-4 text-amber-600" />
+                  <span>
+                    Attach Revision Files / Redlines
+                    {attachedFiles.length > 0 && (
+                      <span className="ml-1 text-amber-800">
+                        ({readyFiles.length}{isUploading ? ` of ${attachedFiles.length}` : ''})
+                      </span>
+                    )}
+                  </span>
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Upload, drag &amp; drop, or paste (Ctrl+V) redlined PDFs, markup photos, or CAD/DWG files to send back to <strong>{targetDrafterName}</strong> (up to 35 MB each).
+                </p>
+              </div>
+
+              <label className="flex items-center gap-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg shadow-2xs cursor-pointer transition shrink-0">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Attach Files</span>
+                <input
+                  type="file"
+                  multiple
+                  onChange={handleFileInputChange}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {attachedFiles.length === 0 ? (
+              <div className="text-center py-2 text-[11px] text-slate-500">
+                {isDraggingOver ? (
+                  <span className="font-bold text-amber-800">Drop files here to attach to Revision #{currentRevNumber}</span>
+                ) : (
+                  <span>Optional — drag &amp; drop files here or click <strong>Attach Files</strong></span>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1.5 pt-2 border-t border-amber-200/80">
+                {attachedFiles.map((file) => {
+                  const isFileUploading = file.uploadStatus === 'uploading';
+                  const isFileError = file.uploadStatus === 'error';
+                  return (
+                    <div
+                      key={file.id}
+                      className={`p-2 rounded-lg border text-xs shadow-2xs ${
+                        isFileError
+                          ? 'bg-red-50 border-red-200'
+                          : isFileUploading
+                          ? 'bg-amber-50 border-amber-200'
+                          : 'bg-white border-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {isFileUploading ? (
+                            <Loader2 className="w-4 h-4 text-amber-600 animate-spin shrink-0" />
+                          ) : isFileError ? (
+                            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                          ) : (
+                            <FileCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold text-slate-800 block truncate" title={file.name}>
+                              {file.name}
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10px] text-slate-400 font-mono">{file.size}</span>
+                              {isFileUploading && (
+                                <span className="text-[10px] text-amber-700 font-semibold">
+                                  Uploading to cloud ({file.uploadProgress}%)...
+                                </span>
+                              )}
+                              {file.uploadStatus === 'ready' && (
+                                <span className="text-[10px] text-emerald-700 font-semibold">
+                                  Ready to send
+                                </span>
+                              )}
+                              {isFileError && (
+                                <span className="text-[10px] text-red-700 font-semibold">
+                                  {file.uploadError || 'Upload failed'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {file.uploadStatus === 'ready' && file.url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewFile({
+                                  id: file.id,
+                                  name: file.name,
+                                  url: file.url || '',
+                                  size: file.size,
+                                  type: file.type,
+                                  title: `Revision #${currentRevNumber} Attachment: ${file.name}`,
+                                  category: 'Revision Redlines',
+                                  uploadedAt: file.uploadedAt,
+                                  authorDrafter: currentStaff.name
+                                })
+                              }
+                              className="p-1 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded transition cursor-pointer"
+                              title="Preview attached file"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {isFileError && file.rawFile && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetryFile(file.id)}
+                              className="bg-red-600 hover:bg-red-700 text-white text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFile(file.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 rounded transition cursor-pointer"
+                            title="Remove attached file"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {isFileUploading && (
+                        <div className="mt-1.5 w-full h-1 bg-amber-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-amber-600 rounded-full transition-all duration-200"
+                            style={{ width: `${Math.max(8, file.uploadProgress)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
+
+          {errorMsg && (
+            <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded-xl font-semibold flex items-center gap-2 text-[11px]">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
 
           {/* Revision Workflow Notice */}
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-[11px] text-slate-600 space-y-1">
@@ -379,6 +784,11 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
               ) : (
                 <li>
                   Status changes to <strong className="text-amber-700">"Revision Requested (Rev #{currentRevNumber})"</strong> on both your workspace and the drafter's board.
+                </li>
+              )}
+              {readyFiles.length > 0 && (
+                <li>
+                  <strong className="text-amber-800">{readyFiles.length} attached revision file{readyFiles.length === 1 ? '' : 's'}</strong> will be delivered directly to <strong>{targetDrafterName}</strong> inside the revision banner and task files tray.
                 </li>
               )}
               <li>A direct revision alert and notification is sent to <strong>{targetDrafterName}</strong>.</li>
@@ -398,14 +808,32 @@ export const RequestRevisionModal: React.FC<RequestRevisionModalProps> = ({
 
             <button
               type="submit"
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white font-bold transition flex items-center gap-2 shadow-sm cursor-pointer active:scale-95"
+              disabled={isUploading}
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold transition flex items-center gap-2 shadow-sm cursor-pointer active:scale-95"
             >
-              <Send className="w-4 h-4" />
-              <span>Submit Revision Request to {targetDrafterName}</span>
+              {isUploading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              <span>
+                {isUploading
+                  ? `Uploading ${uploadingCount} File${uploadingCount === 1 ? '' : 's'}...`
+                  : readyFiles.length > 0
+                  ? `Submit Revision + ${readyFiles.length} File${readyFiles.length === 1 ? '' : 's'} to ${targetDrafterName}`
+                  : `Submit Revision Request to ${targetDrafterName}`}
+              </span>
             </button>
           </div>
         </form>
       </div>
+
+      {previewFile && (
+        <UniversalFileViewerModal
+          file={previewFile}
+          onClose={() => setPreviewFile(null)}
+        />
+      )}
     </div>
   );
 };

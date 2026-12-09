@@ -14,12 +14,15 @@ import {
   Mail,
   RefreshCw,
   Loader2,
-  CloudCheck
+  CloudCheck,
+  Eye,
+  Download
 } from 'lucide-react';
 import { Job, DelegatedWorkItem, DeliverableFile, TaskAttachment, StaffUser } from '../types';
 import { STAFF_USERS } from '../data/mockData';
 import { DELEGATION_COMPLETION_TEMPLATES } from '../data/delegationEmailTemplates';
-import { processFileForAttachment } from '../utils/attachmentUtils';
+import { processFileForAttachment, downloadFileFromUrl } from '../utils/attachmentUtils';
+import { UniversalFileViewerModal, ViewableFile } from './UniversalFileViewerModal';
 
 export interface CompleteTaskPayload {
   jobId: string;
@@ -114,6 +117,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [previewRevisionFile, setPreviewRevisionFile] = useState<ViewableFile | null>(null);
   const modalSessionRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -130,6 +134,7 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     setIsDraggingOver(false);
     setIsSubmitting(false);
     setErrorMsg('');
+    setPreviewRevisionFile(null);
 
     // Detect most appropriate initial template based on task properties
     let initialTemplateId = 'preliminary_plan_completed';
@@ -566,24 +571,83 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
         <form onSubmit={handleSubmit} className="p-6 space-y-5 text-xs text-slate-700 overflow-y-auto flex-1">
           
           {/* Revision Instructions Alert if Revision Requested */}
-          {(task.status === 'Revision Requested' || task.revisionRequested) && (
-            <div className="bg-amber-50 border-2 border-amber-400 rounded-xl p-3.5 space-y-1.5 text-amber-950 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wide text-amber-900">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping"></span>
-                  <span>Revision Request from {task.revisionRequestedBy || delegator}</span>
+          {(task.status === 'Revision Requested' || task.revisionRequested) && (() => {
+            const revFiles = (task.attachments || []).filter(att => att.isRevisionAttachment);
+            return (
+              <div className="bg-amber-50 border-2 border-amber-400 rounded-xl p-3.5 space-y-2 text-amber-950 shadow-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-black text-xs uppercase tracking-wide text-amber-900">
+                    <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping"></span>
+                    <span>Revision Request from {task.revisionRequestedBy || delegator}</span>
+                  </div>
+                  {task.revisionRequestedAt && (
+                    <span className="text-[10px] text-amber-800 font-mono">
+                      {new Date(task.revisionRequestedAt).toLocaleDateString()}
+                    </span>
+                  )}
                 </div>
-                {task.revisionRequestedAt && (
-                  <span className="text-[10px] text-amber-800 font-mono">
-                    {new Date(task.revisionRequestedAt).toLocaleDateString()}
-                  </span>
+                <div className="bg-white/90 p-3 rounded-lg border border-amber-300 text-xs leading-relaxed font-medium">
+                  "{task.revisionNotes || task.notes || 'Please make the requested adjustments and upload new deliverable files.'}"
+                </div>
+                {revFiles.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900 flex items-center gap-1">
+                      <Paperclip className="w-3 h-3 text-amber-700" />
+                      <span>Attached Revision Files &amp; Redlines ({revFiles.length})</span>
+                    </span>
+                    <div className="space-y-1">
+                      {revFiles.map((file) => (
+                        <div
+                          key={file.id}
+                          className="flex items-center justify-between p-2 bg-white rounded-lg border border-amber-300 text-xs shadow-2xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <FileText className="w-4 h-4 text-amber-700 shrink-0" />
+                            <div className="min-w-0">
+                              <p className="font-bold text-slate-900 truncate" title={file.name}>{file.name}</p>
+                              <span className="text-[10px] text-slate-500 font-mono">
+                                Rev #{file.revisionNumber || task.revisionCount || 1} • {file.size}
+                              </span>
+                            </div>
+                          </div>
+                          {file.url && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewRevisionFile({
+                                  id: file.id,
+                                  name: file.name,
+                                  url: file.url || '',
+                                  size: file.size,
+                                  type: file.type,
+                                  title: `Revision #${file.revisionNumber || task.revisionCount || 1}: ${file.name}`,
+                                  category: 'Revision Redlines',
+                                  uploadedAt: file.uploadedAt || task.revisionRequestedAt,
+                                  authorDrafter: file.uploadedBy || task.revisionRequestedBy || delegator
+                                })}
+                                className="px-2 py-1 text-[10px] font-bold text-amber-900 bg-amber-50 hover:bg-amber-100 rounded-md transition flex items-center gap-1 cursor-pointer border border-amber-300"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>View</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => downloadFileFromUrl(file.url || '', file.name)}
+                                className="px-2 py-1 text-[10px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition flex items-center gap-1 cursor-pointer border border-slate-200"
+                                title="Download revision file"
+                              >
+                                <Download className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
-              <div className="bg-white/90 p-3 rounded-lg border border-amber-300 text-xs leading-relaxed font-medium">
-                "{task.revisionNotes || task.notes || 'Please make the requested adjustments and upload new deliverable files.'}"
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Task Context Card */}
           <div className="bg-indigo-50/60 border border-indigo-200/80 rounded-xl p-4 space-y-2">
@@ -1068,6 +1132,13 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
         </div>
 
       </div>
+
+      {previewRevisionFile && (
+        <UniversalFileViewerModal
+          file={previewRevisionFile}
+          onClose={() => setPreviewRevisionFile(null)}
+        />
+      )}
     </div>
   );
 };
