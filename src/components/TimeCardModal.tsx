@@ -831,7 +831,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                       <div>
                         <span className="text-[10px] uppercase font-semibold text-slate-500">Base Hourly Rate</span>
                         <p className="text-base font-bold font-mono text-slate-900">
-                          ${targetStaff.hourlyRate || 75}.00<span className="text-xs text-slate-500 font-normal">/hr</span>
+                          ${(typeof targetStaff.hourlyRate === 'number' && Number.isFinite(targetStaff.hourlyRate) ? targetStaff.hourlyRate : 75).toFixed(2)}<span className="text-xs text-slate-500 font-normal">/hr</span>
                         </p>
                       </div>
                     </div>
@@ -1222,7 +1222,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                           {sortedShifts.map((shift) => {
                             const workSec = calculateShiftWorkSeconds(shift, nowMs);
                             const workHours = (workSec / 3600).toFixed(2);
-                            const rate = targetStaff.hourlyRate || 75;
+                            const rate = typeof targetStaff.hourlyRate === 'number' && Number.isFinite(targetStaff.hourlyRate) ? targetStaff.hourlyRate : 75;
                             const pay = (parseFloat(workHours) * rate).toFixed(2);
 
                             return (
@@ -1700,7 +1700,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                               </div>
                             </td>
                             <td className="py-3 px-3 text-right font-mono font-medium text-slate-800">
-                              ${staff.hourlyRate || 75}.00
+                              ${(typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75).toFixed(2)}
                             </td>
                             <td className="py-3 px-3 text-right font-mono text-slate-700">
                               {summary.shifts.length}
@@ -1793,7 +1793,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                 <div>
                   <h3 className="text-sm font-bold">Edit Shift Punch Record</h3>
                   <p className="text-[11px] text-slate-400">
-                    {isFinRestricted ? targetStaff.name : `${targetStaff.name} • $${targetStaff.hourlyRate || 75}/hr`}
+                    {isFinRestricted ? targetStaff.name : `${targetStaff.name} • $${(typeof targetStaff.hourlyRate === 'number' && Number.isFinite(targetStaff.hourlyRate) ? targetStaff.hourlyRate : 75).toFixed(2)}/hr`}
                   </p>
                 </div>
               </div>
@@ -1987,7 +1987,7 @@ export const TimeCardModal: React.FC<TimeCardModalProps> = ({
                             const [oh, om] = editClockOut.split(':').map(Number);
                             const totalMins = Math.max(0, (oh * 60 + om) - (ih * 60 + im));
                             const netMins = Math.max(0, totalMins - editBreakMinutes);
-                            const rate = targetStaff.hourlyRate || 75;
+                            const rate = typeof targetStaff.hourlyRate === 'number' && Number.isFinite(targetStaff.hourlyRate) ? targetStaff.hourlyRate : 75;
                             return `$${((netMins / 60) * rate).toFixed(2)}`;
                           })()}
                         </span>

@@ -215,7 +215,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     phone: string;
     role: 'admin' | 'drafter_lead' | 'drafter';
     department: StaffDepartment;
-    hourlyRate: number;
+    hourlyRate: string;
     status: 'active' | 'inactive';
     preferredLayout: 'grid' | 'board' | 'table';
     canAccessFinancials: boolean;
@@ -234,7 +234,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     phone: '',
     role: 'drafter',
     department: 'Drafting',
-    hourlyRate: 75,
+    hourlyRate: '75',
     status: 'active',
     preferredLayout: 'grid',
     canAccessFinancials: false,
@@ -273,7 +273,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
       phone: '(555) 000-0000',
       role: 'drafter',
       department: 'Drafting',
-      hourlyRate: 85,
+      hourlyRate: '85',
       status: 'active',
       preferredLayout: 'grid',
       canAccessFinancials: false,
@@ -293,6 +293,10 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     setFormError(null);
     setIsCreatingNew(false);
     setEditingStaff(staff);
+    const initialRate =
+      typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) && staff.hourlyRate >= 0
+        ? String(staff.hourlyRate)
+        : '85';
     setFormData({
       id: staff.id,
       name: staff.name || '',
@@ -301,7 +305,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
       phone: staff.phone || '(555) 000-0000',
       role: staff.role || 'drafter',
       department: staff.department || 'Drafting',
-      hourlyRate: typeof staff.hourlyRate === 'number' && !Number.isNaN(staff.hourlyRate) ? staff.hourlyRate : 85,
+      hourlyRate: initialRate,
       status: staff.status || 'active',
       preferredLayout: staff.preferredLayout || 'grid',
       canAccessFinancials: Boolean(staff.canAccessFinancials),
@@ -345,9 +349,17 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     }
 
     const baseRecord: Partial<StaffUser> = isCreatingNew ? {} : (editingStaff || {});
-    const safeRate = Number.isFinite(Number(formData.hourlyRate)) && Number(formData.hourlyRate) >= 0
-      ? Number(formData.hourlyRate)
-      : 0;
+    const trimmedRate = String(formData.hourlyRate ?? '').trim();
+    if (trimmedRate === '') {
+      setFormError('Please enter a valid hourly billing rate (0 or greater) before saving.');
+      return;
+    }
+    const parsedRate = Number(trimmedRate);
+    if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+      setFormError('Hourly billing rate must be a valid number greater than or equal to 0.');
+      return;
+    }
+    const safeRate = Math.round(parsedRate * 100) / 100;
 
     const payload: StaffUser = {
       ...baseRecord,
@@ -825,7 +837,10 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
                             <span>{staff.phone || '(555) 000-0000'}</span>
                           </span>
                           <span className="font-mono text-emerald-400 font-bold">
-                            ${staff.hourlyRate || 75}/hr
+                            ${(() => {
+                              const rate = typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75;
+                              return Number.isInteger(rate) ? rate : rate.toFixed(2);
+                            })()}/hr
                           </span>
                         </div>
                       </div>
@@ -1237,7 +1252,8 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
             </div>
 
             {/* Drawer Body Form */}
-            <form onSubmit={handleSaveForm} noValidate className="flex-1 overflow-y-auto p-6 space-y-5 text-xs">
+            <form onSubmit={handleSaveForm} noValidate className="flex-1 flex flex-col min-h-0 text-xs">
+              <div className="flex-1 overflow-y-auto p-6 space-y-5">
               
               {/* Quick Role Presets */}
               <div>
@@ -1324,11 +1340,17 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
                   <div className="relative">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-mono">$</span>
                     <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={Number.isNaN(formData.hourlyRate) ? '' : formData.hourlyRate}
-                      onChange={(e) => setFormData(prev => ({ ...prev, hourlyRate: e.target.value === '' ? 0 : Number(e.target.value) }))}
+                      type="text"
+                      inputMode="decimal"
+                      autoComplete="off"
+                      value={formData.hourlyRate}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(/[^0-9.]/g, '');
+                        const parts = raw.split('.');
+                        const clean = parts.length > 2 ? `${parts[0]}.${parts.slice(1).join('')}` : raw;
+                        setFormData(prev => ({ ...prev, hourlyRate: clean }));
+                      }}
+                      placeholder="e.g. 25"
                       className="w-full pl-7 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
                   </div>
@@ -1517,9 +1539,10 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
                   <span>{formError}</span>
                 </div>
               )}
+              </div>
 
-              {/* Form Buttons */}
-              <div className="pt-4 border-t border-slate-800 flex items-center justify-end gap-2.5">
+              {/* Sticky Form Buttons Footer */}
+              <div className="px-6 py-4 bg-slate-950 border-t border-slate-800 flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   disabled={isSavingForm}

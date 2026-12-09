@@ -224,7 +224,8 @@ const DevProjectCardItem: React.FC<DevProjectCardItemProps> = ({
   // Total today including live running time
   const todayTotalSec = entriesTodaySec + liveElapsedSec;
   const totalHoursDec = (todayTotalSec / 3600).toFixed(2);
-  const estimatedValue = (parseFloat(totalHoursDec) * (currentStaff.hourlyRate || 150)).toFixed(2);
+  const effectiveRate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
+  const estimatedValue = (parseFloat(totalHoursDec) * effectiveRate).toFixed(2);
 
   return (
     <div
@@ -248,7 +249,7 @@ const DevProjectCardItem: React.FC<DevProjectCardItemProps> = ({
                 {card.projectType}
               </h4>
               <span className="text-[10px] text-slate-400">
-                Billing Rate: ${currentStaff.hourlyRate || 150}/hr
+                Billing Rate: ${Number.isInteger(effectiveRate) ? effectiveRate : effectiveRate.toFixed(2)}/hr
               </span>
             </div>
           </div>
@@ -451,7 +452,8 @@ const DevProjectListItem: React.FC<DevProjectCardItemProps> = ({
 
   const todayTotalSec = entriesTodaySec + liveElapsedSec;
   const totalHoursDec = (todayTotalSec / 3600).toFixed(2);
-  const estimatedValue = (parseFloat(totalHoursDec) * (currentStaff.hourlyRate || 150)).toFixed(2);
+  const effectiveRate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
+  const estimatedValue = (parseFloat(totalHoursDec) * effectiveRate).toFixed(2);
 
   return (
     <div
@@ -490,7 +492,7 @@ const DevProjectListItem: React.FC<DevProjectCardItemProps> = ({
             )}
           </div>
           <span className="text-[11px] text-slate-400">
-            Billing Rate: ${currentStaff.hourlyRate || 150}/hr
+            Billing Rate: ${Number.isInteger(effectiveRate) ? effectiveRate : effectiveRate.toFixed(2)}/hr
           </span>
         </div>
       </div>
@@ -746,7 +748,7 @@ export const GregDevProjectCardsSection: React.FC<GregDevProjectCardsSectionProp
     const endMs = Date.now();
     const durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
     const hours = durationSeconds / 3600;
-    const rate = currentStaff.hourlyRate || 150;
+    const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
     const billableAmount = Number((hours * rate).toFixed(2));
     const todayStr = getLocalDateString(new Date());
 

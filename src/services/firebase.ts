@@ -1165,6 +1165,25 @@ export async function seedInitialJobsToFirestore(initialJobs: Job[]): Promise<vo
 // STAFF SYNCHRONIZATION
 // ----------------------------------------------------
 
+function normalizeStaffDoc(rawData: Record<string, any>, docId: string): StaffUser {
+  const rawRate = rawData.hourlyRate !== undefined ? rawData.hourlyRate : rawData.hourly_rate;
+  let normalizedRate: number | undefined = undefined;
+  if (typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0) {
+    normalizedRate = rawRate;
+  } else if (typeof rawRate === 'string' && rawRate.trim() !== '') {
+    const parsed = Number(rawRate.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      normalizedRate = parsed;
+    }
+  }
+
+  return {
+    ...(rawData as StaffUser),
+    id: docId,
+    ...(normalizedRate !== undefined ? { hourlyRate: normalizedRate } : {})
+  };
+}
+
 export function subscribeToStaff(
   onUpdate: (staff: StaffUser[]) => void,
   onSeedNeeded: () => void
@@ -1179,7 +1198,7 @@ export function subscribeToStaff(
         } else {
           const staff: StaffUser[] = [];
           snapshot.forEach((docSnap) => {
-            staff.push({ ...(docSnap.data() as StaffUser), id: docSnap.id });
+            staff.push(normalizeStaffDoc(docSnap.data() as Record<string, any>, docSnap.id));
           });
           onUpdate(staff);
         }
@@ -1201,8 +1220,20 @@ export async function saveStaffToFirestore(staffUser: StaffUser): Promise<void> 
     ? rawId
     : `staff-${rawId.replace(/[^a-zA-Z0-9_\-#]/g, '-').replace(/-+/g, '-').slice(0, 80) || Date.now()}`;
   const path = `staff/${safeDocId}`;
-  // Strip any undefined optional properties so Firestore setDoc never rejects the write
-  const sanitized = JSON.parse(JSON.stringify({ ...staffUser, id: safeDocId }));
+  // Strip any undefined optional properties and keep hourlyRate / hourly_rate synchronized as finite numbers
+  const rawRate = staffUser.hourlyRate;
+  const parsedRate =
+    typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0
+      ? rawRate
+      : typeof rawRate === 'string' && String(rawRate).trim() !== '' && Number.isFinite(Number(rawRate)) && Number(rawRate) >= 0
+      ? Number(rawRate)
+      : undefined;
+  const payloadWithRate: Record<string, any> = {
+    ...staffUser,
+    id: safeDocId,
+    ...(parsedRate !== undefined ? { hourlyRate: parsedRate, hourly_rate: parsedRate } : {})
+  };
+  const sanitized = JSON.parse(JSON.stringify(payloadWithRate));
   const retryDelaysMs = [0, 400, 1100];
   let lastError: unknown = null;
 
@@ -1220,6 +1251,21 @@ export async function saveStaffToFirestore(staffUser: StaffUser): Promise<void> 
   }
 
   handleFirestoreError(lastError, OperationType.WRITE, path);
+}
+
+export async function updateStaffFieldsInFirestore(
+  staffId: string,
+  fields: Record<string, any>
+): Promise<void> {
+  if (!db || !staffId) return;
+  const rawId = String(staffId).trim();
+  if (!/^[a-zA-Z0-9_\-#]+$/.test(rawId) || rawId.length > 128) return;
+  const sanitized = JSON.parse(JSON.stringify(fields));
+  try {
+    await setDoc(doc(db, 'staff', rawId), sanitized, { merge: true });
+  } catch (err) {
+    console.warn(`[Firestore] Targeted staff field update failed for ${rawId}:`, err);
+  }
 }
 
 export async function seedStaffToFirestore(staffList: StaffUser[]): Promise<void> {
@@ -1445,21 +1491,35 @@ export async function purgeDummyDataFromFirestore(): Promise<void> {
     // 2. Preserve and verify real staff users (core + all real accounts, plus auto-recover any
     // previously purged real drafter like James or Aaron whose real activity exists in Firestore)
     try {
-      // Ensure valid active core staff exist in Firestore if needed
-      for (const core of STAFF_USERS) {
-        if (isStaffDeleted(core)) continue;
-        const staffRef = doc(db, 'staff', core.id);
-        const snap = await getDoc(staffRef).catch(() => null);
-        if (!snap || !snap.exists()) {
-          await setDoc(staffRef, core, { merge: true }).catch(() => {});
-        }
-      }
-
-      // Recover James (or Aaron) ONLY if their staff doc was previously wiped by the legacy purge
-      // AND they have real activity in time_cards, jobs (delegations/assignments/time_logs), or discussions.
+      // Read existing staff docs once first; NEVER overwrite existing docs or seed defaults on transient read failures
       const existingStaffSnap = await getDocs(collection(db, 'staff')).catch(() => null);
       if (existingStaffSnap) {
-        const existingDocs = existingStaffSnap.docs.map(d => ({ ...(d.data() as StaffUser), id: d.id }));
+        const existingDocs = existingStaffSnap.docs.map(d => normalizeStaffDoc(d.data() as Record<string, any>, d.id));
+
+        for (const core of STAFF_USERS) {
+          if (isStaffDeleted(core)) continue;
+          const coreEmail = (core.email || '').toLowerCase().trim();
+          const coreName = (core.name || '').toLowerCase().trim();
+          const alreadyExists = existingDocs.some(s => {
+            const sEmail = (s.email || '').toLowerCase().trim();
+            const sName = (s.name || '').toLowerCase().trim();
+            return (
+              s.id === core.id ||
+              (Boolean(coreEmail) && Boolean(sEmail) && sEmail === coreEmail) ||
+              (Boolean(coreName) && sName === coreName)
+            );
+          });
+          if (!alreadyExists) {
+            const staffRef = doc(db, 'staff', core.id);
+            const snap = await getDoc(staffRef).catch(() => null);
+            if (snap && !snap.exists()) {
+              await setDoc(staffRef, { ...core, hourly_rate: core.hourlyRate }, { merge: true }).catch(() => {});
+            }
+          }
+        }
+
+        // Recover James (or Aaron) ONLY if their staff doc was previously wiped by the legacy purge
+        // AND they have real activity in time_cards, jobs (delegations/assignments/time_logs), or discussions.
         const recoveryTargets = ['james', 'aaron'];
         const missingTargets = recoveryTargets.filter(targetFirst =>
           !existingDocs.some(s => {
@@ -2017,7 +2077,7 @@ export async function syncAuthToStaffUser(
       let unlinkedNameMatch: StaffUser | undefined;
 
       staffSnap.forEach((d) => {
-        const s = { ...(d.data() as StaffUser), id: d.id };
+        const s = normalizeStaffDoc(d.data() as Record<string, any>, d.id);
         const sEmail = (s.email || '').toLowerCase().trim();
         const sName = (s.name || '').toLowerCase().trim();
 
@@ -2105,10 +2165,9 @@ export async function syncAuthToStaffUser(
           lastLoginAt: nowIso
         };
 
-    // If user is owner, ensure superadmin privileges
+    // If user is owner, ensure superadmin privileges without overwriting customized fields like hourlyRate
     if (isOwnerEmail) {
-      const updated: StaffUser = {
-        ...matched,
+      const ownerPatch: Record<string, any> = {
         email: userEmail,
         role: 'admin',
         title: matched.title || 'Owner & Principal Architect',
@@ -2123,13 +2182,12 @@ export async function syncAuthToStaffUser(
         canAccessPayroll: true,
         ...presenceFields
       };
-      await saveStaffToFirestore(updated);
-      return updated;
+      await updateStaffFieldsInFirestore(matched.id, ownerPatch);
+      return { ...matched, ...ownerPatch };
     }
-    // If user is Kyle, ensure Lead PM capabilities are preserved and never downgraded
+    // If user is Kyle, ensure Lead PM capabilities are preserved without overwriting customized fields like hourlyRate
     if (isKyle) {
-      const updatedKyle: StaffUser = {
-        ...matched,
+      const kylePatch: Record<string, any> = {
         email: matched.email || userEmail,
         name: matched.name || resolvedDisplayName || 'Kyle Edmonson',
         title: matched.title || 'Lead Project Manager & Senior Drafter',
@@ -2144,12 +2202,11 @@ export async function syncAuthToStaffUser(
         canManageRoadblocks: matched.canManageRoadblocks !== undefined ? matched.canManageRoadblocks : true,
         ...presenceFields
       };
-      await saveStaffToFirestore(updatedKyle);
-      return updatedKyle;
+      await updateStaffFieldsInFirestore(matched.id, kylePatch);
+      return { ...matched, ...kylePatch };
     }
-    // For Ethan, Drew, Jason, and all other staff: preserve capabilities & update live presence
-    const updatedMatched: StaffUser = {
-      ...matched,
+    // For Ethan, Drew, Jason, and all other staff: preserve capabilities & hourlyRate, update live presence only
+    const matchedPatch: Record<string, any> = {
       name: matched.name || pendingName || resolvedDisplayName || user.email?.split('@')[0] || 'Staff Member',
       email: matched.email || userEmail,
       status: 'active',
@@ -2158,8 +2215,8 @@ export async function syncAuthToStaffUser(
         : (isJason || isDrew || isEthan),
       ...presenceFields
     };
-    await saveStaffToFirestore(updatedMatched);
-    return updatedMatched;
+    await updateStaffFieldsInFirestore(matched.id, matchedPatch);
+    return { ...matched, ...matchedPatch };
   }
 
   // Create fresh active staff profile for new or re-registering user immediately

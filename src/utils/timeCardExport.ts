@@ -739,7 +739,7 @@ export function getEmployeeRangeSummary(
 
   const regularHours = Math.min(regularHourThreshold, totalShiftHours);
   const overtimeHours = Math.max(0, Math.round((totalShiftHours - regularHourThreshold) * 100) / 100);
-  const rate = staff.hourlyRate || 75;
+  const rate = typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75;
   const regularPay = regularHours * rate;
   const overtimePay = overtimeHours * (rate * 1.5);
   const estimatedGrossPay = Math.round((regularPay + overtimePay) * 100) / 100;
@@ -847,7 +847,7 @@ export function getEmployeeWeeklySummary(
 
   const regularHours = Math.min(40, totalShiftHours);
   const overtimeHours = Math.max(0, Math.round((totalShiftHours - 40) * 100) / 100);
-  const rate = staff.hourlyRate || 75;
+  const rate = typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75;
   const regularPay = regularHours * rate;
   const overtimePay = overtimeHours * (rate * 1.5);
   const estimatedGrossPay = Math.round((regularPay + overtimePay) * 100) / 100;
@@ -894,7 +894,7 @@ export function getEmployeeAllTimeSummary(
 
   const regularHours = Math.min(40, totalShiftHours);
   const overtimeHours = Math.max(0, Math.round((totalShiftHours - 40) * 100) / 100);
-  const rate = staff.hourlyRate || 75;
+  const rate = typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75;
   const regularPay = regularHours * rate;
   const overtimePay = overtimeHours * (rate * 1.5);
   const estimatedGrossPay = Math.round((regularPay + overtimePay) * 100) / 100;
@@ -1004,7 +1004,7 @@ export function exportSingleEmployeeTimeCardCSV(
     (timerSessions.reduce((sum, s) => sum + (s.durationSeconds || 0), 0) / 3600) * 100
   ) / 100;
 
-  const rate = staff.hourlyRate || 75;
+  const rate = typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75;
   const headers = excludeFinancials
     ? [
         'Date',

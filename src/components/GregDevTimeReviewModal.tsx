@@ -284,7 +284,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
     }
 
     const durationSeconds = Math.round(hoursNum * 3600);
-    const rate = currentStaff.hourlyRate || 150;
+    const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
     const billableAmount = Number((hoursNum * rate).toFixed(2));
 
     const newEntry: GregDevTimeEntry = {
@@ -626,7 +626,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
                 <div>
                   <label className="block text-[10px] uppercase font-bold text-slate-600 mb-1">Estimated Value</label>
                   <div className="px-2.5 py-1.5 bg-indigo-100/70 border border-indigo-200 rounded-lg text-xs font-bold text-indigo-900 font-mono">
-                    ${(parseFloat(manualHours || '0') * (currentStaff.hourlyRate || 150)).toFixed(2)}
+                    ${(parseFloat(manualHours || '0') * (typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150)).toFixed(2)}
                   </div>
                 </div>
               </div>
@@ -684,7 +684,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
                 ${totalGross.toFixed(2)}
               </p>
               <span className="text-[10px] text-slate-500">
-                @ ${currentStaff.hourlyRate || 150}/hr standard rate
+                @ ${(typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150).toFixed(2)}/hr standard rate
               </span>
             </div>
 
@@ -896,7 +896,7 @@ export const GregDevTimeReviewModal: React.FC<GregDevTimeReviewModalProps> = ({
                   <option value="project_asc">Project A–Z</option>
                 </select>
                 <span className="text-xs text-slate-500 font-mono font-bold">
-                  Rate: ${currentStaff.hourlyRate || 150}.00/hr
+                  Rate: ${(typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150).toFixed(2)}/hr
                 </span>
               </div>
             </div>

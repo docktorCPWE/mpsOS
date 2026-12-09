@@ -159,7 +159,7 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
       email: gregProfile?.email || 'arkcwd@gmail.com',
       role: 'admin',
       title: gregActualTitle,
-      hourlyRate: gregProfile?.hourlyRate || 150,
+      hourlyRate: typeof gregProfile?.hourlyRate === 'number' && Number.isFinite(gregProfile.hourlyRate) ? gregProfile.hourlyRate : 150,
       status: 'active',
       canAccessFinancials: true,
       canDelegate: true,

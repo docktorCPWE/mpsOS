@@ -33,6 +33,7 @@ import {
   seedInitialJobsToFirestore,
   subscribeToStaff,
   saveStaffToFirestore,
+  updateStaffFieldsInFirestore,
   deleteStaffFromFirestore,
   deleteDelegatedTaskFromFirestore,
   seedStaffToFirestore,
@@ -880,7 +881,8 @@ export default function App() {
             (a.phone || '') === (b.phone || '') &&
             a.role === b.role &&
             (a.department || '') === (b.department || '') &&
-            Number(a.hourlyRate || 0) === Number(b.hourlyRate || 0) &&
+            (typeof a.hourlyRate === 'number' && Number.isFinite(a.hourlyRate) ? a.hourlyRate : null) ===
+              (typeof b.hourlyRate === 'number' && Number.isFinite(b.hourlyRate) ? b.hourlyRate : null) &&
             (a.status || 'active') === (b.status || 'active') &&
             (a.preferredLayout || 'grid') === (b.preferredLayout || 'grid') &&
             Boolean(a.canAccessFinancials) === Boolean(b.canAccessFinancials) &&
@@ -942,6 +944,7 @@ export default function App() {
             }
           }
 
+          staffListRef.current = merged;
           setStaffList(merged);
           saveStoredStaff(merged);
 
@@ -1901,11 +1904,12 @@ export default function App() {
       const updatedList = prevList.map(s => {
         if (!isMatchStaff(s)) return s;
         const updatedStaff = { ...s, notificationPreferences: stamped };
-        saveStaffToFirestore(updatedStaff).catch(err =>
+        updateStaffFieldsInFirestore(s.id, { notificationPreferences: stamped }).catch(err =>
           console.warn('[Firestore] Error saving notification preferences:', err)
         );
         return updatedStaff;
       });
+      staffListRef.current = updatedList;
       saveStoredStaff(updatedList);
       return updatedList;
     });
@@ -2754,7 +2758,7 @@ export default function App() {
             const endMs = Date.now();
             const durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
             const hours = durationSeconds / 3600;
-            const rate = currentStaff.hourlyRate || 150;
+            const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
             const billableAmount = Number((hours * rate).toFixed(2));
 
             const log: GregDevTimeEntry = {
@@ -3248,7 +3252,7 @@ export default function App() {
           const curEndMs = Date.now();
           additionalSec = Math.max(1, Math.floor((curEndMs - startMs) / 1000));
           const hours = additionalSec / 3600;
-          const rate = currentStaff.hourlyRate || 150;
+          const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
           const billableAmount = Number((hours * rate).toFixed(2));
 
           const log: GregDevTimeEntry = {
@@ -3424,7 +3428,7 @@ export default function App() {
     if (hasValidStart && currentCard.activeTimerStart) {
       durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
       const hours = durationSeconds / 3600;
-      const rate = currentStaff.hourlyRate || 150;
+      const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
       const billableAmount = Number((hours * rate).toFixed(2));
       const todayStr = getLocalDateString(new Date(endMs));
 
@@ -3600,7 +3604,10 @@ export default function App() {
     const cleanStaff: StaffUser = {
       ...newStaff,
       email: (newStaff.email || '').trim().toLowerCase(),
-      name: (newStaff.name || '').trim()
+      name: (newStaff.name || '').trim(),
+      hourlyRate: typeof newStaff.hourlyRate === 'number' && Number.isFinite(newStaff.hourlyRate) && newStaff.hourlyRate >= 0
+        ? newStaff.hourlyRate
+        : 0
     };
     removeDeletedStaffId({ id: cleanStaff.id, email: cleanStaff.email });
     pendingStaffMutationRef.current[cleanStaff.id] = { atMs: Date.now(), staff: cleanStaff };
@@ -3610,6 +3617,7 @@ export default function App() {
       const updated = exists
         ? prev.map(s => (s.id === cleanStaff.id ? { ...s, ...cleanStaff } : s))
         : [...prev, cleanStaff];
+      staffListRef.current = updated;
       saveStoredStaff(updated);
       return updated;
     });
@@ -3625,23 +3633,40 @@ export default function App() {
 
   const handleUpdateStaff = async (updatedStaff: StaffUser): Promise<void> => {
     const normalizedEmail = (updatedStaff.email || '').trim().toLowerCase();
+    const normalizedName = (updatedStaff.name || '').trim().toLowerCase();
+    const cleanHourlyRate =
+      typeof updatedStaff.hourlyRate === 'number' && Number.isFinite(updatedStaff.hourlyRate) && updatedStaff.hourlyRate >= 0
+        ? updatedStaff.hourlyRate
+        : Number.isFinite(Number(updatedStaff.hourlyRate)) && Number(updatedStaff.hourlyRate) >= 0
+        ? Number(updatedStaff.hourlyRate)
+        : undefined;
     const prevList = staffListRef.current;
 
-    // Match exact document ID first, plus any duplicate doc sharing the exact same non-empty email
-    // so stale duplicate docs in Firestore cannot revert permission changes.
+    // Match exact document ID first, plus any duplicate doc sharing the exact same authUid,
+    // non-empty email, or exact full name (without conflicting distinct email) so stale
+    // duplicate docs in Firestore can never revert hourly rate or permission changes.
     const docsToPersist: StaffUser[] = [];
     let matchedPrimary = false;
 
     const nextList = prevList.map(s => {
+      const sEmail = (s.email || '').trim().toLowerCase();
+      const sName = (s.name || '').trim().toLowerCase();
       const idMatch = s.id === updatedStaff.id;
-      const emailMatch = Boolean(normalizedEmail) && Boolean(s.email) && s.email.trim().toLowerCase() === normalizedEmail;
-      if (idMatch || emailMatch) {
+      const uidMatch = Boolean(updatedStaff.authUid) && Boolean(s.authUid) && s.authUid === updatedStaff.authUid;
+      const emailMatch = Boolean(normalizedEmail) && Boolean(sEmail) && sEmail === normalizedEmail;
+      const nameDuplicateMatch =
+        Boolean(normalizedName) &&
+        sName === normalizedName &&
+        (!sEmail || !normalizedEmail || sEmail === normalizedEmail);
+
+      if (idMatch || uidMatch || emailMatch || nameDuplicateMatch) {
         if (idMatch) matchedPrimary = true;
         const mergedRecord: StaffUser = {
           ...s,
           ...updatedStaff,
           id: s.id,
           email: normalizedEmail || s.email,
+          hourlyRate: cleanHourlyRate !== undefined ? cleanHourlyRate : s.hourlyRate,
           // Never drop live account/session metadata during a profile or permission edit
           authUid: updatedStaff.authUid || s.authUid,
           emailVerified: updatedStaff.emailVerified ?? s.emailVerified,
@@ -3660,7 +3685,8 @@ export default function App() {
     if (!matchedPrimary) {
       const fallbackRecord: StaffUser = {
         ...updatedStaff,
-        email: normalizedEmail || updatedStaff.email
+        email: normalizedEmail || updatedStaff.email,
+        ...(cleanHourlyRate !== undefined ? { hourlyRate: cleanHourlyRate } : {})
       };
       docsToPersist.push(fallbackRecord);
       if (!nextList.some(s => s.id === fallbackRecord.id)) {
@@ -3676,6 +3702,7 @@ export default function App() {
 
     const primaryUpdated = docsToPersist.find(d => d.id === updatedStaff.id) || docsToPersist[0];
 
+    staffListRef.current = nextList;
     setStaffList(nextList);
     saveStoredStaff(nextList);
 
@@ -3729,7 +3756,7 @@ export default function App() {
         prev.name.toLowerCase() === staffId.toLowerCase();
       if (isMatch) {
         const updated = { ...prev, preferredLayout: layout };
-        saveStaffToFirestore(updated).catch(err => console.warn('[Firestore] Error saving layout pref:', err));
+        updateStaffFieldsInFirestore(prev.id, { preferredLayout: layout }).catch(err => console.warn('[Firestore] Error saving layout pref:', err));
         return updated;
       }
       return prev;
@@ -3742,11 +3769,12 @@ export default function App() {
           s.name.toLowerCase() === staffId.toLowerCase();
         if (isMatch) {
           const updated = { ...s, preferredLayout: layout };
-          saveStaffToFirestore(updated).catch(err => console.warn('[Firestore] Error saving layout pref:', err));
+          updateStaffFieldsInFirestore(s.id, { preferredLayout: layout }).catch(err => console.warn('[Firestore] Error saving layout pref:', err));
           return updated;
         }
         return s;
       });
+      staffListRef.current = updatedList;
       saveStoredStaff(updatedList);
       return updatedList;
     });
