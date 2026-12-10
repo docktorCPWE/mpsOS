@@ -1,4 +1,4 @@
-import { Job, JobActiveTimer, JobPausedTimer, DelegatedWorkItem, StaffUser, GregDevProjectCard, TimeCardShift } from '../types';
+import { Job, JobActiveTimer, JobPausedTimer, DelegatedWorkItem, StaffUser, GregDevProjectCard, TimeCardShift, TimeLog } from '../types';
 import { isStaffCurrentlyOnline } from '../data/mockData';
 import { isShiftForStaff } from './timeCardExport';
 
@@ -342,6 +342,32 @@ export function calculateStaffSecondsOnJob(
 }
 
 /**
+ * Canonical predicate determining whether a job TimeLog entry belongs to a specific delegated task.
+ * Shared across display calculations, inline task time edits, completion overrides, and session edits
+ * so duplicate or title-matched logs are always accounted for consistently.
+ */
+export function doesTimeLogMatchDelegatedTask(
+  tl: TimeLog | undefined | null,
+  task: DelegatedWorkItem | undefined | null
+): boolean {
+  if (!tl || !task) return false;
+  const taskId = String(task.id || '').trim();
+  const logTaskId = tl.delegatedTaskId ? String(tl.delegatedTaskId).trim() : '';
+  if (logTaskId) {
+    return taskId !== '' && logTaskId === taskId;
+  }
+  const titleLower = (task.componentTitle || '').trim().toLowerCase();
+  if (!titleLower) return false;
+  if (tl.delegatedTaskTitle && tl.delegatedTaskTitle.trim().toLowerCase() === titleLower) {
+    return true;
+  }
+  if (tl.taskDescription && tl.taskDescription.toLowerCase().includes(titleLower)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Calculate total seconds worked on a specific delegated work item.
  * Combines task.workedSeconds, any time logs explicitly tagged with task.id or matching task title,
  * and any currently running active timer(s) specifically on this task.
@@ -356,10 +382,7 @@ export function calculateDelegatedTaskWorkedSeconds(
 
   // If the job has time logs referencing this delegated task
   if (job && job.time_logs && job.time_logs.length > 0) {
-    const matchingLogs = job.time_logs.filter(
-      tl => tl.delegatedTaskId === task.id ||
-      (tl.taskDescription && task.componentTitle && tl.taskDescription.toLowerCase().includes(task.componentTitle.toLowerCase()))
-    );
+    const matchingLogs = job.time_logs.filter(tl => doesTimeLogMatchDelegatedTask(tl, task));
     const logSum = matchingLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
     // Ensure we don't undercount if time logs exist
     seconds = Math.max(seconds, logSum);

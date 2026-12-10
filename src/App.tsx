@@ -123,7 +123,8 @@ import {
   removeStaffFromTimerMap,
   withUpdatedJobTimers,
   doesSingleDrafterNameMatch,
-  doesTimerEntryMatchStaff
+  doesTimerEntryMatchStaff,
+  doesTimeLogMatchDelegatedTask
 } from './utils/timeUtils';
 
 const PHASES: JobPhase[] = [
@@ -745,6 +746,7 @@ export default function App() {
                 (cloudTask.revisionNotes || '') === (expected.revisionNotes || '') &&
                 (cloudTask.assignedTo || '') === (expected.assignedTo || '') &&
                 (cloudTask.completionNotes || '') === (expected.completionNotes || '') &&
+                (cloudTask.workedSeconds || 0) === (expected.workedSeconds || 0) &&
                 cloudHasAllExpectedAttachments
               );
 
@@ -1602,6 +1604,7 @@ export default function App() {
       timerClearedForKeys?: string[];
       timerPausedForKeys?: string[];
       timerResumedForKeys?: string[];
+      removedTimeLogIds?: string[];
     }
   ): Promise<boolean> => {
     const prevJobs = jobsRef.current;
@@ -1714,6 +1717,7 @@ export default function App() {
           Boolean(oldTask.isReviewed) !== Boolean(nextTask.isReviewed) ||
           Boolean(oldTask.revisionRequested) !== Boolean(nextTask.revisionRequested) ||
           (oldTask.completionNotes || '') !== (nextTask.completionNotes || '') ||
+          (oldTask.workedSeconds || 0) !== (nextTask.workedSeconds || 0) ||
           (oldTask.attachments?.length || 0) !== (nextTask.attachments?.length || 0)
         ) {
           recordPendingTaskMutation(safeJob.id, nextTask);
@@ -1815,14 +1819,29 @@ export default function App() {
         }
       }
 
+      const nextLogIds = new Set((safeJob.time_logs || []).map(l => String(l.id)));
+      const removedTimeLogIds = (prevJob.time_logs || [])
+        .map(l => String(l.id))
+        .filter(id => id && !nextLogIds.has(id));
+
+      const syncOptions: {
+        allowTimerClear?: boolean;
+        timerClearedForKeys?: string[];
+        removedTimeLogIds?: string[];
+      } = {};
+      if (clearedKeys.length > 0) {
+        syncOptions.timerClearedForKeys = clearedKeys;
+      } else if (allowTimerClear) {
+        syncOptions.allowTimerClear = true;
+      }
+      if (removedTimeLogIds.length > 0) {
+        syncOptions.removedTimeLogIds = removedTimeLogIds;
+      }
+
       updateJobsState(
         prevJobs => prevJobs.map(j => (j.id === safeJob.id ? safeJob : j)),
         safeJob.id,
-        clearedKeys.length > 0
-          ? { timerClearedForKeys: clearedKeys }
-          : allowTimerClear
-          ? { allowTimerClear: true }
-          : undefined
+        Object.keys(syncOptions).length > 0 ? syncOptions : undefined
       );
       return;
     }
@@ -5488,12 +5507,36 @@ export default function App() {
       ])
     );
 
+    const removedLogIdsDuringComplete: string[] = [];
+    if (
+      preCheckTask &&
+      payload.timeEntryMode === 'set_total' &&
+      (payload.loggedDurationSeconds !== undefined || payload.loggedHours !== undefined)
+    ) {
+      const preMatching = (targetJob.time_logs || []).filter(tl => doesTimeLogMatchDelegatedTask(tl, preCheckTask));
+      const desiredSec = payload.loggedDurationSeconds !== undefined
+        ? Math.max(0, Math.round(payload.loggedDurationSeconds))
+        : Math.max(0, Math.round((payload.loggedHours || 0) * 3600));
+      const keptId = desiredSec > 0 && preMatching.length > 0 ? String(preMatching[0].id) : '';
+      preMatching.forEach(tl => {
+        if (String(tl.id) !== keptId) {
+          removedLogIdsDuringComplete.push(String(tl.id));
+        }
+      });
+    }
+
     const saved = await updateJobsState(prevJobs =>
       prevJobs.map(j => {
         if (j.id === targetJobId && j.delegated_tasks) {
           const targetTask = j.delegated_tasks.find(t => String(t.id).trim() === String(payload.taskId).trim());
           targetTaskTitle = targetTask ? targetTask.componentTitle : '';
-          const manualLoggedSec = payload.loggedHours ? Math.round(payload.loggedHours * 3600) : 0;
+          const hasExplicitManualSec = payload.loggedDurationSeconds !== undefined || payload.loggedHours !== undefined;
+          const manualLoggedSec = payload.loggedDurationSeconds !== undefined
+            ? Math.max(0, Math.round(payload.loggedDurationSeconds))
+            : payload.loggedHours !== undefined
+            ? Math.max(0, Math.round(payload.loggedHours * 3600))
+            : 0;
+          const isSetTotalMode = hasExplicitManualSec && payload.timeEntryMode === 'set_total';
 
           const curActiveMap = getJobActiveTimersMap(j);
           const curPausedMap = getJobPausedTimersMap(j);
@@ -5528,7 +5571,19 @@ export default function App() {
             liveTimerSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
           }
 
-          const effectiveWorkedSec = manualLoggedSec > 0 ? manualLoggedSec : liveTimerSec;
+          const existingTaskLogSum = targetTask
+            ? (j.time_logs || [])
+                .filter(tl => doesTimeLogMatchDelegatedTask(tl, targetTask))
+                .reduce((acc, l) => acc + (l.durationSeconds || 0), 0)
+            : 0;
+
+          const effectiveAddedSec = isSetTotalMode
+            ? 0
+            : payload.timeEntryMode === 'add' && hasExplicitManualSec
+            ? liveTimerSec + manualLoggedSec
+            : manualLoggedSec > 0
+            ? manualLoggedSec
+            : liveTimerSec;
 
           let completedTaskRecord: DelegatedWorkItem | null = null;
           const updatedTasks = j.delegated_tasks.map(t => {
@@ -5537,7 +5592,7 @@ export default function App() {
               const existingAttachments = t.attachments || [];
               // Merge newly uploaded review attachments with full metadata
               const mergedAttachments = [...existingAttachments, ...payload.reviewFiles];
-              const curWorked = t.workedSeconds || 0;
+              const curWorked = Math.max(t.workedSeconds || 0, existingTaskLogSum);
 
               completedTaskRecord = {
                 ...t,
@@ -5546,7 +5601,7 @@ export default function App() {
                 completedBy: currentStaff.name,
                 completionNotes: payload.resolutionNotes,
                 attachments: mergedAttachments,
-                workedSeconds: curWorked + effectiveWorkedSec,
+                workedSeconds: isSetTotalMode ? manualLoggedSec : curWorked + effectiveAddedSec,
                 isReviewed: false,
                 revisionRequested: false,
                 activeTimerStart: undefined,
@@ -5572,37 +5627,72 @@ export default function App() {
             }
           }
 
-          // If user logged time spent during completion or had active timer running
+          // Update project time_logs cleanly (consolidating all task logs if user chose Set Total Task Time)
           const effectiveCompRate = j.hourly_rate || 85;
-          let updatedTimeLogs = j.time_logs || [];
-          if (manualLoggedSec > 0) {
-            const manualLog: TimeLog = {
-              id: `log-comp-${Date.now()}`,
-              drafterName: currentStaff.name,
-              startTime: new Date(Date.now() - manualLoggedSec * 1000).toISOString(),
-              endTime: nowIso,
-              durationSeconds: manualLoggedSec,
-              taskDescription: payload.loggedTaskDescription || `Completed task: ${targetTaskTitle}`,
-              hourlyRate: effectiveCompRate,
-              billableAmount: Math.round(((manualLoggedSec / 3600) * effectiveCompRate) * 100) / 100,
-              delegatedTaskId: payload.taskId,
-              delegatedTaskTitle: targetTaskTitle
-            };
-            updatedTimeLogs = [manualLog, ...updatedTimeLogs];
-          } else if (liveTimerSec > 0) {
-            const liveLog: TimeLog = {
-              id: `log-live-${Date.now()}`,
-              drafterName: primaryActiveEntry?.drafterName || primaryPausedEntry?.drafterName || currentStaff.name,
-              startTime: primaryActiveEntry?.startTime || targetTask?.activeTimerStart || new Date(Date.now() - liveTimerSec * 1000).toISOString(),
-              endTime: nowIso,
-              durationSeconds: liveTimerSec,
-              taskDescription: `Completed: ${targetTaskTitle}`,
-              hourlyRate: effectiveCompRate,
-              billableAmount: Math.round(((liveTimerSec / 3600) * effectiveCompRate) * 100) / 100,
-              delegatedTaskId: payload.taskId,
-              delegatedTaskTitle: targetTaskTitle
-            };
-            updatedTimeLogs = [liveLog, ...updatedTimeLogs];
+          let updatedTimeLogs = [...(j.time_logs || [])];
+          if (isSetTotalMode && targetTask) {
+            const matchingTaskLogs = updatedTimeLogs.filter(tl => doesTimeLogMatchDelegatedTask(tl, targetTask));
+            const nonMatchingLogs = updatedTimeLogs.filter(tl => !doesTimeLogMatchDelegatedTask(tl, targetTask));
+            if (manualLoggedSec > 0) {
+              const baseLog = matchingTaskLogs[0];
+              const rate = baseLog?.hourlyRate || effectiveCompRate;
+              const earliestStart = matchingTaskLogs.reduce<string>(
+                (earliest, l) =>
+                  l.startTime && (!earliest || new Date(l.startTime).getTime() < new Date(earliest).getTime())
+                    ? l.startTime
+                    : earliest,
+                baseLog?.startTime || primaryActiveEntry?.startTime || targetTask.delegatedAt || new Date(Date.now() - manualLoggedSec * 1000).toISOString()
+              );
+              const consolidatedLog: TimeLog = {
+                ...(baseLog || { id: `log-comp-${Date.now()}` }),
+                id: baseLog?.id || `log-comp-${Date.now()}`,
+                drafterName: baseLog?.drafterName || currentStaff.name,
+                startTime: earliestStart,
+                endTime: nowIso,
+                durationSeconds: manualLoggedSec,
+                taskDescription: payload.loggedTaskDescription || baseLog?.taskDescription || `Task: ${targetTaskTitle}`,
+                hourlyRate: rate,
+                billableHours: Number((manualLoggedSec / 3600).toFixed(2)),
+                billableAmount: Math.round(((manualLoggedSec / 3600) * rate) * 100) / 100,
+                delegatedTaskId: payload.taskId,
+                delegatedTaskTitle: targetTaskTitle
+              };
+              updatedTimeLogs = [consolidatedLog, ...nonMatchingLogs];
+            } else {
+              updatedTimeLogs = nonMatchingLogs;
+            }
+          } else {
+            if (liveTimerSec > 0 && (payload.timeEntryMode === 'add' || !hasExplicitManualSec)) {
+              const liveLog: TimeLog = {
+                id: `log-live-${Date.now()}`,
+                drafterName: primaryActiveEntry?.drafterName || primaryPausedEntry?.drafterName || currentStaff.name,
+                startTime: primaryActiveEntry?.startTime || targetTask?.activeTimerStart || new Date(Date.now() - liveTimerSec * 1000).toISOString(),
+                endTime: nowIso,
+                durationSeconds: liveTimerSec,
+                taskDescription: `Completed: ${targetTaskTitle}`,
+                hourlyRate: effectiveCompRate,
+                billableAmount: Math.round(((liveTimerSec / 3600) * effectiveCompRate) * 100) / 100,
+                delegatedTaskId: payload.taskId,
+                delegatedTaskTitle: targetTaskTitle
+              };
+              updatedTimeLogs = [liveLog, ...updatedTimeLogs];
+            }
+            if (manualLoggedSec > 0) {
+              const manualLog: TimeLog = {
+                id: `log-comp-${Date.now() + 1}`,
+                drafterName: currentStaff.name,
+                startTime: new Date(Date.now() - manualLoggedSec * 1000).toISOString(),
+                endTime: nowIso,
+                durationSeconds: manualLoggedSec,
+                taskDescription: payload.loggedTaskDescription || `Completed task: ${targetTaskTitle}`,
+                hourlyRate: effectiveCompRate,
+                billableHours: Number((manualLoggedSec / 3600).toFixed(2)),
+                billableAmount: Math.round(((manualLoggedSec / 3600) * effectiveCompRate) * 100) / 100,
+                delegatedTaskId: payload.taskId,
+                delegatedTaskTitle: targetTaskTitle
+              };
+              updatedTimeLogs = [manualLog, ...updatedTimeLogs];
+            }
           }
 
           const totalSec = updatedTimeLogs.reduce((s, l) => s + (l.durationSeconds || 0), 0);
@@ -5677,7 +5767,12 @@ export default function App() {
         return j;
       }),
       targetJobId,
-      preClearKeys.length > 0 ? { timerClearedForKeys: preClearKeys } : undefined
+      preClearKeys.length > 0 || removedLogIdsDuringComplete.length > 0
+        ? {
+            ...(preClearKeys.length > 0 ? { timerClearedForKeys: preClearKeys } : {}),
+            ...(removedLogIdsDuringComplete.length > 0 ? { removedTimeLogIds: removedLogIdsDuringComplete } : {})
+          }
+        : undefined
     );
 
     const newNotifs: AppNotification[] = [];

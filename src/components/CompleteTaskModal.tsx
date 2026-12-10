@@ -23,6 +23,7 @@ import { STAFF_USERS } from '../data/mockData';
 import { DELEGATION_COMPLETION_TEMPLATES } from '../data/delegationEmailTemplates';
 import { processFileForAttachment, downloadFileFromUrl } from '../utils/attachmentUtils';
 import { UniversalFileViewerModal, ViewableFile } from './UniversalFileViewerModal';
+import { calculateDelegatedTaskWorkedSeconds, formatSecondsToReadable } from '../utils/timeUtils';
 
 export interface CompleteTaskPayload {
   jobId: string;
@@ -32,6 +33,8 @@ export interface CompleteTaskPayload {
   deliverableSheets: DeliverableFile[];
   addToJobDeliverables: boolean;
   loggedHours?: number;
+  loggedDurationSeconds?: number;
+  timeEntryMode?: 'set_total' | 'add';
   loggedTaskDescription?: string;
   notifyDelegator: boolean;
   delegatorName: string;
@@ -110,7 +113,9 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
   const [reviewFiles, setReviewFiles] = useState<StagedReviewFile[]>([]);
   const [fileCategories, setFileCategories] = useState<Record<string, DeliverableFile['category']>>({});
   const [addToDeliverables, setAddToDeliverables] = useState(true);
-  const [loggedHours, setLoggedHours] = useState('');
+  const [timeEntryMode, setTimeEntryMode] = useState<'set_total' | 'add'>('set_total');
+  const [loggedHoursInput, setLoggedHoursInput] = useState('');
+  const [loggedMinutesInput, setLoggedMinutesInput] = useState('');
   const [timeTaskDescription, setTimeTaskDescription] = useState('');
   const [completionDate, setCompletionDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [notifyDelegator, setNotifyDelegator] = useState(true);
@@ -128,7 +133,9 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
     modalSessionRef.current += 1;
     setReviewFiles([]);
     setFileCategories({});
-    setLoggedHours('');
+    setTimeEntryMode('set_total');
+    setLoggedHoursInput('');
+    setLoggedMinutesInput('');
     setTimeTaskDescription('');
     setCompletionDate(new Date().toISOString().split('T')[0]);
     setIsDraggingOver(false);
@@ -489,6 +496,11 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
       };
     });
 
+    const hasManualTimeInput = loggedHoursInput.trim() !== '' || loggedMinutesInput.trim() !== '';
+    const parsedHrs = Math.max(0, parseFloat(loggedHoursInput) || 0);
+    const parsedMins = Math.max(0, parseFloat(loggedMinutesInput) || 0);
+    const manualDurationSec = hasManualTimeInput ? Math.max(0, Math.round(parsedHrs * 3600 + parsedMins * 60)) : undefined;
+
     const payload: CompleteTaskPayload = {
       jobId: job?.id || task.jobId || task.jobNumber,
       taskId: task.id,
@@ -496,8 +508,10 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
       reviewFiles: enrichedReviewFiles,
       deliverableSheets,
       addToJobDeliverables: addToDeliverables,
-      loggedHours: loggedHours ? parseFloat(loggedHours) : undefined,
-      loggedTaskDescription: timeTaskDescription.trim() || `Drafting & Review Prep: ${task.componentTitle}`,
+      loggedHours: manualDurationSec !== undefined ? Number((manualDurationSec / 3600).toFixed(4)) : undefined,
+      loggedDurationSeconds: manualDurationSec,
+      timeEntryMode: manualDurationSec !== undefined ? timeEntryMode : undefined,
+      loggedTaskDescription: timeTaskDescription.trim() || `Task: ${task.componentTitle}`,
       notifyDelegator,
       delegatorName: delegator,
       delegatorEmail: delegatorStaff?.email || `${delegator.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
@@ -1008,39 +1022,109 @@ export const CompleteTaskModal: React.FC<CompleteTaskModalProps> = ({
             />
           </div>
 
-          {/* Optional Quick Time Log Entry */}
-          <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-800 text-xs flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5 text-slate-500" />
-                <span>Log Drafting Time Spent (Optional)</span>
-              </span>
-              <span className="text-[10px] text-slate-400">Adds session to project time sheet</span>
-            </div>
+          {/* Optional Quick Time Log / Adjustment Entry */}
+          {(() => {
+            const currentlyTrackedSec = calculateDelegatedTaskWorkedSeconds(task, job);
+            const hasManualInput = loggedHoursInput.trim() !== '' || loggedMinutesInput.trim() !== '';
+            const previewHrs = Math.max(0, parseFloat(loggedHoursInput) || 0);
+            const previewMins = Math.max(0, parseFloat(loggedMinutesInput) || 0);
+            const enteredSec = Math.max(0, Math.round(previewHrs * 3600 + previewMins * 60));
+            const resultingTotalSec = hasManualInput
+              ? (timeEntryMode === 'set_total' ? enteredSec : currentlyTrackedSec + enteredSec)
+              : currentlyTrackedSec;
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div className="sm:col-span-2">
-                <input
-                  type="text"
-                  value={timeTaskDescription}
-                  onChange={(e) => setTimeTaskDescription(e.target.value)}
-                  placeholder={`Drafting: ${task.componentTitle}`}
-                  className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs"
-                />
+            return (
+              <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="font-bold text-slate-800 text-xs flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Log or Adjust Drafting Time (Optional)</span>
+                  </span>
+                  {currentlyTrackedSec > 0 ? (
+                    <span className="text-[11px] font-mono font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                      Tracked so far: {formatSecondsToReadable(currentlyTrackedSec)}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] text-slate-400">Leave blank if timer already recorded exact time</span>
+                  )}
+                </div>
+
+                {/* Mode selector: Set Total vs Add Missed Time */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setTimeEntryMode('set_total')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                      timeEntryMode === 'set_total'
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    Set Total Task Time
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTimeEntryMode('add')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                      timeEntryMode === 'add'
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    Add Missed Time
+                  </button>
+                  <span className="text-[10px] text-slate-500">
+                    {timeEntryMode === 'set_total'
+                      ? 'Replaces tracked time on this task with the exact total you enter.'
+                      : 'Adds extra minutes/hours on top of time already tracked.'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <div className="sm:col-span-6">
+                    <input
+                      type="text"
+                      value={timeTaskDescription}
+                      onChange={(e) => setTimeTaskDescription(e.target.value)}
+                      placeholder={`Task: ${task.componentTitle}`}
+                      className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 flex items-center gap-1">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={loggedHoursInput}
+                      onChange={(e) => setLoggedHoursInput(e.target.value)}
+                      placeholder="0"
+                      className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-center"
+                    />
+                    <span className="text-[11px] text-slate-500 font-semibold shrink-0">hrs</span>
+                  </div>
+                  <div className="sm:col-span-3 flex items-center gap-1">
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={loggedMinutesInput}
+                      onChange={(e) => setLoggedMinutesInput(e.target.value)}
+                      placeholder="0"
+                      className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-center"
+                    />
+                    <span className="text-[11px] text-slate-500 font-semibold shrink-0">mins</span>
+                  </div>
+                </div>
+
+                {hasManualInput && (
+                  <div className="text-[11px] font-medium text-indigo-900 bg-indigo-50/70 border border-indigo-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                    <span>Final time that will be saved on this task:</span>
+                    <strong className="font-mono">{formatSecondsToReadable(resultingTotalSec)} ({(resultingTotalSec / 3600).toFixed(2)} hrs)</strong>
+                  </div>
+                )}
               </div>
-              <div>
-                <input
-                  type="number"
-                  step="0.25"
-                  min="0.25"
-                  value={loggedHours}
-                  onChange={(e) => setLoggedHours(e.target.value)}
-                  placeholder="Hours (e.g. 2.0)"
-                  className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold"
-                />
-              </div>
-            </div>
-          </div>
+            );
+          })()}
 
           {/* Review Notification Handoff Summary Card */}
           <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-2.5">

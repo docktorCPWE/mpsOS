@@ -24,7 +24,9 @@ import {
   getTimerKeyForStaff,
   removeStaffFromTimerMap,
   withUpdatedJobTimers,
-  doesTimerEntryMatchStaff
+  doesSingleDrafterNameMatch,
+  doesTimerEntryMatchStaff,
+  doesTimeLogMatchDelegatedTask
 } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserEditDelegation, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
@@ -337,6 +339,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   const [editingTaskTimeId, setEditingTaskTimeId] = useState<string | null>(null);
   const [taskHoursInput, setTaskHoursInput] = useState<string>('');
   const [taskMinutesInput, setTaskMinutesInput] = useState<string>('');
+  const [savedTaskTimeFeedback, setSavedTaskTimeFeedback] = useState<{ taskId: string; label: string } | null>(null);
 
   const handleMarkTaskCompleteWithDate = (taskId: string, completedDateIso?: string) => {
     if (!job || !job.delegated_tasks) return;
@@ -529,12 +532,14 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
   const handleSaveTaskTime = (taskId: string, hours: number, minutes: number) => {
     if (!job || !job.delegated_tasks) return;
-    const totalSec = Math.max(0, Math.round(hours * 3600 + minutes * 60));
-    const targetTask = job.delegated_tasks.find(t => t.id === taskId);
+    const safeHours = Number.isFinite(hours) ? Math.max(0, hours) : 0;
+    const safeMinutes = Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+    const totalSec = Math.max(0, Math.round(safeHours * 3600 + safeMinutes * 60));
+    const targetTask = job.delegated_tasks.find(t => String(t.id).trim() === String(taskId).trim());
     if (!targetTask) return;
 
     const updatedTasks = job.delegated_tasks.map(t => {
-      if (t.id === taskId) {
+      if (String(t.id).trim() === String(taskId).trim()) {
         return {
           ...t,
           workedSeconds: totalSec
@@ -543,37 +548,68 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
       return t;
     });
 
-    // Check if we need to add or update TimeLog for billing/reporting
-    let updatedLogs = [...(job.time_logs || [])];
-    const existingLogIdx = updatedLogs.findIndex(tl => tl.delegatedTaskId === taskId);
-    const drafterName = targetTask.assignedTo || currentStaff?.name || 'Drafter';
+    // Consolidate ALL time_logs matching this delegated task (by delegatedTaskId OR componentTitle)
+    // so previous timer sessions / completion logs are never double-counted or left orphaned.
+    const existingLogs = [...(job.time_logs || [])];
+    const matchingLogs: TimeLog[] = [];
+    const firstMatchIdx = existingLogs.findIndex(tl => doesTimeLogMatchDelegatedTask(tl, targetTask));
+    const nonMatchingLogs: TimeLog[] = [];
+    for (const tl of existingLogs) {
+      if (doesTimeLogMatchDelegatedTask(tl, targetTask)) {
+        matchingLogs.push(tl);
+      } else {
+        nonMatchingLogs.push(tl);
+      }
+    }
 
-    const effectiveTaskRate = job.hourly_rate || 85;
-    if (existingLogIdx >= 0) {
-      updatedLogs[existingLogIdx] = {
-        ...updatedLogs[existingLogIdx],
-        durationSeconds: totalSec,
-        hourlyRate: updatedLogs[existingLogIdx].hourlyRate || effectiveTaskRate,
-        billableHours: Number((totalSec / 3600).toFixed(2)),
-        billableAmount: Math.round(((totalSec / 3600) * (updatedLogs[existingLogIdx].hourlyRate || effectiveTaskRate)) * 100) / 100
-      };
-    } else if (totalSec > 0) {
-      updatedLogs.push({
-        id: `tl-task-${Date.now()}`,
+    const drafterName = matchingLogs[0]?.drafterName || targetTask.assignedTo || currentStaff?.name || 'Drafter';
+    const effectiveTaskRate = matchingLogs[0]?.hourlyRate || job.hourly_rate || 85;
+    let updatedLogs: TimeLog[] = [...nonMatchingLogs];
+
+    if (totalSec > 0) {
+      const baseLog = matchingLogs[0];
+      const earliestStart = matchingLogs.reduce<string>(
+        (earliest, l) =>
+          l.startTime && (!earliest || new Date(l.startTime).getTime() < new Date(earliest).getTime())
+            ? l.startTime
+            : earliest,
+        baseLog?.startTime || targetTask.delegatedAt || new Date().toISOString()
+      );
+      const latestEnd = matchingLogs.reduce<string>(
+        (latest, l) => {
+          const candidate = l.endTime || l.startTime;
+          if (!candidate) return latest;
+          return !latest || new Date(candidate).getTime() > new Date(latest).getTime() ? candidate : latest;
+        },
+        baseLog?.endTime || targetTask.completedAt || new Date().toISOString()
+      );
+
+      const consolidatedLog: TimeLog = {
+        ...(baseLog || { id: `tl-task-${Date.now()}` }),
+        id: baseLog?.id || `tl-task-${Date.now()}`,
         drafterName,
-        startTime: targetTask.delegatedAt || new Date().toISOString(),
-        endTime: targetTask.completedAt || new Date().toISOString(),
+        startTime: earliestStart,
+        endTime: latestEnd,
         durationSeconds: totalSec,
-        taskDescription: `Task: ${targetTask.componentTitle}`,
+        taskDescription: baseLog?.taskDescription || `Task: ${targetTask.componentTitle}`,
         hourlyRate: effectiveTaskRate,
         billableHours: Number((totalSec / 3600).toFixed(2)),
         billableAmount: Math.round(((totalSec / 3600) * effectiveTaskRate) * 100) / 100,
-        delegatedTaskId: taskId,
+        rawInputHours: Number((totalSec / 3600).toFixed(2)),
+        delegatedTaskId: targetTask.id,
         delegatedTaskTitle: targetTask.componentTitle
-      });
+      };
+
+      if (firstMatchIdx >= 0) {
+        const insertAt = Math.min(firstMatchIdx, updatedLogs.length);
+        updatedLogs.splice(insertAt, 0, consolidatedLog);
+      } else {
+        updatedLogs.push(consolidatedLog);
+      }
     }
 
     const totalDurationSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
+    const actorName = currentStaff?.name || 'Staff User';
 
     const updatedJob: Job = {
       ...job,
@@ -586,9 +622,9 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
         {
           id: `a-${Date.now()}`,
           action: 'Task Time Updated',
-          details: `Updated worked time for "${targetTask.componentTitle}" to ${formatSecondsToReadable(totalSec)} by ${currentStaff?.name || 'Staff User'}`,
+          details: `Set worked time for "${targetTask.componentTitle}" to ${formatSecondsToReadable(totalSec)}`,
           timestamp: new Date().toISOString(),
-          drafter_name: currentStaff?.name || 'Staff User'
+          performedBy: actorName
         },
         ...(job.audit_logs || [])
       ]
@@ -596,6 +632,10 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
     onUpdateJob(updatedJob);
     setEditingTaskTimeId(null);
+    setSavedTaskTimeFeedback({ taskId: targetTask.id, label: formatSecondsToReadable(totalSec) });
+    setTimeout(() => {
+      setSavedTaskTimeFeedback(prev => (prev?.taskId === targetTask.id ? null : prev));
+    }, 4000);
   };
 
   const handleToggleTaskTimer = (task: DelegatedWorkItem) => {
@@ -1173,10 +1213,37 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   const [editLogTaskDesc, setEditLogTaskDesc] = useState('');
   const [editLogBillingCategory, setEditLogBillingCategory] = useState<AdditionalBillingCategory | ''>('');
   const [editLogHours, setEditLogHours] = useState('');
+  const [editLogMinutes, setEditLogMinutes] = useState('');
   const [editLogRate, setEditLogRate] = useState('');
 
   // Delete Individual Time Log Confirmation State
   const [deletingTimeLogId, setDeletingTimeLogId] = useState<string | null>(null);
+
+  // Any employee can edit their own logged time entries; financial admins can edit/delete all entries
+  const canEditTimeLogEntry = (log: TimeLog): boolean => {
+    if (canAccessFinancials) return true;
+    return Boolean(currentStaff && doesSingleDrafterNameMatch(log.drafterName, currentStaff));
+  };
+
+  // Keep delegated_tasks[].workedSeconds synchronized whenever time_logs are edited or deleted
+  const syncDelegatedTasksWithUpdatedLogs = (
+    tasks: DelegatedWorkItem[] | undefined,
+    updatedLogs: TimeLog[],
+    changedLogs: TimeLog[]
+  ): DelegatedWorkItem[] | undefined => {
+    if (!tasks || tasks.length === 0) return tasks;
+    return tasks.map(t => {
+      const wasAffected = changedLogs.some(cl => doesTimeLogMatchDelegatedTask(cl, t));
+      if (!wasAffected) return t;
+      const newSum = updatedLogs
+        .filter(l => doesTimeLogMatchDelegatedTask(l, t))
+        .reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
+      return {
+        ...t,
+        workedSeconds: newSum
+      };
+    });
+  };
 
   const handleOpenAdjustTotalTime = () => {
     const totalSecs = calculateJobTotalSeconds(job, nowTimestamp);
@@ -1256,9 +1323,19 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
       updatedLogs = [...existingLogs, correctionLog];
     }
 
+    const totalDurationSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
+    const affectedLogs = adjustMethod === 'trim_runaway_session' && existingLogs.length > 0
+      ? [existingLogs[0], ...updatedLogs]
+      : updatedLogs;
+    const syncedTasks = syncDelegatedTasksWithUpdatedLogs(job.delegated_tasks, updatedLogs, affectedLogs);
+
     const updatedJob: Job = {
       ...job,
+      delegated_tasks: syncedTasks,
       time_logs: updatedLogs,
+      total_time_entries: updatedLogs.length,
+      total_duration_minutes: Math.round(totalDurationSec / 60),
+      total_duration_hours: Number((totalDurationSec / 3600).toFixed(2)),
       audit_logs: [
         {
           id: `a-${Date.now()}`,
@@ -1276,57 +1353,94 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   };
 
   const handleStartEditTimeLog = (log: TimeLog) => {
-    const hours = typeof log.billableHours === 'number' 
-      ? log.billableHours 
-      : log.durationSeconds / 3600;
+    if (!canEditTimeLogEntry(log)) return;
+    const totalSec = Math.max(
+      0,
+      typeof log.durationSeconds === 'number' && log.durationSeconds > 0
+        ? log.durationSeconds
+        : Math.round((typeof log.billableHours === 'number' ? log.billableHours : 0) * 3600)
+    );
+    const hours = typeof log.billableHours === 'number' && canAccessFinancials
+      ? log.billableHours
+      : totalSec / 3600;
     const rate = log.hourlyRate || job.hourly_rate || 85;
 
     setEditingTimeLog(log);
     setEditLogDrafter(log.drafterName);
     setEditLogTaskDesc(log.taskDescription || '');
     setEditLogBillingCategory((log.billingCategory as AdditionalBillingCategory) || '');
-    setEditLogHours(String(hours));
+    if (canAccessFinancials) {
+      setEditLogHours(String(Number(hours.toFixed(2))));
+      setEditLogMinutes('');
+    } else {
+      const wholeHrs = Math.floor(totalSec / 3600);
+      const remMins = Math.floor((totalSec % 3600) / 60);
+      setEditLogHours(String(wholeHrs));
+      setEditLogMinutes(String(remMins));
+    }
     setEditLogRate(String(rate));
   };
 
   const handleSaveEditTimeLog = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTimeLog) return;
+    if (!editingTimeLog || !canEditTimeLogEntry(editingTimeLog)) return;
 
-    const newHours = Math.max(0, parseFloat(editLogHours) || 0);
-    const newRate = Math.max(0, parseFloat(editLogRate) || job.hourly_rate || 85);
-    const newDurationSeconds = Math.round(newHours * 3600);
-    const newBillableAmount = Math.round(newHours * newRate * 100) / 100;
-    const adminName = currentStaff?.name || 'Admin';
+    let newDurationSeconds = 0;
+    let newHours = 0;
+    if (canAccessFinancials) {
+      newHours = Math.max(0, parseFloat(editLogHours) || 0);
+      newDurationSeconds = Math.round(newHours * 3600);
+    } else {
+      const h = Math.max(0, parseFloat(editLogHours) || 0);
+      const m = Math.max(0, parseFloat(editLogMinutes) || 0);
+      newDurationSeconds = Math.max(0, Math.round(h * 3600 + m * 60));
+      newHours = Number((newDurationSeconds / 3600).toFixed(2));
+    }
 
+    const existingRate = editingTimeLog.hourlyRate || job.hourly_rate || 85;
+    const newRate = canAccessFinancials ? Math.max(0, parseFloat(editLogRate) || existingRate) : existingRate;
+    const newBillableAmount = Math.round(((newDurationSeconds / 3600) * newRate) * 100) / 100;
+    const actorName = currentStaff?.name || 'Staff User';
+
+    const oldDurationSec = editingTimeLog.durationSeconds || Math.round((editingTimeLog.billableHours || 0) * 3600);
     const oldHours = typeof editingTimeLog.billableHours === 'number'
       ? editingTimeLog.billableHours
-      : (editingTimeLog.durationSeconds / 3600);
+      : (oldDurationSec / 3600);
 
     const updatedLog: TimeLog = {
       ...editingTimeLog,
-      drafterName: editLogDrafter.trim() || editingTimeLog.drafterName,
+      drafterName: canAccessFinancials ? (editLogDrafter.trim() || editingTimeLog.drafterName) : editingTimeLog.drafterName,
       taskDescription: editLogTaskDesc.trim() || editingTimeLog.taskDescription,
-      billingCategory: (editLogBillingCategory as AdditionalBillingCategory) || editingTimeLog.billingCategory,
+      billingCategory: canAccessFinancials
+        ? ((editLogBillingCategory as AdditionalBillingCategory) || editingTimeLog.billingCategory)
+        : editingTimeLog.billingCategory,
       durationSeconds: newDurationSeconds,
       hourlyRate: newRate,
-      billableHours: newHours,
+      billableHours: Number((newDurationSeconds / 3600).toFixed(2)),
       billableAmount: newBillableAmount,
-      rawInputHours: newHours
+      rawInputHours: Number((newDurationSeconds / 3600).toFixed(2))
     };
 
     const updatedLogs = (job.time_logs || []).map(l => l.id === editingTimeLog.id ? updatedLog : l);
+    const totalDurationSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
+    const syncedTasks = syncDelegatedTasksWithUpdatedLogs(job.delegated_tasks, updatedLogs, [editingTimeLog, updatedLog]);
 
     const updatedJob: Job = {
       ...job,
+      delegated_tasks: syncedTasks,
       time_logs: updatedLogs,
+      total_time_entries: updatedLogs.length,
+      total_duration_minutes: Math.round(totalDurationSec / 60),
+      total_duration_hours: Number((totalDurationSec / 3600).toFixed(2)),
       audit_logs: [
         {
           id: `a-${Date.now()}`,
           action: 'Time Session Modified',
-          performedBy: adminName,
+          performedBy: actorName,
           timestamp: new Date().toISOString(),
-          details: `Modified time session by ${updatedLog.drafterName}: changed from ${oldHours.toFixed(2)} hrs to ${newHours.toFixed(2)} hrs @ $${newRate}/hr ($${newBillableAmount.toFixed(2)}).`
+          details: canAccessFinancials
+            ? `Modified time session by ${updatedLog.drafterName}: changed from ${oldHours.toFixed(2)} hrs to ${newHours.toFixed(2)} hrs @ $${newRate}/hr ($${newBillableAmount.toFixed(2)}).`
+            : `Modified time session by ${updatedLog.drafterName}: changed from ${formatSecondsToReadable(oldDurationSec)} to ${formatSecondsToReadable(newDurationSeconds)}.`
         },
         ...job.audit_logs
       ]
@@ -1338,7 +1452,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
   const handleConfirmDeleteTimeLog = (logId: string) => {
     const targetLog = (job.time_logs || []).find(l => l.id === logId);
-    if (!targetLog) return;
+    if (!targetLog || !canAccessFinancials) return;
 
     const adminName = currentStaff?.name || 'Admin';
     const hours = typeof targetLog.billableHours === 'number'
@@ -1348,10 +1462,16 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     const amount = typeof targetLog.billableAmount === 'number' ? targetLog.billableAmount : hours * rate;
 
     const updatedLogs = (job.time_logs || []).filter(l => l.id !== logId);
+    const totalDurationSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
+    const syncedTasks = syncDelegatedTasksWithUpdatedLogs(job.delegated_tasks, updatedLogs, [targetLog]);
 
     const updatedJob: Job = {
       ...job,
+      delegated_tasks: syncedTasks,
       time_logs: updatedLogs,
+      total_time_entries: updatedLogs.length,
+      total_duration_minutes: Math.round(totalDurationSec / 60),
+      total_duration_hours: Number((totalDurationSec / 3600).toFixed(2)),
       audit_logs: [
         {
           id: `a-${Date.now()}`,
@@ -3832,63 +3952,84 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
                                 {taskWorkedSec > 0 && (
                                   <span className="text-[10px] text-slate-500 font-mono">
-                                    {(taskWorkedSec / 3600).toFixed(2)} hrs billable
+                                    {(taskWorkedSec / 3600).toFixed(2)} {canAccessFinancials ? 'hrs billable' : 'hrs logged'}
                                   </span>
                                 )}
                               </div>
 
-                              {/* Inline Time Editor if toggled */}
-                              {editingTaskTimeId === task.id && (
-                                <div className="mt-2 p-2.5 bg-white border border-indigo-200 rounded-lg shadow-sm flex flex-wrap items-center gap-3 text-xs">
-                                  <span className="font-bold text-slate-800 flex items-center gap-1">
-                                    <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                                    <span>Adjust Logged Time for "{task.componentTitle}":</span>
-                                  </span>
-                                  <div className="flex items-center gap-1">
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      placeholder="0"
-                                      value={taskHoursInput}
-                                      onChange={(e) => setTaskHoursInput(e.target.value)}
-                                      className="w-14 px-2 py-1 text-xs border border-slate-300 rounded font-mono text-center focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                                    />
-                                    <span className="text-slate-500">hrs</span>
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      max="59"
-                                      placeholder="0"
-                                      value={taskMinutesInput}
-                                      onChange={(e) => setTaskMinutesInput(e.target.value)}
-                                      className="w-14 px-2 py-1 text-xs border border-slate-300 rounded font-mono text-center focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                                    />
-                                    <span className="text-slate-500">mins</span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 ml-auto">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const h = parseFloat(taskHoursInput) || 0;
-                                        const m = parseFloat(taskMinutesInput) || 0;
-                                        handleSaveTaskTime(task.id, h, m);
-                                      }}
-                                      className="px-2.5 py-1 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded transition cursor-pointer"
-                                    >
-                                      Save Time
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setEditingTaskTimeId(null)}
-                                      className="px-2 py-1 text-xs text-slate-500 hover:text-slate-700 transition cursor-pointer"
-                                    >
-                                      Cancel
-                                    </button>
-                                  </div>
+                              {savedTaskTimeFeedback?.taskId === task.id && (
+                                <div className="mt-1.5 px-2.5 py-1 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] font-semibold text-emerald-800 flex items-center gap-1.5">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  <span>Total task time updated to {savedTaskTimeFeedback.label}.</span>
                                 </div>
                               )}
+
+                              {/* Inline Time Editor if toggled */}
+                              {editingTaskTimeId === task.id && (() => {
+                                const previewH = Math.max(0, parseFloat(taskHoursInput) || 0);
+                                const previewM = Math.max(0, parseFloat(taskMinutesInput) || 0);
+                                const previewTotalSec = Math.max(0, Math.round(previewH * 3600 + previewM * 60));
+                                return (
+                                  <div className="mt-2 p-2.5 bg-white border border-indigo-200 rounded-lg shadow-sm space-y-2 text-xs">
+                                    <div className="flex flex-wrap items-center gap-3">
+                                      <span className="font-bold text-slate-800 flex items-center gap-1">
+                                        <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                                        <span>Set Total Time Worked for "{task.componentTitle}":</span>
+                                      </span>
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="any"
+                                          placeholder="0"
+                                          value={taskHoursInput}
+                                          onChange={(e) => setTaskHoursInput(e.target.value)}
+                                          className="w-16 px-2 py-1 text-xs border border-slate-300 rounded font-mono text-center focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                        />
+                                        <span className="text-slate-500">hrs</span>
+                                      </div>
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="1"
+                                          placeholder="0"
+                                          value={taskMinutesInput}
+                                          onChange={(e) => setTaskMinutesInput(e.target.value)}
+                                          className="w-16 px-2 py-1 text-xs border border-slate-300 rounded font-mono text-center focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                        />
+                                        <span className="text-slate-500">mins</span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 ml-auto">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const h = parseFloat(taskHoursInput) || 0;
+                                            const m = parseFloat(taskMinutesInput) || 0;
+                                            handleSaveTaskTime(task.id, h, m);
+                                          }}
+                                          className="px-2.5 py-1 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded transition cursor-pointer"
+                                        >
+                                          Save Time
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingTaskTimeId(null)}
+                                          className="px-2 py-1 text-xs text-slate-500 hover:text-slate-700 transition cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 flex items-center justify-between flex-wrap gap-1 border-t border-slate-100 pt-1.5">
+                                      <span>Replaces all prior logged sessions for this task with the exact total entered.</span>
+                                      <span className="font-mono font-bold text-indigo-700">
+                                        New Total: {formatSecondsToReadable(previewTotalSec)} ({(previewTotalSec / 3600).toFixed(2)} hrs)
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
 
                             <div className="flex flex-col items-end gap-1.5 shrink-0 mt-2 sm:mt-0">
@@ -4028,6 +4169,64 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   </div>
                 )}
               </div>
+
+              {/* My Logged Time Sessions (Financial-free self-service editor for employees without Time & Invoicing tab) */}
+              {isFinRestricted && currentStaff && (() => {
+                const myTimeLogs = (job.time_logs || []).filter(log =>
+                  doesSingleDrafterNameMatch(log.drafterName, currentStaff)
+                );
+                if (myTimeLogs.length === 0) return null;
+                const myTotalSec = myTimeLogs.reduce((sum, l) => sum + (l.durationSeconds || 0), 0);
+                return (
+                  <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                    <div className="flex items-center justify-between border-b pb-2 flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-indigo-600" />
+                        <div>
+                          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900">
+                            My Logged Time Sessions ({myTimeLogs.length})
+                          </h4>
+                          <p className="text-[11px] text-slate-500">
+                            Review or adjust your own logged work sessions on this project.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-mono font-bold text-indigo-900 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-lg">
+                        Total: {formatSecondsToReadable(myTotalSec)}
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-slate-100">
+                      {myTimeLogs.map(log => (
+                        <div key={log.id} className="py-2 flex items-center justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 truncate">
+                              {log.taskDescription || log.delegatedTaskTitle || 'CAD Drafting'}
+                            </p>
+                            <p className="text-[10px] text-slate-500 font-mono">
+                              {new Date(log.startTime).toLocaleDateString()} {new Date(log.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono font-bold text-slate-800 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded">
+                              {formatSecondsToReadable(log.durationSeconds)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditTimeLog(log)}
+                              className="px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition flex items-center gap-1 cursor-pointer"
+                              title="Edit your logged time for this session"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Version History & Snapshots Timeline Card */}
               <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
@@ -6220,7 +6419,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                         <th className="p-3">Logged Date</th>
                         <th className="p-3">Duration & Billable Hrs</th>
                         {canAccessFinancials && <th className="p-3 text-right">Billable Amount</th>}
-                        {canAccessFinancials && <th className="p-3 text-center">Actions</th>}
+                        <th className="p-3 text-center">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-sans">
@@ -6235,6 +6434,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                         const isKyleOrJason = (log.billingCategory || '').includes('Jason') || (log.billingCategory || '').includes('Kyle');
                         const isRevisions = (log.billingCategory || '').includes('Revisions');
                         const isOutOfScope = (log.billingCategory || '').includes('Out-of-Scope');
+                        const canEditThisRow = canEditTimeLogEntry(log);
 
                         return (
                           <tr key={log.id} className="hover:bg-slate-50">
@@ -6268,9 +6468,11 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                             </td>
                             <td className="p-3 font-mono text-slate-800 whitespace-nowrap">
                               <div className="font-bold text-xs">
-                                {typeof log.billableHours === 'number' ? `${log.billableHours.toFixed(2)} hrs billable` : formatSecondsToReadable(log.durationSeconds)}
+                                {canAccessFinancials && typeof log.billableHours === 'number'
+                                  ? `${log.billableHours.toFixed(2)} hrs billable`
+                                  : formatSecondsToReadable(log.durationSeconds)}
                               </div>
-                              {typeof log.rawInputHours === 'number' && log.rawInputHours !== log.billableHours && (
+                              {canAccessFinancials && typeof log.rawInputHours === 'number' && log.rawInputHours !== log.billableHours && (
                                 <div className="text-[10px] text-slate-400 font-normal">
                                   (raw: {log.rawInputHours}h)
                                 </div>
@@ -6282,28 +6484,32 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                                 <div className="text-[10px] text-slate-400">@${rate.toFixed(2)}/hr</div>
                               </td>
                             )}
-                            {canAccessFinancials && (
-                              <td className="p-3 text-center whitespace-nowrap">
+                            <td className="p-3 text-center whitespace-nowrap">
+                              {canEditThisRow ? (
                                 <div className="flex items-center justify-center gap-1.5">
                                   <button
                                     type="button"
                                     onClick={() => handleStartEditTimeLog(log)}
-                                    className="p-1.5 bg-slate-100 hover:bg-blue-100 text-slate-600 hover:text-blue-700 rounded-lg transition"
-                                    title="Edit this time session (hours, rate, description)"
+                                    className="p-1.5 bg-slate-100 hover:bg-blue-100 text-slate-600 hover:text-blue-700 rounded-lg transition cursor-pointer"
+                                    title={canAccessFinancials ? 'Edit this time session (hours, rate, description)' : 'Edit your logged time for this session'}
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setDeletingTimeLogId(log.id)}
-                                    className="p-1.5 bg-slate-100 hover:bg-rose-100 text-slate-600 hover:text-rose-700 rounded-lg transition"
-                                    title="Delete this time session"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                  {canAccessFinancials && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeletingTimeLogId(log.id)}
+                                      className="p-1.5 bg-slate-100 hover:bg-rose-100 text-slate-600 hover:text-rose-700 rounded-lg transition cursor-pointer"
+                                      title="Delete this time session"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
-                              </td>
-                            )}
+                              ) : (
+                                <span className="text-[10px] text-slate-300">—</span>
+                              )}
+                            </td>
                           </tr>
                         );
                       })}
@@ -6856,7 +7062,10 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
       {/* MODAL: EDIT INDIVIDUAL TIME LOG SESSION */}
       {editingTimeLog && (() => {
-        const rawH = parseFloat(editLogHours) || 0;
+        const rawH = canAccessFinancials
+          ? Math.max(0, parseFloat(editLogHours) || 0)
+          : Math.max(0, ((parseFloat(editLogHours) || 0) * 3600 + (parseFloat(editLogMinutes) || 0) * 60) / 3600);
+        const previewSec = Math.max(0, Math.round(rawH * 3600));
         const rate = parseFloat(editLogRate) || job.hourly_rate || 85;
         const total = rawH * rate;
 
@@ -6871,44 +7080,48 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 <button
                   type="button"
                   onClick={() => setEditingTimeLog(null)}
-                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg transition"
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg transition cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
               <form onSubmit={handleSaveEditTimeLog} className="space-y-3.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Drafter / Staff Name
-                  </label>
-                  <input
-                    type="text"
-                    value={editLogDrafter}
-                    onChange={(e) => setEditLogDrafter(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                    required
-                  />
-                </div>
+                {canAccessFinancials && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Drafter / Staff Name
+                      </label>
+                      <input
+                        type="text"
+                        value={editLogDrafter}
+                        onChange={(e) => setEditLogDrafter(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Billing Reason / Category
-                  </label>
-                  <select
-                    value={editLogBillingCategory}
-                    onChange={(e) => setEditLogBillingCategory(e.target.value as AdditionalBillingCategory)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                  >
-                    <option value="">Standard CAD Drafting</option>
-                    <option value="Revisions Exceeded Plan Scope">Revisions Exceeded Plan Scope (Client Extra Changes)</option>
-                    <option value="1-on-1 Consultation with Jason">1-on-1 Consultation with Jason (Architecture & Operations)</option>
-                    <option value="1-on-1 Consultation with Kyle">1-on-1 Consultation with Kyle (Executive / Planning Review)</option>
-                    <option value="Out-of-Scope Custom Work">Out-of-Scope Custom Work (Structural / Specialty)</option>
-                    <option value="Standard Offline CAD Drafting">Standard Offline CAD Drafting (Redlines & Sheet Drafting)</option>
-                    <option value="Other Additional Work">Other Additional Work (Miscellaneous Consult / Research)</option>
-                  </select>
-                </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Billing Reason / Category
+                      </label>
+                      <select
+                        value={editLogBillingCategory}
+                        onChange={(e) => setEditLogBillingCategory(e.target.value as AdditionalBillingCategory)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-medium text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      >
+                        <option value="">Standard CAD Drafting</option>
+                        <option value="Revisions Exceeded Plan Scope">Revisions Exceeded Plan Scope (Client Extra Changes)</option>
+                        <option value="1-on-1 Consultation with Jason">1-on-1 Consultation with Jason (Architecture & Operations)</option>
+                        <option value="1-on-1 Consultation with Kyle">1-on-1 Consultation with Kyle (Executive / Planning Review)</option>
+                        <option value="Out-of-Scope Custom Work">Out-of-Scope Custom Work (Structural / Specialty)</option>
+                        <option value="Standard Offline CAD Drafting">Standard Offline CAD Drafting (Redlines & Sheet Drafting)</option>
+                        <option value="Other Additional Work">Other Additional Work (Miscellaneous Consult / Research)</option>
+                      </select>
+                    </div>
+                  </>
+                )}
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -6923,58 +7136,99 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Duration / Hours (hrs)
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={editLogHours}
-                      onChange={(e) => setEditLogHours(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                      required
-                    />
+                {canAccessFinancials ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Duration / Hours (hrs)
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={editLogHours}
+                        onChange={(e) => setEditLogHours(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Hourly Rate ($/hr)
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="1"
+                        value={editLogRate}
+                        onChange={(e) => setEditLogRate(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Hourly Rate ($/hr)
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="1"
-                      value={editLogRate}
-                      onChange={(e) => setEditLogRate(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                      required
-                    />
+                ) : (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Hours
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={editLogHours}
+                        onChange={(e) => setEditLogHours(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        placeholder="0"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Minutes
+                      </label>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        value={editLogMinutes}
+                        onChange={(e) => setEditLogMinutes(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        placeholder="0"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Session Calculation Summary */}
                 <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 text-xs flex items-center justify-between">
-                  <span className="text-slate-500">Recalculated Session:</span>
-                  <span className="font-mono font-bold text-emerald-700">
-                    {rawH.toFixed(2)} hrs × ${rate.toFixed(2)}/hr = ${total.toFixed(2)}
+                  <span className="text-slate-500">
+                    {canAccessFinancials ? 'Recalculated Session:' : 'Updated Duration:'}
                   </span>
+                  {canAccessFinancials ? (
+                    <span className="font-mono font-bold text-emerald-700">
+                      {rawH.toFixed(2)} hrs × ${rate.toFixed(2)}/hr = ${total.toFixed(2)}
+                    </span>
+                  ) : (
+                    <span className="font-mono font-bold text-indigo-700">
+                      {formatSecondsToReadable(previewSec)} ({rawH.toFixed(2)} hrs)
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
                   <button
                     type="button"
                     onClick={() => setEditingTimeLog(null)}
-                    className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition"
+                    className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-5 py-2 rounded-lg transition shadow-xs"
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-5 py-2 rounded-lg transition shadow-xs cursor-pointer"
                   >
-                    Save & Recalculate
+                    {canAccessFinancials ? 'Save & Recalculate' : 'Save Time'}
                   </button>
                 </div>
               </form>

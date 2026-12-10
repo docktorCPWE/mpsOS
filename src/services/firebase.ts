@@ -825,6 +825,7 @@ export async function saveJobToFirestore(
     timerClearedForKeys?: string[];
     timerPausedForKeys?: string[];
     timerResumedForKeys?: string[];
+    removedTimeLogIds?: string[];
   }
 ): Promise<boolean> {
   const path = `jobs/${job.id}`;
@@ -832,6 +833,7 @@ export async function saveJobToFirestore(
   const explicitlyClearedKeys = new Set<string>((options?.timerClearedForKeys || []).filter(Boolean));
   const explicitlyPausedKeys = new Set<string>((options?.timerPausedForKeys || []).filter(Boolean));
   const explicitlyResumedKeys = new Set<string>((options?.timerResumedForKeys || []).filter(Boolean));
+  const explicitlyRemovedLogIds = new Set<string>((options?.removedTimeLogIds || []).filter(Boolean).map(String));
   const hasScopedTimerMutation =
     explicitlyClearedKeys.size > 0 || explicitlyPausedKeys.size > 0 || explicitlyResumedKeys.size > 0;
 
@@ -961,7 +963,9 @@ export async function saveJobToFirestore(
           const localLogIds = new Set(localLogs.map((l: any) => String(l?.id || '')));
           const fiveMinsAgo = Date.now() - 5 * 60 * 1000;
           const missingRecentCloudLogs = cloudLogs.filter((cl: any) => {
-            if (!cl?.id || localLogIds.has(String(cl.id))) return false;
+            if (!cl?.id) return false;
+            const clId = String(cl.id);
+            if (localLogIds.has(clId) || explicitlyRemovedLogIds.has(clId)) return false;
             const endMs = new Date(cl.endTime || cl.startTime || 0).getTime();
             return !Number.isNaN(endMs) && endMs >= fiveMinsAgo;
           });
