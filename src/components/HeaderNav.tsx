@@ -26,9 +26,9 @@ interface HeaderNavProps {
   onMarkNotificationRead: (id: string) => void;
   onToggleNotificationRead?: (id: string) => void;
   onDeleteNotification?: (id: string) => void;
-  onMarkAllNotificationsRead?: (recipientName?: string) => void;
-  onClearAllNotifications?: (recipientName?: string) => void;
-  onClearReadNotifications?: (recipientName?: string) => void;
+  onMarkAllNotificationsRead?: (recipient?: StaffUser | string) => void;
+  onClearAllNotifications?: (recipient?: StaffUser | string) => void;
+  onClearReadNotifications?: (recipient?: StaffUser | string) => void;
   onSelectJob: (job: Job, options?: { initialTab?: 'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time'; highlightCommentId?: string }) => void;
   onOpenNewJobModal: () => void;
   onOpenStaffManagement?: () => void;
@@ -891,7 +891,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           {unreadCount > 0 && onMarkAllNotificationsRead && (
                             <button
                               type="button"
-                              onClick={() => onMarkAllNotificationsRead(currentStaff.name)}
+                              onClick={() => onMarkAllNotificationsRead(currentStaff)}
                               className="text-[10px] font-semibold text-blue-400 hover:text-blue-200 bg-blue-950/70 hover:bg-blue-900/80 px-2 py-1 rounded transition border border-blue-800/50 flex items-center gap-1 cursor-pointer"
                               title="Mark all alerts as read"
                             >
@@ -902,7 +902,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           {readNotifications.length > 0 && onClearReadNotifications && (
                             <button
                               type="button"
-                              onClick={() => onClearReadNotifications(currentStaff.name)}
+                              onClick={() => onClearReadNotifications(currentStaff)}
                               className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-2 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
                               title="Clear all read notifications"
                             >
@@ -913,7 +913,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                           {userNotifications.length > 0 && onClearAllNotifications && (
                             <button
                               type="button"
-                              onClick={() => onClearAllNotifications(currentStaff.name)}
+                              onClick={() => onClearAllNotifications(currentStaff)}
                               className="text-[10px] font-semibold text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 px-2 py-1 rounded transition border border-slate-800 hover:border-rose-900/50 flex items-center gap-1 cursor-pointer"
                               title="Clear all alerts for this user"
                             >

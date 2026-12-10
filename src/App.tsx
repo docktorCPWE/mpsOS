@@ -73,6 +73,7 @@ import {
   saveNotificationsToFirestore,
   updateNotificationsReadInFirestore,
   deleteNotificationsFromFirestore,
+  sanitizeNotificationDocId,
   subscribeToHelpDeskTickets,
   saveHelpDeskTicketToFirestore,
   deleteHelpDeskTicketFromFirestore
@@ -248,9 +249,10 @@ export default function App() {
   const lastHeartbeatSentAtRef = useRef<number>(0);
   const sessionLoginAtRef = useRef<number>(Date.now());
   const initialForceLogoutAtRef = useRef<string | null | undefined>(undefined);
+  const notificationsRef = useRef<AppNotification[]>(notifications);
   const pendingNotifSendRef = useRef<Record<string, { atMs: number; notif: AppNotification }>>({});
-  const pendingNotifReadRef = useRef<Record<string, { atMs: number; read: boolean }>>({});
-  const pendingNotifDeleteRef = useRef<Record<string, number>>({});
+  const pendingNotifReadRef = useRef<Record<string, { atMs: number; read: boolean; settled: boolean }>>({});
+  const pendingNotifDeleteRef = useRef<Record<string, { atMs: number; settled: boolean }>>({});
   const hasReceivedNotifSnapshotRef = useRef<boolean>(false);
   const hasReceivedChatSnapshotRef = useRef<boolean>(false);
   const seenNotificationIdsRef = useRef<Set<string>>(new Set());
@@ -1312,24 +1314,29 @@ export default function App() {
       }
     );
 
-    const unsubscribeNotifications = subscribeToNotifications((cloudNotifs) => {
+    const unsubscribeNotifications = subscribeToNotifications((cloudNotifs, meta) => {
       if (!cloudNotifs) return;
       const now = Date.now();
       const dismissedSet = new Set(getDismissedNotificationIds());
       const mergedById = new Map<string, AppNotification>();
+      const isServerConfirmedSnapshot = !meta?.hasPendingWrites && !meta?.fromCache;
 
       for (const rawNotif of cloudNotifs) {
         if (dismissedSet.has(rawNotif.id)) continue;
-        const pendingDelAt = pendingNotifDeleteRef.current[rawNotif.id];
-        if (pendingDelAt) {
-          if (now - pendingDelAt < 20000) continue;
+        const pendingDel = pendingNotifDeleteRef.current[rawNotif.id];
+        if (pendingDel) {
+          if (!pendingDel.settled || now - pendingDel.atMs < 30000) continue;
           delete pendingNotifDeleteRef.current[rawNotif.id];
         }
 
         let item = rawNotif;
         const pendingRead = pendingNotifReadRef.current[rawNotif.id];
         if (pendingRead) {
-          if (item.read === pendingRead.read || now - pendingRead.atMs > 20000) {
+          const isReadConfirmedByServer =
+            pendingRead.settled &&
+            isServerConfirmedSnapshot &&
+            item.read === pendingRead.read;
+          if (isReadConfirmedByServer || now - pendingRead.atMs > 30000) {
             delete pendingNotifReadRef.current[rawNotif.id];
           } else {
             item = { ...item, read: pendingRead.read };
@@ -1338,9 +1345,11 @@ export default function App() {
         mergedById.set(item.id, item);
       }
 
-      // Clean up confirmed deletes
-      for (const delId of Object.keys(pendingNotifDeleteRef.current)) {
-        if (!mergedById.has(delId)) {
+      // Clean up confirmed deletes once absent from a server-confirmed snapshot (or expired)
+      for (const [delId, pendingDel] of Object.entries(pendingNotifDeleteRef.current) as Array<
+        [string, { atMs: number; settled: boolean }]
+      >) {
+        if ((!mergedById.has(delId) && pendingDel.settled && isServerConfirmedSnapshot) || now - pendingDel.atMs > 30000) {
           delete pendingNotifDeleteRef.current[delId];
         }
       }
@@ -1349,8 +1358,10 @@ export default function App() {
       for (const [sendId, entry] of Object.entries(pendingNotifSendRef.current) as Array<[string, { atMs: number; notif: AppNotification }]>) {
         if (mergedById.has(sendId)) {
           delete pendingNotifSendRef.current[sendId];
-        } else if (now - entry.atMs <= 30000 && !dismissedSet.has(sendId)) {
-          mergedById.set(sendId, entry.notif);
+        } else if (now - entry.atMs <= 30000 && !dismissedSet.has(sendId) && !pendingNotifDeleteRef.current[sendId]) {
+          const pendingRead = pendingNotifReadRef.current[sendId];
+          const nextEntryNotif = pendingRead ? { ...entry.notif, read: pendingRead.read } : entry.notif;
+          mergedById.set(sendId, nextEntryNotif);
         } else {
           delete pendingNotifSendRef.current[sendId];
         }
@@ -1360,6 +1371,7 @@ export default function App() {
         (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
       );
       hasReceivedNotifSnapshotRef.current = true;
+      notificationsRef.current = mergedList;
       setNotifications(mergedList);
       saveStoredNotifications(mergedList);
     });
@@ -1855,155 +1867,237 @@ export default function App() {
 
   // Helper to update and persist notifications across page loads and sessions
   const updateNotificationsState = (updater: (prev: AppNotification[]) => AppNotification[]) => {
+    const optimisticNext = updater(notificationsRef.current);
+    notificationsRef.current = optimisticNext;
+    saveStoredNotifications(optimisticNext);
     setNotifications(prev => {
       const next = updater(prev);
+      notificationsRef.current = next;
       saveStoredNotifications(next);
       return next;
     });
   };
 
+  const doesNotificationMatchRecipientScope = (
+    notif: AppNotification,
+    recipient?: StaffUser | string
+  ): boolean => {
+    if (!recipient) return true;
+    if (typeof recipient !== 'string') {
+      return doesNotificationMatchStaff(notif, recipient);
+    }
+    const trimmed = recipient.trim();
+    if (!trimmed) return true;
+    const roster = staffListRef.current || [];
+    const matchedStaff = roster.find(
+      s => s.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (matchedStaff && doesNotificationMatchStaff(notif, matchedStaff)) {
+      return true;
+    }
+    const recLower = (notif.recipientName || '').trim().toLowerCase();
+    const targetLower = trimmed.toLowerCase();
+    return Boolean(recLower && (recLower.includes(targetLower) || targetLower.includes(recLower)));
+  };
+
   // Mark notification as read and sync to Firestore
   const handleMarkNotificationRead = (notificationId: string) => {
-    pendingNotifReadRef.current[notificationId] = { atMs: Date.now(), read: true };
+    if (!notificationId) return;
+    const now = Date.now();
+    const safeId = sanitizeNotificationDocId(notificationId);
+    pendingNotifReadRef.current[notificationId] = { atMs: now, read: true, settled: false };
+    if (safeId !== notificationId) {
+      pendingNotifReadRef.current[safeId] = { atMs: now, read: true, settled: false };
+    }
     updateNotificationsState(prev =>
-      prev.map(n => (n.id === notificationId ? { ...n, read: true } : n))
+      prev.map(n => (n.id === notificationId || n.id === safeId ? { ...n, read: true } : n))
     );
-    updateNotificationsReadInFirestore([notificationId], true).catch(err =>
-      console.warn('[Firestore] Mark notification read notice:', err)
-    );
+    updateNotificationsReadInFirestore([safeId], true)
+      .then(() => {
+        for (const key of [notificationId, safeId]) {
+          const entry = pendingNotifReadRef.current[key];
+          if (entry && entry.atMs === now) {
+            pendingNotifReadRef.current[key] = { ...entry, settled: true };
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Mark notification read notice:', err));
   };
 
   // Toggle notification read/unread and sync to Firestore
   const handleToggleNotificationRead = (notificationId: string) => {
-    let nextReadState: boolean | null = null;
-    updateNotificationsState(prev =>
-      prev.map(n => {
-        if (n.id === notificationId) {
-          nextReadState = !n.read;
-          return { ...n, read: nextReadState };
-        }
-        return n;
-      })
-    );
-    if (nextReadState !== null) {
-      pendingNotifReadRef.current[notificationId] = { atMs: Date.now(), read: nextReadState };
-      updateNotificationsReadInFirestore([notificationId], nextReadState).catch(err =>
-        console.warn('[Firestore] Toggle notification read notice:', err)
-      );
+    if (!notificationId) return;
+    const safeId = sanitizeNotificationDocId(notificationId);
+    const target = notificationsRef.current.find(n => n.id === notificationId || n.id === safeId);
+    if (!target) return;
+
+    const nextReadState = !target.read;
+    const now = Date.now();
+    pendingNotifReadRef.current[target.id] = { atMs: now, read: nextReadState, settled: false };
+    if (safeId !== target.id) {
+      pendingNotifReadRef.current[safeId] = { atMs: now, read: nextReadState, settled: false };
     }
+    updateNotificationsState(prev =>
+      prev.map(n => (n.id === target.id || n.id === safeId ? { ...n, read: nextReadState } : n))
+    );
+    updateNotificationsReadInFirestore([safeId], nextReadState)
+      .then(() => {
+        for (const key of [target.id, safeId]) {
+          const entry = pendingNotifReadRef.current[key];
+          if (entry && entry.atMs === now) {
+            pendingNotifReadRef.current[key] = { ...entry, settled: true };
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Toggle notification read notice:', err));
   };
 
   // Delete / Dismiss a single notification and sync to Firestore
   const handleDeleteNotification = (notificationId: string) => {
+    if (!notificationId) return;
+    const now = Date.now();
+    const safeId = sanitizeNotificationDocId(notificationId);
     addDismissedNotificationId(notificationId);
-    pendingNotifDeleteRef.current[notificationId] = Date.now();
-    updateNotificationsState(prev => prev.filter(n => n.id !== notificationId));
-    deleteNotificationsFromFirestore([notificationId]).catch(err =>
-      console.warn('[Firestore] Delete notification notice:', err)
-    );
+    if (safeId !== notificationId) addDismissedNotificationId(safeId);
+    pendingNotifDeleteRef.current[notificationId] = { atMs: now, settled: false };
+    if (safeId !== notificationId) {
+      pendingNotifDeleteRef.current[safeId] = { atMs: now, settled: false };
+    }
+    updateNotificationsState(prev => prev.filter(n => n.id !== notificationId && n.id !== safeId));
+    deleteNotificationsFromFirestore([safeId])
+      .then(() => {
+        for (const key of [notificationId, safeId]) {
+          const entry = pendingNotifDeleteRef.current[key];
+          if (entry && entry.atMs === now) {
+            pendingNotifDeleteRef.current[key] = { ...entry, settled: true };
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Delete notification notice:', err));
   };
 
   // Mark all notifications as read (optionally scoped to staff recipient) and sync to Firestore
-  const handleMarkAllNotificationsRead = (recipientName?: string) => {
-    const markedIds: string[] = [];
+  const handleMarkAllNotificationsRead = (recipient?: StaffUser | string) => {
     const now = Date.now();
-    updateNotificationsState(prev =>
-      prev.map(n => {
-        if (!recipientName) {
-          if (!n.read) {
-            markedIds.push(n.id);
-            pendingNotifReadRef.current[n.id] = { atMs: now, read: true };
-          }
-          return { ...n, read: true };
-        }
-        const match =
-          n.recipientName.toLowerCase().includes(recipientName.toLowerCase()) ||
-          recipientName.toLowerCase().includes(n.recipientName.toLowerCase());
-        if (match && !n.read) {
-          markedIds.push(n.id);
-          pendingNotifReadRef.current[n.id] = { atMs: now, read: true };
-        }
-        return match ? { ...n, read: true } : n;
-      })
-    );
-    if (markedIds.length > 0) {
-      updateNotificationsReadInFirestore(markedIds, true).catch(err =>
-        console.warn('[Firestore] Mark all notifications read notice:', err)
-      );
+    const markedIds = notificationsRef.current
+      .filter(n => !n.read && doesNotificationMatchRecipientScope(n, recipient))
+      .map(n => n.id);
+    if (markedIds.length === 0) return;
+
+    const markedIdSet = new Set(markedIds);
+    for (const id of markedIds) {
+      const safeId = sanitizeNotificationDocId(id);
+      pendingNotifReadRef.current[id] = { atMs: now, read: true, settled: false };
+      if (safeId !== id) {
+        pendingNotifReadRef.current[safeId] = { atMs: now, read: true, settled: false };
+      }
     }
+
+    updateNotificationsState(prev =>
+      prev.map(n => (markedIdSet.has(n.id) ? { ...n, read: true } : n))
+    );
+    updateNotificationsReadInFirestore(markedIds, true)
+      .then(() => {
+        for (const id of markedIds) {
+          const safeId = sanitizeNotificationDocId(id);
+          for (const key of [id, safeId]) {
+            const entry = pendingNotifReadRef.current[key];
+            if (entry && entry.atMs === now) {
+              pendingNotifReadRef.current[key] = { ...entry, settled: true };
+            }
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Mark all notifications read notice:', err));
   };
 
   // Clear all notifications for staff recipient and sync to Firestore
-  const handleClearAllNotifications = (recipientName?: string) => {
-    const deletedIds: string[] = [];
+  const handleClearAllNotifications = (recipient?: StaffUser | string) => {
     const now = Date.now();
-    updateNotificationsState(prev => {
-      if (!recipientName) {
-        prev.forEach(n => {
-          addDismissedNotificationId(n.id);
-          pendingNotifDeleteRef.current[n.id] = now;
-          deletedIds.push(n.id);
-        });
-        return [];
+    const deletedIds = notificationsRef.current
+      .filter(n => doesNotificationMatchRecipientScope(n, recipient))
+      .map(n => n.id);
+    if (deletedIds.length === 0) return;
+
+    const deletedIdSet = new Set(deletedIds);
+    for (const id of deletedIds) {
+      const safeId = sanitizeNotificationDocId(id);
+      addDismissedNotificationId(id);
+      if (safeId !== id) addDismissedNotificationId(safeId);
+      pendingNotifDeleteRef.current[id] = { atMs: now, settled: false };
+      if (safeId !== id) {
+        pendingNotifDeleteRef.current[safeId] = { atMs: now, settled: false };
       }
-      const toRemove = prev.filter(n =>
-        n.recipientName.toLowerCase().includes(recipientName.toLowerCase()) ||
-        recipientName.toLowerCase().includes(n.recipientName.toLowerCase())
-      );
-      toRemove.forEach(n => {
-        addDismissedNotificationId(n.id);
-        pendingNotifDeleteRef.current[n.id] = now;
-        deletedIds.push(n.id);
-      });
-      return prev.filter(n => !toRemove.includes(n));
-    });
-    if (deletedIds.length > 0) {
-      deleteNotificationsFromFirestore(deletedIds).catch(err =>
-        console.warn('[Firestore] Clear all notifications notice:', err)
-      );
     }
+
+    updateNotificationsState(prev => prev.filter(n => !deletedIdSet.has(n.id)));
+    deleteNotificationsFromFirestore(deletedIds)
+      .then(() => {
+        for (const id of deletedIds) {
+          const safeId = sanitizeNotificationDocId(id);
+          for (const key of [id, safeId]) {
+            const entry = pendingNotifDeleteRef.current[key];
+            if (entry && entry.atMs === now) {
+              pendingNotifDeleteRef.current[key] = { ...entry, settled: true };
+            }
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Clear all notifications notice:', err));
   };
 
   // Clear only read notifications for staff recipient and sync to Firestore
-  const handleClearReadNotifications = (recipientName?: string) => {
-    const deletedIds: string[] = [];
+  const handleClearReadNotifications = (recipient?: StaffUser | string) => {
     const now = Date.now();
-    updateNotificationsState(prev => {
-      const toRemove = prev.filter(n => {
-        if (!n.read) return false;
-        if (!recipientName) return true;
-        return (
-          n.recipientName.toLowerCase().includes(recipientName.toLowerCase()) ||
-          recipientName.toLowerCase().includes(n.recipientName.toLowerCase())
-        );
-      });
-      toRemove.forEach(n => {
-        addDismissedNotificationId(n.id);
-        pendingNotifDeleteRef.current[n.id] = now;
-        deletedIds.push(n.id);
-      });
-      return prev.filter(n => !toRemove.includes(n));
-    });
-    if (deletedIds.length > 0) {
-      deleteNotificationsFromFirestore(deletedIds).catch(err =>
-        console.warn('[Firestore] Clear read notifications notice:', err)
-      );
+    const deletedIds = notificationsRef.current
+      .filter(n => n.read && doesNotificationMatchRecipientScope(n, recipient))
+      .map(n => n.id);
+    if (deletedIds.length === 0) return;
+
+    const deletedIdSet = new Set(deletedIds);
+    for (const id of deletedIds) {
+      const safeId = sanitizeNotificationDocId(id);
+      addDismissedNotificationId(id);
+      if (safeId !== id) addDismissedNotificationId(safeId);
+      pendingNotifDeleteRef.current[id] = { atMs: now, settled: false };
+      if (safeId !== id) {
+        pendingNotifDeleteRef.current[safeId] = { atMs: now, settled: false };
+      }
     }
+
+    updateNotificationsState(prev => prev.filter(n => !deletedIdSet.has(n.id)));
+    deleteNotificationsFromFirestore(deletedIds)
+      .then(() => {
+        for (const id of deletedIds) {
+          const safeId = sanitizeNotificationDocId(id);
+          for (const key of [id, safeId]) {
+            const entry = pendingNotifDeleteRef.current[key];
+            if (entry && entry.atMs === now) {
+              pendingNotifDeleteRef.current[key] = { ...entry, settled: true };
+            }
+          }
+        }
+      })
+      .catch(err => console.warn('[Firestore] Clear read notifications notice:', err));
   };
 
   // Dispatch new app notifications, persist locally, and sync in real time via Firestore so every tagged drafter receives them
   const handleDispatchNotifications = (newNotifs: AppNotification[]) => {
     if (!newNotifs || newNotifs.length === 0) return;
     const now = Date.now();
-    newNotifs.forEach(n => {
+    const normalizedNotifs = newNotifs.map(n => ({
+      ...n,
+      id: sanitizeNotificationDocId(n.id),
+    }));
+    normalizedNotifs.forEach(n => {
       pendingNotifSendRef.current[n.id] = { atMs: now, notif: n };
     });
     updateNotificationsState(prev => {
       const existingIds = new Set(prev.map(n => n.id));
-      const uniqueNew = newNotifs.filter(n => !existingIds.has(n.id));
+      const uniqueNew = normalizedNotifs.filter(n => !existingIds.has(n.id));
       return [...uniqueNew, ...prev];
     });
-    saveNotificationsToFirestore(newNotifs).catch(err =>
+    saveNotificationsToFirestore(normalizedNotifs).catch(err =>
       console.warn('[Firestore] Dispatch notifications notice:', err)
     );
   };
@@ -2655,6 +2749,7 @@ export default function App() {
     if (window.confirm('Reset all jobs to default sample architectural plans?')) {
       const reset = resetStoredJobs();
       setJobs(reset);
+      notificationsRef.current = INITIAL_NOTIFICATIONS;
       setNotifications(INITIAL_NOTIFICATIONS);
       setChatMessages(getStoredChatMessages());
       const resetStaff = resetStoredStaff();
@@ -5157,23 +5252,22 @@ export default function App() {
       // Remove stale delegation notifications addressed to the previous assignee for this task
       const prevLower = previousAssignee.trim().toLowerCase();
       const prevFirst = prevLower.split(/\s+/)[0] || '';
-      const staleIds: string[] = [];
       const nowMs = Date.now();
-      updateNotificationsState(prev => {
-        const remaining = prev.filter(n => {
+      const staleIds = notificationsRef.current
+        .filter(n => {
           const isDelNotif = n.type === 'delegation' || n.type === 'delegated_task';
-          if (!isDelNotif) return true;
+          if (!isDelNotif) return false;
           const matchesJob =
             (n.jobId && n.jobId === targetJob.id) ||
             (n.jobNumber && n.jobNumber === targetJob.job_number);
-          if (!matchesJob) return true;
+          if (!matchesJob) return false;
           const matchesTask =
             (n.taskId && String(n.taskId).trim() === String(taskId).trim()) ||
             (existingTask.componentTitle &&
               (n.title || '').toLowerCase().includes(existingTask.componentTitle.toLowerCase()));
-          if (!matchesTask) return true;
+          if (!matchesTask) return false;
           const recLower = (n.recipientName || '').trim().toLowerCase();
-          const matchesPrevAssignee = Boolean(
+          return Boolean(
             recLower &&
               prevLower &&
               (recLower === prevLower ||
@@ -5181,20 +5275,28 @@ export default function App() {
                 prevLower.includes(recLower) ||
                 (prevFirst.length >= 3 && recLower.startsWith(prevFirst)))
           );
-          if (matchesPrevAssignee) {
-            staleIds.push(n.id);
-            addDismissedNotificationId(n.id);
-            pendingNotifDeleteRef.current[n.id] = nowMs;
-            return false;
-          }
-          return true;
-        });
-        return remaining;
-      });
+        })
+        .map(n => n.id);
+
       if (staleIds.length > 0) {
-        deleteNotificationsFromFirestore(staleIds).catch(err =>
-          console.warn('[Firestore] Clean stale delegation notifications notice:', err)
-        );
+        const staleIdSet = new Set(staleIds);
+        staleIds.forEach(id => {
+          addDismissedNotificationId(id);
+          pendingNotifDeleteRef.current[id] = { atMs: nowMs, settled: false };
+        });
+        updateNotificationsState(prev => prev.filter(n => !staleIdSet.has(n.id)));
+        deleteNotificationsFromFirestore(staleIds)
+          .then(() => {
+            staleIds.forEach(id => {
+              const entry = pendingNotifDeleteRef.current[id];
+              if (entry && entry.atMs === nowMs) {
+                pendingNotifDeleteRef.current[id] = { ...entry, settled: true };
+              }
+            });
+          })
+          .catch(err =>
+            console.warn('[Firestore] Clean stale delegation notifications notice:', err)
+          );
       }
 
       // Send real-time Firestore-synced notification to the new assignee
@@ -5458,7 +5560,7 @@ export default function App() {
         type: 'status_change'
       };
 
-      updateNotificationsState(prev => [completionNotif, ...prev]);
+      handleDispatchNotifications([completionNotif]);
     }
   };
 
@@ -5903,31 +6005,50 @@ export default function App() {
     // Remove the delegation notification from the specific drafter, and send sign-off approval notification
     if (assignedDrafter) {
       const drafterStaff = STAFF_USERS.find(s => s.name.toLowerCase().includes(assignedDrafter.toLowerCase()));
-      updateNotificationsState(prev => {
-        const filtered = prev.filter(n => {
-          const isDrafterDelegationNotif = n.jobId === targetJob.id && 
-            n.recipientName.toLowerCase() === assignedDrafter.toLowerCase() &&
-            (n.type === 'delegation' || n.title.toLowerCase().includes(taskTitle.toLowerCase()));
-          return !isDrafterDelegationNotif;
-        });
+      const nowMs = Date.now();
+      const staleIds = notificationsRef.current
+        .filter(n =>
+          n.jobId === targetJob.id &&
+          n.recipientName.toLowerCase() === assignedDrafter.toLowerCase() &&
+          (n.type === 'delegation' || n.title.toLowerCase().includes(taskTitle.toLowerCase()))
+        )
+        .map(n => n.id);
 
-        return [
-          {
-            id: `notif-appr-${Date.now()}`,
-            recipientName: assignedDrafter,
-            recipientEmail: drafterStaff?.email || `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
-            senderName: currentStaff.name,
-            title: `✓ Signed Off & Approved: ${taskTitle}`,
-            message: `${currentStaff.name} has reviewed and signed off on your completed work for "${taskTitle}" on Job #${targetJob.job_number} (${targetJob.customer_name}). ${reviewNote ? `Notes: "${reviewNote}"` : ''}`,
-            jobId: targetJob.id,
-            jobNumber: targetJob.job_number,
-            timestamp: nowIso,
-            read: false,
-            type: 'status_change'
-          },
-          ...filtered
-        ];
-      });
+      if (staleIds.length > 0) {
+        const staleIdSet = new Set(staleIds);
+        staleIds.forEach(id => {
+          pendingNotifDeleteRef.current[id] = { atMs: nowMs, settled: false };
+        });
+        updateNotificationsState(prev => prev.filter(n => !staleIdSet.has(n.id)));
+        deleteNotificationsFromFirestore(staleIds)
+          .then(() => {
+            staleIds.forEach(id => {
+              const entry = pendingNotifDeleteRef.current[id];
+              if (entry && entry.atMs === nowMs) {
+                pendingNotifDeleteRef.current[id] = { ...entry, settled: true };
+              }
+            });
+          })
+          .catch(err =>
+            console.warn('[Firestore] Clean approved task notifications notice:', err)
+          );
+      }
+
+      handleDispatchNotifications([
+        {
+          id: `notif-appr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          recipientName: assignedDrafter,
+          recipientEmail: drafterStaff?.email || `${assignedDrafter.toLowerCase().replace(/\s+/g, '.')}@myplanstore.com`,
+          senderName: currentStaff.name,
+          title: `✓ Signed Off & Approved: ${taskTitle}`,
+          message: `${currentStaff.name} has reviewed and signed off on your completed work for "${taskTitle}" on Job #${targetJob.job_number} (${targetJob.customer_name}). ${reviewNote ? `Notes: "${reviewNote}"` : ''}`,
+          jobId: targetJob.id,
+          jobNumber: targetJob.job_number,
+          timestamp: nowIso,
+          read: false,
+          type: 'status_change'
+        }
+      ]);
     }
   };
 
@@ -6094,9 +6215,9 @@ export default function App() {
       const notifAttachmentSuffix = taggedRevisionFiles.length > 0
         ? ` 📎 ${taggedRevisionFiles.length} revision file${taggedRevisionFiles.length === 1 ? '' : 's'} attached (${taggedRevisionFiles.map(f => f.name).join(', ')}).`
         : '';
-      updateNotificationsState(prev => [
+      handleDispatchNotifications([
         {
-          id: `notif-rev-${Date.now()}`,
+          id: `notif-rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           recipientName: assignedDrafter,
           recipientEmail:
             assignedDrafterEmail ||
@@ -6113,8 +6234,7 @@ export default function App() {
           timestamp: nowIso,
           read: false,
           type: 'status_change'
-        },
-        ...prev
+        }
       ]);
     }
   };
@@ -6266,10 +6386,29 @@ export default function App() {
     }
 
     // Clean any lingering notifications related to this task
-    updateNotificationsState(prev => prev.filter(n => {
-      const isTaskNotif = n.jobId === targetJobId && n.title.toLowerCase().includes(taskTitle.toLowerCase());
-      return !isTaskNotif;
-    }));
+    const nowMs = Date.now();
+    const taskNotifIds = notificationsRef.current
+      .filter(n => n.jobId === targetJobId && n.title.toLowerCase().includes(taskTitle.toLowerCase()))
+      .map(n => n.id);
+    if (taskNotifIds.length > 0) {
+      const taskNotifIdSet = new Set(taskNotifIds);
+      taskNotifIds.forEach(id => {
+        pendingNotifDeleteRef.current[id] = { atMs: nowMs, settled: false };
+      });
+      updateNotificationsState(prev => prev.filter(n => !taskNotifIdSet.has(n.id)));
+      deleteNotificationsFromFirestore(taskNotifIds)
+        .then(() => {
+          taskNotifIds.forEach(id => {
+            const entry = pendingNotifDeleteRef.current[id];
+            if (entry && entry.atMs === nowMs) {
+              pendingNotifDeleteRef.current[id] = { ...entry, settled: true };
+            }
+          });
+        })
+        .catch(err =>
+          console.warn('[Firestore] Clean deleted task notifications notice:', err)
+        );
+    }
   };
 
   // 11c. Handle Permanently Deleting a Project Plan / Job (Only Greg, Kyle, or Jason)

@@ -2957,7 +2957,7 @@ export async function seedTimeCardsToFirestore(shifts: TimeCardShift[]): Promise
 // REAL-TIME CROSS-DEVICE NOTIFICATIONS SYNCHRONIZATION
 // ----------------------------------------------------
 
-function sanitizeNotificationDocId(rawId: string): string {
+export function sanitizeNotificationDocId(rawId: string): string {
   const cleaned = String(rawId || '')
     .trim()
     .replace(/[^a-zA-Z0-9_\-#]/g, '-')
@@ -2967,7 +2967,10 @@ function sanitizeNotificationDocId(rawId: string): string {
 }
 
 export function subscribeToNotifications(
-  onUpdate: (notifications: AppNotification[]) => void
+  onUpdate: (
+    notifications: AppNotification[],
+    meta?: { fromCache: boolean; hasPendingWrites: boolean }
+  ) => void
 ): () => void {
   const path = 'notifications';
   try {
@@ -2999,7 +3002,10 @@ export function subscribeToNotifications(
         });
 
         loaded.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
-        onUpdate(loaded);
+        onUpdate(loaded, {
+          fromCache: snapshot.metadata.fromCache,
+          hasPendingWrites: snapshot.metadata.hasPendingWrites
+        });
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, path);
@@ -3036,34 +3042,43 @@ export async function updateNotificationsReadInFirestore(
   read: boolean
 ): Promise<void> {
   if (!db || !notificationIds || notificationIds.length === 0) return;
-  const path = 'notifications';
-  try {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < notificationIds.length; i += CHUNK_SIZE) {
-      const chunk = notificationIds.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      for (const id of chunk) {
-        if (!id) continue;
-        batch.set(doc(db, 'notifications', sanitizeNotificationDocId(id)), { read }, { merge: true });
+  const uniqueIds = Array.from(
+    new Set(notificationIds.filter(Boolean).map(id => sanitizeNotificationDocId(id)))
+  );
+  if (uniqueIds.length === 0) return;
+
+  const CHUNK_SIZE = 25;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.allSettled(
+      chunk.map((safeId) => updateDoc(doc(db, 'notifications', safeId), { read }))
+    );
+    for (const res of results) {
+      if (res.status === 'rejected') {
+        const err = res.reason as { code?: string; message?: string } | undefined;
+        // Ignore 'not-found' if the notification was already deleted elsewhere or local-only
+        if (err?.code !== 'not-found') {
+          console.warn('[Firestore] Update notification read notice:', err);
+        }
       }
-      await batch.commit();
     }
-  } catch (err) {
-    console.warn('[Firestore] Update notification read notice:', err);
   }
 }
 
 export async function deleteNotificationsFromFirestore(notificationIds: string[]): Promise<void> {
   if (!db || !notificationIds || notificationIds.length === 0) return;
-  const path = 'notifications';
+  const uniqueIds = Array.from(
+    new Set(notificationIds.filter(Boolean).map(id => sanitizeNotificationDocId(id)))
+  );
+  if (uniqueIds.length === 0) return;
+
   try {
     const CHUNK_SIZE = 400;
-    for (let i = 0; i < notificationIds.length; i += CHUNK_SIZE) {
-      const chunk = notificationIds.slice(i, i + CHUNK_SIZE);
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
       const batch = writeBatch(db);
-      for (const id of chunk) {
-        if (!id) continue;
-        batch.delete(doc(db, 'notifications', sanitizeNotificationDocId(id)));
+      for (const safeId of chunk) {
+        batch.delete(doc(db, 'notifications', safeId));
       }
       await batch.commit();
     }
