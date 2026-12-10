@@ -57,6 +57,8 @@ interface GeneralChatWidgetProps {
   onOpenHelpDesk?: () => void;
   onOpenNotificationSettings?: () => void;
   notificationSoundEnabled?: boolean;
+  onlyNotifyOnMentions?: boolean;
+  onToggleOnlyNotifyOnMentions?: () => void;
 }
 
 interface ChatThread {
@@ -90,7 +92,9 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onJumpToHelpDeskTicket,
   onOpenHelpDesk,
   onOpenNotificationSettings,
-  notificationSoundEnabled = true
+  notificationSoundEnabled = true,
+  onlyNotifyOnMentions = false,
+  onToggleOnlyNotifyOnMentions
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
@@ -704,6 +708,25 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onToggleOnlyNotifyOnMentions && (
+              <button
+                type="button"
+                onClick={onToggleOnlyNotifyOnMentions}
+                className={`p-1.5 border rounded-lg transition cursor-pointer ${
+                  onlyNotifyOnMentions
+                    ? 'text-sky-300 hover:text-white bg-sky-950/60 hover:bg-sky-800/70 border-sky-600/70'
+                    : 'text-slate-400 hover:text-white bg-slate-800/70 hover:bg-slate-700 border-slate-700/80'
+                }`}
+                title={
+                  onlyNotifyOnMentions
+                    ? '@Mentions Only ON — only explicit @mentions trigger desktop & sound alerts (click to turn off)'
+                    : 'Only notify when @mentioned (click to turn on Focus Mode)'
+                }
+                aria-label="Toggle @Mentions Only notifications"
+              >
+                <AtSign className="w-4 h-4" />
+              </button>
+            )}
             {onOpenNotificationSettings && (
               <button
                 type="button"

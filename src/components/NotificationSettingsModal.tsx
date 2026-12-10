@@ -233,6 +233,81 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
             </button>
           </div>
 
+          {/* @Mentions Only (Focus Mode) Quick Banner */}
+          <div
+            className={`rounded-xl border p-3.5 transition space-y-2 ${
+              preferences.onlyNotifyOnMentions
+                ? 'bg-sky-950/45 border-sky-500/50'
+                : 'bg-slate-950/70 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                    preferences.onlyNotifyOnMentions
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      : 'bg-slate-800 text-slate-400 border border-slate-700'
+                  }`}
+                >
+                  <AtSign className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white flex items-center gap-2">
+                    <span>Only Notify When @Mentioned</span>
+                    {preferences.onlyNotifyOnMentions && (
+                      <span className="text-[10px] font-mono uppercase bg-sky-500/20 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded">
+                        Focus Mode
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Only show desktop push popups, in-app banners, and alert sounds when someone explicitly @mentions you. Other updates still appear quietly in your bell inbox.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={preferences.onlyNotifyOnMentions}
+                onClick={() => {
+                  const nextOnly = !preferences.onlyNotifyOnMentions;
+                  commit({
+                    ...preferences,
+                    onlyNotifyOnMentions: nextOnly,
+                    categories: nextOnly
+                      ? {
+                          ...preferences.categories,
+                          mentions: {
+                            ...preferences.categories.mentions,
+                            enabled: true,
+                          },
+                        }
+                      : preferences.categories,
+                  });
+                }}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition cursor-pointer ${
+                  preferences.onlyNotifyOnMentions ? 'bg-sky-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                    preferences.onlyNotifyOnMentions ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {preferences.onlyNotifyOnMentions && preferences.doNotDisturb && (
+              <div className="text-[11px] text-amber-300 bg-amber-950/50 border border-amber-500/35 rounded-lg px-2.5 py-1.5 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Do Not Disturb is also enabled above, which pauses all alerts including @mentions.
+                </span>
+              </div>
+            )}
+          </div>
+
           {/* Section 1: Desktop / Browser Push Notifications */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3.5">
             <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -483,9 +558,20 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
               </p>
             </div>
 
+            {preferences.onlyNotifyOnMentions && (
+              <div className="text-[11px] rounded-lg px-3 py-2 bg-sky-950/45 border border-sky-700/50 text-sky-200 flex items-start gap-2">
+                <AtSign className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-white">@Mentions Only</strong> is active — only explicit @mentions will trigger desktop push popups, in-app banners, and sounds. Non-mention categories below are silenced until you turn off Focus Mode.
+                </span>
+              </div>
+            )}
+
             <div className="divide-y divide-slate-800/80 border border-slate-800 rounded-xl overflow-hidden bg-slate-900/70">
               {NOTIFICATION_CATEGORIES.map((cat) => {
                 const catPref = preferences.categories[cat.key];
+                const silencedByMentionsOnly =
+                  preferences.onlyNotifyOnMentions && cat.key !== 'mentions';
                 const effectiveSound = resolveSoundForCategory(
                   { ...preferences, doNotDisturb: false, soundEnabled: true },
                   cat.key
@@ -495,7 +581,11 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                   <div
                     key={cat.key}
                     className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
-                      catPref.enabled ? '' : 'opacity-55'
+                      silencedByMentionsOnly
+                        ? 'opacity-40'
+                        : catPref.enabled
+                        ? ''
+                        : 'opacity-55'
                     }`}
                   >
                     <div className="flex items-start gap-2.5 min-w-0 flex-1">
@@ -503,14 +593,28 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                         {CATEGORY_ICONS[cat.key]}
                       </div>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-xs font-bold text-white">{cat.label}</span>
+                          {preferences.onlyNotifyOnMentions && cat.key === 'mentions' && (
+                            <span className="text-[10px] font-semibold text-sky-300 bg-sky-500/15 border border-sky-500/35 px-1.5 py-0.5 rounded">
+                              Explicit @mentions active
+                            </span>
+                          )}
+                          {silencedByMentionsOnly && (
+                            <span className="text-[10px] font-medium text-slate-400 bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 rounded">
+                              Muted by @Mentions Only
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-400 leading-snug">{cat.description}</p>
                       </div>
                     </div>
 
-                    <div className="flex items-center flex-wrap gap-2 shrink-0">
+                    <div
+                      className={`flex items-center flex-wrap gap-2 shrink-0 ${
+                        silencedByMentionsOnly ? 'pointer-events-none' : ''
+                      }`}
+                    >
                       {/* Enable Category */}
                       <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300 bg-slate-950 border border-slate-800 px-2 py-1 rounded-lg cursor-pointer">
                         <input

@@ -70,7 +70,7 @@
         "can_mark_completed": { "type": "boolean", "description": "Permission to approve projects as Completed" },
         "can_access_financials": { "type": "boolean", "description": "Permission to view and generate billing rates and invoices" },
         "preferred_layout": { "type": "string", "description": "User's default preferred layout: 'grid', 'board', or 'table'" },
-        "notificationPreferences": { "type": "object", "description": "Per-user global notification sound, volume, category toggles, Do Not Disturb, and desktop push preferences" },
+        "notificationPreferences": { "type": "object", "description": "Per-user global notification sound, volume, category toggles, Do Not Disturb, @Mentions Only focus mode, and desktop push preferences" },
         "isOnline": { "type": "boolean", "description": "Whether the staff member currently has an active logged-in session" },
         "lastSeenAt": { "type": "string", "description": "Last active heartbeat ISO timestamp" },
         "lastLoginAt": { "type": "string", "description": "Most recent login ISO timestamp" },

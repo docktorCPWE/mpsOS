@@ -388,6 +388,7 @@ export interface NotificationPreferences {
   inAppToastsEnabled: boolean;
   tabTitleBadgeEnabled: boolean;
   doNotDisturb: boolean;
+  onlyNotifyOnMentions: boolean;
   categories: Record<NotificationCategoryKey, NotificationCategoryPreference>;
   updatedAt?: string;
 }

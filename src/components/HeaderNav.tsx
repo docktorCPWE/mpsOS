@@ -788,18 +788,26 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   className={`p-1.5 border rounded-lg transition relative cursor-pointer ${
                     notificationPreferences?.doNotDisturb
                       ? 'bg-amber-950/70 hover:bg-amber-900/70 border-amber-600/60'
+                      : notificationPreferences?.onlyNotifyOnMentions
+                      ? 'bg-sky-950/70 hover:bg-sky-900/70 border-sky-600/60'
                       : 'bg-slate-800 hover:bg-slate-700 border-slate-700'
                   }`}
                   title={
                     notificationPreferences?.doNotDisturb
                       ? 'Notifications (Do Not Disturb active — click to open inbox & settings)'
+                      : notificationPreferences?.onlyNotifyOnMentions
+                      ? 'Notifications (@Mentions Only mode active — click to open inbox & settings)'
                       : 'View Notifications, Sound & Push Alert Settings'
                   }
                 >
                   {notificationPreferences?.doNotDisturb ? (
                     <BellOff className="w-4 h-4 text-amber-300" />
                   ) : (
-                    <Bell className="w-4 h-4 text-slate-300" />
+                    <Bell
+                      className={`w-4 h-4 ${
+                        notificationPreferences?.onlyNotifyOnMentions ? 'text-sky-300' : 'text-slate-300'
+                      }`}
+                    />
                   )}
                   {unreadCount > 0 && (
                     <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-bold w-4 h-4 rounded-full flex items-center justify-center animate-pulse">
@@ -822,13 +830,54 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                             {unreadCount > 0 ? `${unreadCount} unread alert${unreadCount > 1 ? 's' : ''}` : 'All caught up'}
                             {notificationPreferences?.doNotDisturb
                               ? ' • DND On'
-                              : notificationPreferences && !notificationPreferences.soundEnabled
+                              : notificationPreferences?.onlyNotifyOnMentions
+                              ? ' • @Mentions Only'
+                              : ''}
+                            {!notificationPreferences?.doNotDisturb &&
+                            notificationPreferences &&
+                            !notificationPreferences.soundEnabled
                               ? ' • Muted'
                               : ''}
                           </span>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {/* Quick @Mentions Only Focus Mode Toggle */}
+                          {notificationPreferences && onUpdateNotificationPreferences && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextOnly = !notificationPreferences.onlyNotifyOnMentions;
+                                onUpdateNotificationPreferences({
+                                  ...notificationPreferences,
+                                  onlyNotifyOnMentions: nextOnly,
+                                  categories: nextOnly
+                                    ? {
+                                        ...notificationPreferences.categories,
+                                        mentions: {
+                                          ...notificationPreferences.categories.mentions,
+                                          enabled: true,
+                                        },
+                                      }
+                                    : notificationPreferences.categories,
+                                });
+                              }}
+                              className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                                notificationPreferences.onlyNotifyOnMentions
+                                  ? 'text-sky-300 bg-sky-950/70 border-sky-600/70 hover:bg-sky-900/70'
+                                  : 'text-slate-400 bg-slate-900 border-slate-700 hover:text-white'
+                              }`}
+                              title={
+                                notificationPreferences.onlyNotifyOnMentions
+                                  ? '@Mentions Only ON — only explicit @mentions trigger push & sound alerts (click to allow all)'
+                                  : 'Only notify when @mentioned (click to silence non-mention popups)'
+                              }
+                              aria-label="Toggle @Mentions Only notification mode"
+                            >
+                              <AtSign className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
                           {/* Quick Mute / Unmute Sound Toggle */}
                           {notificationPreferences && onUpdateNotificationPreferences && (
                             <button

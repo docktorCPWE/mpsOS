@@ -56,6 +56,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   inAppToastsEnabled: true,
   tabTitleBadgeEnabled: true,
   doNotDisturb: false,
+  onlyNotifyOnMentions: false,
   categories: {
     mentions: { enabled: true, soundEnabled: true, pushEnabled: true, sound: 'default' },
     chat: { enabled: true, soundEnabled: true, pushEnabled: true, sound: 'pop' },
@@ -142,6 +143,10 @@ export function normalizeNotificationPreferences(
         ? raw.tabTitleBadgeEnabled
         : base.tabTitleBadgeEnabled,
     doNotDisturb: typeof raw.doNotDisturb === 'boolean' ? raw.doNotDisturb : base.doNotDisturb,
+    onlyNotifyOnMentions:
+      typeof raw.onlyNotifyOnMentions === 'boolean'
+        ? raw.onlyNotifyOnMentions
+        : base.onlyNotifyOnMentions,
     categories: {
       mentions: normalizeCategoryPref(rawCats.mentions, base.categories.mentions),
       chat: normalizeCategoryPref(rawCats.chat, base.categories.chat),
@@ -258,4 +263,46 @@ export function resolveSoundForCategory(
     return prefs.defaultSound;
   }
   return catPref.sound;
+}
+
+/**
+ * Checks whether freeform text explicitly @mentions the given staff member
+ * by full name (e.g. "@Aaron Pharr") or first name (e.g. "@Aaron").
+ * Does NOT match broadcast tags like @everyone, @all, or @team.
+ */
+export function doesTextExplicitlyMentionStaff(
+  text?: string | null,
+  staff?: Pick<StaffUser, 'name'> | null
+): boolean {
+  if (!text || !staff?.name) return false;
+  const full = staff.name.trim();
+  const first = full.split(/\s+/)[0] || '';
+  const escape = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  if (full.length >= 3) {
+    if (new RegExp(`(?:^|[^A-Za-z0-9._%+-])@${escape(full)}(?![A-Za-z0-9])`, 'i').test(text)) {
+      return true;
+    }
+  }
+  if (first.length >= 3) {
+    if (new RegExp(`(?:^|[^A-Za-z0-9._%+-])@${escape(first)}\\b`, 'i').test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Determines whether a notification represents an explicit @mention of the user
+ * (used when "Only Notify on @Mentions" focus mode is enabled).
+ */
+export function isExplicitMentionNotification(
+  notif: Pick<AppNotification, 'type' | 'message'>,
+  staff?: Pick<StaffUser, 'name'> | null
+): boolean {
+  if (notif.type === 'tag_mention') return true;
+  if (notif.type === 'tag_reply' && doesTextExplicitlyMentionStaff(notif.message, staff)) {
+    return true;
+  }
+  return false;
 }

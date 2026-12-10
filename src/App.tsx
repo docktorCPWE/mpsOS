@@ -8,7 +8,9 @@ import {
   getStoredNotificationPreferences,
   saveStoredNotificationPreferences,
   mapNotificationTypeToCategory,
-  resolveSoundForCategory
+  resolveSoundForCategory,
+  doesTextExplicitlyMentionStaff,
+  isExplicitMentionNotification
 } from './utils/notificationPrefs';
 import { 
   isUserGregHyatt, 
@@ -2202,6 +2204,9 @@ export default function App() {
 
       if (!options?.isTest) {
         if (prefs.doNotDisturb) return;
+        if (prefs.onlyNotifyOnMentions && !isExplicitMentionNotification(notif, activeNotifOwnerRef.current)) {
+          return;
+        }
         if (!catPref || !catPref.enabled) return;
       }
 
@@ -2342,7 +2347,6 @@ export default function App() {
     }
 
     const nowMs = Date.now();
-    const ownerFirst = (owner.name || '').trim().split(/\s+/)[0].toLowerCase();
 
     for (const msg of chatMessages) {
       if (seenChatMessageIdsRef.current.has(msg.id)) continue;
@@ -2364,11 +2368,28 @@ export default function App() {
       // Help Desk messages always emit a dedicated AppNotification — skip duplicate chat alert
       if (msg.isHelpDeskTicket || msg.channelId === 'help_desk') continue;
 
-      const mentionsMe =
+      const explicitlyMentionsMe =
         (msg.mentions || []).some(m => doesNameMatchStaff(m, owner)) ||
-        (ownerFirst.length >= 3 &&
-          new RegExp(`@${ownerFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(msg.text || '')) ||
-        Boolean(msg.replyToMessage && doesNameMatchStaff(msg.replyToMessage.senderName, owner));
+        doesTextExplicitlyMentionStaff(msg.text, owner);
+
+      const isReplyToMe = Boolean(
+        msg.replyToMessage && doesNameMatchStaff(msg.replyToMessage.senderName, owner)
+      );
+
+      // Never trigger live alerts for messages in a shared thread explicitly directed at OTHER people
+      const explicitlyMentionsOthersOnly =
+        !explicitlyMentionsMe &&
+        !isReplyToMe &&
+        ((Array.isArray(msg.mentions) &&
+          msg.mentions.some(m => {
+            const clean = (m || '').replace(/^@/, '').trim().toLowerCase();
+            return Boolean(clean) && clean !== 'everyone' && clean !== 'all' && clean !== 'team';
+          })) ||
+          /(?:^|[^A-Za-z0-9._%+-])@(?!everyone\b|all\b|team\b)[A-Za-z][A-Za-z0-9._-]{1,}/i.test(msg.text || ''));
+      if (explicitlyMentionsOthersOnly) continue;
+
+      // In @Mentions Only focus mode, skip any chat message that does not explicitly @mention the user
+      if (notificationPrefsRef.current.onlyNotifyOnMentions && !explicitlyMentionsMe) continue;
 
       const planSuffix =
         msg.referencedJobNumbers && msg.referencedJobNumbers.length > 0
@@ -2383,11 +2404,11 @@ export default function App() {
         message: `"${(msg.text || '').slice(0, 140)}${(msg.text || '').length > 140 ? '...' : ''}"`,
         timestamp: msg.timestamp || new Date().toISOString(),
         read: false,
-        type: mentionsMe ? 'tag_mention' : 'chat_message',
+        type: explicitlyMentionsMe ? 'tag_mention' : isReplyToMe ? 'tag_reply' : 'chat_message',
         senderName: msg.senderName,
       };
 
-      if (mentionsMe) {
+      if (explicitlyMentionsMe || isReplyToMe) {
         // Dedicated tag_mention / tag_reply AppNotification usually arrives within ~100ms.
         // Wait briefly and only fire fallback if no AppNotification arrived for it.
         const scheduledAt = Date.now();
@@ -2423,18 +2444,26 @@ export default function App() {
       document.title = 'My Plan Store OS';
       return;
     }
-    const unreadNotifs = notifications.filter(n => !n.read && doesNotificationMatchStaff(n, owner)).length;
-    const unreadChats = chatMessages.filter(m => {
-      const isOwn =
-        m.senderId === owner.id ||
-        Boolean(m.senderAuthUid && owner.authUid && m.senderAuthUid === owner.authUid) ||
-        doesNameMatchStaff(m.senderName, owner);
-      return (
-        !isOwn &&
-        isMessageRelevantForUser(m, owner, jobs, chatMessages) &&
-        !(m.readByStaffIds || []).includes(owner.id)
-      );
+    const unreadNotifs = notifications.filter(n => {
+      if (n.read || !doesNotificationMatchStaff(n, owner)) return false;
+      if (notificationPrefs.onlyNotifyOnMentions) {
+        return isExplicitMentionNotification(n, owner);
+      }
+      return true;
     }).length;
+    const unreadChats = notificationPrefs.onlyNotifyOnMentions
+      ? 0
+      : chatMessages.filter(m => {
+          const isOwn =
+            m.senderId === owner.id ||
+            Boolean(m.senderAuthUid && owner.authUid && m.senderAuthUid === owner.authUid) ||
+            doesNameMatchStaff(m.senderName, owner);
+          return (
+            !isOwn &&
+            isMessageRelevantForUser(m, owner, jobs, chatMessages) &&
+            !(m.readByStaffIds || []).includes(owner.id)
+          );
+        }).length;
     const total = unreadNotifs + unreadChats;
     document.title = total > 0 ? `(${total}) My Plan Store OS` : 'My Plan Store OS';
     return () => {
@@ -2447,6 +2476,7 @@ export default function App() {
     authenticatedStaff,
     currentStaff,
     notificationPrefs.tabTitleBadgeEnabled,
+    notificationPrefs.onlyNotifyOnMentions,
   ]);
 
   // Timer Start Handler (prompts for required note if not provided; supports multiple drafters working concurrently on the same job)
@@ -7114,6 +7144,20 @@ export default function App() {
         onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
         onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
         notificationSoundEnabled={notificationPrefs.soundEnabled && !notificationPrefs.doNotDisturb}
+        onlyNotifyOnMentions={notificationPrefs.onlyNotifyOnMentions}
+        onToggleOnlyNotifyOnMentions={() => {
+          const nextOnly = !notificationPrefs.onlyNotifyOnMentions;
+          handleUpdateNotificationPreferences({
+            ...notificationPrefs,
+            onlyNotifyOnMentions: nextOnly,
+            categories: nextOnly
+              ? {
+                  ...notificationPrefs.categories,
+                  mentions: { ...notificationPrefs.categories.mentions, enabled: true },
+                }
+              : notificationPrefs.categories,
+          });
+        }}
       />
 
       {/* MODAL: Help Desk Ticket Submission Modal */}

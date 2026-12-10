@@ -1959,6 +1959,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
         taggedStaffList.push(s);
       }
     });
+    const explicitlyMentionedIds = new Set(taggedStaffList.map(s => s.id));
 
     // If replying to someone, also ensure the original author is included
     let originalAuthorStaff: StaffUser | undefined = undefined;
@@ -2008,6 +2009,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
         // Do not notify self
         if (currentStaff && staffUser.id === currentStaff.id) return;
 
+        const isExplicitMention = explicitlyMentionedIds.has(staffUser.id);
         const isReply = replyingToComment && (
           staffUser.name.toLowerCase().includes(replyingToComment.author.toLowerCase()) ||
           replyingToComment.author.toLowerCase().includes(staffUser.name.toLowerCase()) ||
@@ -2030,7 +2032,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
           message: notifMessage,
           timestamp: new Date().toISOString(),
           read: false,
-          type: isReply ? 'tag_reply' : 'tag_mention',
+          type: isExplicitMention ? 'tag_mention' : isReply ? 'tag_reply' : 'tag_mention',
           jobId: job.id,
           jobNumber: job.job_number,
           commentId: newCommentId,
