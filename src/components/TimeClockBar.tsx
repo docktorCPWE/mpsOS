@@ -34,7 +34,7 @@ import {
   getLocalDateString,
   isShiftForStaff
 } from '../utils/timeCardExport';
-import { formatSecondsToHHMMSS } from '../utils/timeUtils';
+import { formatSecondsToHHMMSS, getStaffActiveTimerOnJob, getStaffPausedTimerOnJob } from '../utils/timeUtils';
 
 interface TimeClockBarProps {
   currentStaff: StaffUser;
@@ -164,32 +164,11 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   const teamOnBreak = timeCards.filter(s => s.status === 'on_break').length;
   const teamActiveCount = teamClockedIn + teamOnBreak;
 
-  // Check if current user has any active project timer running on jobs
-  const curName = (currentStaff.name || '').toLowerCase().trim();
-  const userRunningJobTimer = jobs.find(j => {
-    if (!j.active_timer_start) return false;
-    if (j.active_timer_drafter_id) return j.active_timer_drafter_id === currentStaff.id;
-    if (j.active_timer_drafter_name) return j.active_timer_drafter_name.toLowerCase().trim() === curName;
-    const assigned = (j.assigned_drafter || '').toLowerCase().trim();
-    const assignedFirst = assigned.split(',')[0].trim();
-    return Boolean(
-      (curName.length > 0 && assigned.includes(curName)) ||
-      (assignedFirst.length > 0 && curName.includes(assignedFirst))
-    );
-  });
+  // Check if current user has any active project timer running on jobs (strictly their own timer)
+  const userRunningJobTimer = jobs.find(j => Boolean(getStaffActiveTimerOnJob(j, currentStaff)));
 
-  // Check if current user has any job timer paused on break
-  const userPausedJobTimer = jobs.find(j => {
-    if (!j.paused_by_break) return false;
-    if (j.paused_timer_drafter_id) return j.paused_timer_drafter_id === currentStaff.id;
-    if (j.paused_timer_drafter_name) return j.paused_timer_drafter_name.toLowerCase().trim() === curName;
-    const assigned = (j.assigned_drafter || '').toLowerCase().trim();
-    const assignedFirst = assigned.split(',')[0].trim();
-    return Boolean(
-      (curName.length > 0 && assigned.includes(curName)) ||
-      (assignedFirst.length > 0 && curName.includes(assignedFirst))
-    );
-  });
+  // Check if current user has any job timer paused on break (strictly their own paused timer)
+  const userPausedJobTimer = jobs.find(j => Boolean(getStaffPausedTimerOnJob(j, currentStaff)));
 
   // Active Greg Dev Project timers
   const runningDevTimers = isUserGregHyatt(currentStaff)
@@ -201,15 +180,9 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
     isInspectingOtherAccount && authenticatedStaff && isUserGregHyatt(authenticatedStaff)
       ? devCards.filter(c => c.isActive && c.activeTimerStart)
       : [];
-  const selfNameLower = (authenticatedStaff?.name || '').toLowerCase().trim();
   const selfRunningJobTimer =
     isInspectingOtherAccount && authenticatedStaff
-      ? jobs.find(j => {
-          if (!j.active_timer_start) return false;
-          if (j.active_timer_drafter_id) return j.active_timer_drafter_id === authenticatedStaff.id;
-          if (j.active_timer_drafter_name) return j.active_timer_drafter_name.toLowerCase().trim() === selfNameLower;
-          return false;
-        })
+      ? jobs.find(j => Boolean(getStaffActiveTimerOnJob(j, authenticatedStaff)))
       : undefined;
 
   return (

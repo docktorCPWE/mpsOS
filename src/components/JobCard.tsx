@@ -33,7 +33,18 @@ import {
   Trash2
 } from 'lucide-react';
 import { Job, JobPhase, DelegatedWorkItem, StaffUser } from '../types';
-import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, calculateJobCustomChargesTotal, formatSecondsToHHMMSS, formatSecondsToReadable } from '../utils/timeUtils';
+import {
+  calculateJobTotalSeconds,
+  calculateJobGrossInvoiceAmount,
+  calculateJobCustomChargesTotal,
+  calculateStaffSecondsOnJob,
+  formatSecondsToHHMMSS,
+  formatSecondsToReadable,
+  getJobActiveTimers,
+  getStaffActiveTimerOnJob,
+  getStaffPausedTimerOnJob,
+  getOtherActiveTimersOnJob
+} from '../utils/timeUtils';
 import { isJobArchived, canUserDeleteDelegatedItem, canUserAddCustomJobCharge, isFinancialRestrictedStaff } from '../data/mockData';
 import { EditCustomerContactModal } from './EditCustomerContactModal';
 import { formatJobSqFt } from '../utils/sqFtUtils';
@@ -120,21 +131,30 @@ export const JobCard: React.FC<JobCardProps> = ({
   const customChargesTotal = calculateJobCustomChargesTotal(job);
   const hasPendingCustomCharges = canSeeCustomCharge && !isJobInvoicedOut && customChargesTotal > 0;
 
-  const isTimerRunning = Boolean(job.active_timer_start);
-  const isTimerPaused = Boolean(job.paused_by_break);
+  const allActiveTimers = getJobActiveTimers(job);
+  const myActiveTimer = currentStaff ? getStaffActiveTimerOnJob(job, currentStaff) : undefined;
+  const myPausedTimer = currentStaff ? getStaffPausedTimerOnJob(job, currentStaff) : undefined;
+  const otherActiveTimers = currentStaff ? getOtherActiveTimersOnJob(job, currentStaff) : allActiveTimers;
+
+  const isTimerRunning = Boolean(myActiveTimer);
+  const isTimerPaused = !isTimerRunning && Boolean(myPausedTimer);
+  const hasOtherActiveTimers = otherActiveTimers.length > 0;
+  const anyTimerRunning = allActiveTimers.length > 0;
+
   const totalSeconds = calculateJobTotalSeconds(job, nowTimestamp);
+  const myTimeStats = currentStaff ? calculateStaffSecondsOnJob(job, currentStaff, nowTimestamp) : null;
   const currentTotal = calculateJobGrossInvoiceAmount(job, nowTimestamp);
   const hourlyRate = job.hourly_rate || 85;
   const delegatedTasks = job.delegated_tasks || [];
 
-  // Active elapsed seconds for ticker
-  const activeSessionSeconds = job.active_timer_start
-    ? Math.max(0, Math.floor((nowTimestamp - new Date(job.active_timer_start).getTime()) / 1000))
+  // Active elapsed seconds strictly for currentStaff's running session
+  const activeSessionSeconds = myActiveTimer?.startTime
+    ? Math.max(0, Math.floor((nowTimestamp - new Date(myActiveTimer.startTime).getTime()) / 1000))
     : 0;
 
   const handleStart = (e: React.MouseEvent) => {
     e.stopPropagation();
-    onStartTimer(job.id, taskInput.trim() || job.paused_timer_task);
+    onStartTimer(job.id, taskInput.trim() || myPausedTimer?.task);
     setTaskInput('');
   };
 
@@ -183,6 +203,8 @@ export const JobCard: React.FC<JobCardProps> = ({
         ? 'border-emerald-400 ring-2 ring-emerald-400/30'
         : isTimerPaused
         ? 'border-amber-400 ring-2 ring-amber-400/30 bg-amber-50/10'
+        : hasOtherActiveTimers
+        ? 'border-sky-300 ring-1 ring-sky-300/40'
         : job.roadblock
         ? 'border-red-300 ring-2 ring-red-400/20'
         : 'border-slate-200 hover:border-blue-400'
@@ -194,6 +216,8 @@ export const JobCard: React.FC<JobCardProps> = ({
           ? 'bg-emerald-500 animate-pulse' 
           : isTimerPaused
           ? 'bg-amber-500 animate-pulse'
+          : hasOtherActiveTimers
+          ? 'bg-sky-500'
           : job.roadblock 
           ? 'bg-red-500 animate-pulse' 
           : 'bg-blue-600'
@@ -413,18 +437,20 @@ export const JobCard: React.FC<JobCardProps> = ({
             ? 'bg-emerald-50/80 border-emerald-300 shadow-2xs'
             : isTimerPaused
             ? 'bg-amber-50/80 border-amber-300 shadow-2xs'
+            : hasOtherActiveTimers
+            ? 'bg-sky-50/60 border-sky-200 shadow-2xs'
             : 'bg-slate-50 border-slate-200'
         }`}>
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+          <div className="flex items-center justify-between mb-2 gap-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 flex-wrap">
               <Clock className={`w-4 h-4 ${
-                isTimerRunning ? 'text-emerald-600 animate-spin' : isTimerPaused ? 'text-amber-600' : 'text-slate-500'
+                isTimerRunning ? 'text-emerald-600 animate-spin' : isTimerPaused ? 'text-amber-600' : hasOtherActiveTimers ? 'text-sky-600' : 'text-slate-500'
               }`} />
               <span>Drafter Timer</span>
               {isTimerRunning && (
                 <span className="flex items-center gap-1 bg-emerald-600 text-white text-[10px] font-mono px-2 py-0.5 rounded-full animate-pulse">
                   <span className="w-1.5 h-1.5 rounded-full bg-white"></span>
-                  RUNNING
+                  YOUR TIMER
                 </span>
               )}
               {isTimerPaused && (
@@ -437,23 +463,54 @@ export const JobCard: React.FC<JobCardProps> = ({
 
             <button
               onClick={(e) => { e.stopPropagation(); setShowLogs(!showLogs); }}
-              className="text-[10px] text-slate-500 hover:text-blue-600 flex items-center gap-0.5 font-medium underline decoration-slate-300 cursor-pointer"
+              className="text-[10px] text-slate-500 hover:text-blue-600 flex items-center gap-0.5 font-medium underline decoration-slate-300 cursor-pointer shrink-0"
             >
               <History className="w-3 h-3" />
               <span>{job.total_time_entries || (job.time_logs || []).length} logs</span>
             </button>
           </div>
 
+          {/* Active Other Drafters Banner (shown clearly without implying current user is timing) */}
+          {hasOtherActiveTimers && (
+            <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-sky-100/80 border border-sky-200 text-[11px] text-sky-950 flex flex-col gap-1">
+              <div className="flex items-center gap-1.5 font-bold text-sky-900">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                <span>Actively Working Now:</span>
+              </div>
+              <div className="space-y-0.5 pl-3.5">
+                {otherActiveTimers.map((entry, idx) => {
+                  const sec = Math.max(0, Math.floor((nowTimestamp - new Date(entry.startTime).getTime()) / 1000));
+                  return (
+                    <div key={`${entry.drafterId || entry.drafterName}-${idx}`} className="flex items-center justify-between gap-2 text-[10px]">
+                      <span className="font-semibold text-sky-900 truncate">{entry.drafterName}</span>
+                      <span className="font-mono text-sky-700 shrink-0">{formatSecondsToHHMMSS(sec)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Time & Metric Calculation Display */}
-          <div className="flex items-baseline justify-between bg-white p-2.5 rounded-lg border border-slate-200 mb-2.5">
+          <div className="flex items-baseline justify-between bg-white p-2.5 rounded-lg border border-slate-200 mb-2.5 gap-2">
             <div>
-              <div className="text-[10px] font-semibold uppercase text-slate-400 font-mono">Logged Time</div>
+              <div className="text-[10px] font-semibold uppercase text-slate-400 font-mono">
+                {isTimerRunning ? 'Your Active Session' : 'Project Total (All Drafters)'}
+              </div>
               <div className={`text-base font-bold font-mono ${
                 isTimerRunning ? 'text-emerald-700' : isTimerPaused ? 'text-amber-700' : 'text-slate-800'
               }`}>
-                {isTimerRunning ? formatSecondsToHHMMSS(totalSeconds) : formatSecondsToReadable(totalSeconds)}
+                {isTimerRunning ? formatSecondsToHHMMSS(activeSessionSeconds) : formatSecondsToReadable(totalSeconds)}
               </div>
-              {job.total_duration_hours ? (
+              {isTimerRunning ? (
+                <div className="text-[10px] text-slate-500 font-mono">
+                  Project Total: {formatSecondsToReadable(totalSeconds)}
+                </div>
+              ) : myTimeStats && (myTimeStats.totalSeconds > 0 || !canAccessFinancials) ? (
+                <div className="text-[10px] text-slate-500 font-mono">
+                  Your Time: {formatSecondsToReadable(myTimeStats.totalSeconds)}
+                </div>
+              ) : job.total_duration_hours ? (
                 <div className="text-[10px] text-slate-400 font-mono">
                   Sheet: {job.total_duration_hours} hrs ({job.total_duration_minutes} min)
                 </div>
@@ -462,19 +519,19 @@ export const JobCard: React.FC<JobCardProps> = ({
 
             <div className="text-right">
               <div className="text-[10px] font-semibold uppercase text-slate-400 font-mono">
-                {canAccessFinancials ? `Current Total @ $${hourlyRate}/hr` : 'Total Sessions'}
+                {canAccessFinancials ? `Current Total @ $${hourlyRate}/hr` : 'Project Sessions'}
               </div>
               {canAccessFinancials ? (
                 <>
-                  <div className={`text-base font-bold font-mono flex items-center justify-end gap-1.5 ${isTimerRunning ? 'text-emerald-600' : 'text-emerald-700'}`}>
-                    {isTimerRunning && (
+                  <div className={`text-base font-bold font-mono flex items-center justify-end gap-1.5 ${anyTimerRunning ? 'text-emerald-600' : 'text-emerald-700'}`}>
+                    {anyTimerRunning && (
                       <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" title="Live total ticking @ $85/hr" />
                     )}
                     <span>${currentTotal.toFixed(2)}</span>
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono">
                     {job.total_time_entries || (job.time_logs || []).length} {(job.total_time_entries || (job.time_logs || []).length) === 1 ? 'session' : 'sessions'}
-                    {isTimerRunning ? ' • LIVE' : ''}
+                    {anyTimerRunning ? ' • LIVE' : ''}
                   </div>
                 </>
               ) : (
@@ -485,18 +542,18 @@ export const JobCard: React.FC<JobCardProps> = ({
             </div>
           </div>
 
-          {/* Active Task Note / Task Input */}
+          {/* Active Task Note / Task Input (strictly for currentStaff) */}
           <div className="mb-2.5">
             {isTimerRunning ? (
               <div className="text-xs bg-white/80 p-2 rounded border border-emerald-200 text-emerald-900 font-medium truncate flex items-center gap-1.5">
-                <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded font-bold uppercase">Task:</span>
-                <span className="truncate">{job.active_timer_task || `Drafting ${job.current_status}`}</span>
+                <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded font-bold uppercase">Your Task:</span>
+                <span className="truncate">{myActiveTimer?.task || `Drafting ${job.current_status}`}</span>
               </div>
             ) : isTimerPaused ? (
               <div className="text-xs bg-amber-100/90 p-2 rounded border border-amber-300 text-amber-950 font-medium flex items-center justify-between gap-1.5">
                 <div className="truncate flex items-center gap-1">
                   <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-bold uppercase">Paused:</span>
-                  <span className="truncate">{job.paused_timer_task || `Drafting ${job.current_status}`}</span>
+                  <span className="truncate">{myPausedTimer?.task || `Drafting ${job.current_status}`}</span>
                 </div>
                 <span className="text-[10px] text-amber-800 italic shrink-0">Resumes on return</span>
               </div>
@@ -512,7 +569,7 @@ export const JobCard: React.FC<JobCardProps> = ({
             )}
           </div>
 
-          {/* Start / Stop Buttons */}
+          {/* Start / Stop Buttons (strictly scoped to currentStaff) */}
           <div>
             {isTimerRunning ? (
               <button
@@ -520,22 +577,22 @@ export const JobCard: React.FC<JobCardProps> = ({
                 className="w-full flex items-center justify-center gap-2 bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-3 rounded-lg text-xs shadow-xs transition active:scale-98 cursor-pointer"
               >
                 <Square className="w-3.5 h-3.5 fill-white" />
-                <span>Stop & Save Session</span>
+                <span>Stop & Save Your Session</span>
               </button>
             ) : isTimerPaused ? (
               <div className="flex items-center gap-2">
                 <button
                   onClick={handleStart}
                   className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-2.5 rounded-lg text-xs shadow-xs transition active:scale-98 cursor-pointer"
-                  title="Manually resume drafting timer now"
+                  title="Manually resume your drafting timer now"
                 >
                   <Play className="w-3.5 h-3.5 fill-white" />
-                  <span>Resume Timer</span>
+                  <span>Resume Your Timer</span>
                 </button>
                 <button
                   onClick={handleStop}
                   className="flex items-center justify-center gap-1 bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold py-2 px-2.5 rounded-lg text-xs transition cursor-pointer"
-                  title="Clear paused state"
+                  title="Clear your paused timer"
                 >
                   <Square className="w-3 h-3 text-slate-600" />
                   <span>Stop</span>
@@ -547,7 +604,7 @@ export const JobCard: React.FC<JobCardProps> = ({
                 className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3 rounded-lg text-xs shadow-xs transition active:scale-98 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-white" />
-                <span>Start Timer</span>
+                <span>{hasOtherActiveTimers ? 'Start Your Timer (Join)' : 'Start Timer'}</span>
               </button>
             )}
           </div>

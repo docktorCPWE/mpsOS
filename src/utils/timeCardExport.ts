@@ -1,4 +1,5 @@
 import { TimeCardShift, StaffUser, Job, EmployeeWeeklySummary, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry } from '../types';
+import { getStaffActiveTimerOnJob } from './timeUtils';
 
 /**
  * Application Time Zone: Arkansas is located in US Central Time (America/Chicago).
@@ -479,37 +480,30 @@ export function getEmployeeTimerSessionsInRange(
       });
     });
 
-    // Include currently running active timer on this job if owned by `staff`
-    if (job.active_timer_start) {
-      const hasExplicit = Boolean(job.active_timer_drafter_id || job.active_timer_drafter_name);
-      const isOwnedByStaff =
-        (Boolean(job.active_timer_drafter_id) && job.active_timer_drafter_id === staff.id) ||
-        (Boolean(job.active_timer_drafter_name) && doesStaffNameMatch(job.active_timer_drafter_name, staff)) ||
-        (!hasExplicit && doesStaffNameMatch(job.assigned_drafter, staff));
-
-      if (isOwnedByStaff) {
-        const startMs = new Date(job.active_timer_start).getTime();
-        if (!Number.isNaN(startMs)) {
-          const dateStr = getLocalDateString(new Date(startMs));
-          if (isDateInRange(dateStr, startDate, endDate)) {
-            const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
-            sessions.push({
-              id: `live-job-${job.id}`,
-              source: 'cad_job',
-              itemKey: `job:${job.id}`,
-              itemTitle: `#${cleanJobNum}`,
-              itemSublabel: customerLabel,
-              jobId: job.id,
-              jobNumber: cleanJobNum,
-              customerName: customerLabel,
-              date: dateStr,
-              startTime: job.active_timer_start,
-              endTime: undefined,
-              durationSeconds: elapsedSec,
-              taskDescription: job.active_timer_task || `Active Drafting (${job.current_status})`,
-              isLive: true
-            });
-          }
+    // Include currently running active timer on this job strictly if owned by `staff` (supports concurrent timers)
+    const staffActiveTimer = getStaffActiveTimerOnJob(job, staff);
+    if (staffActiveTimer?.startTime) {
+      const startMs = new Date(staffActiveTimer.startTime).getTime();
+      if (!Number.isNaN(startMs)) {
+        const dateStr = getLocalDateString(new Date(startMs));
+        if (isDateInRange(dateStr, startDate, endDate)) {
+          const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+          sessions.push({
+            id: `live-job-${job.id}`,
+            source: 'cad_job',
+            itemKey: `job:${job.id}`,
+            itemTitle: `#${cleanJobNum}`,
+            itemSublabel: customerLabel,
+            jobId: job.id,
+            jobNumber: cleanJobNum,
+            customerName: customerLabel,
+            date: dateStr,
+            startTime: staffActiveTimer.startTime,
+            endTime: undefined,
+            durationSeconds: elapsedSec,
+            taskDescription: staffActiveTimer.task || `Active Drafting (${job.current_status})`,
+            isLive: true
+          });
         }
       }
     }

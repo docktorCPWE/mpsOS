@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Job, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, TaskAttachment, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
+import { Job, JobActiveTimer, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, TaskAttachment, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
 import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff, doesNotificationMatchStaff } from './utils/mentionUtils';
 import { initNotificationAudioUnlock, playNotificationSound } from './utils/notificationSound';
@@ -114,7 +114,16 @@ import {
   isStaffOnlineWithActivity,
   getStoredJobTimerIntents,
   saveStoredJobTimerIntents,
-  recordJobTimerIntent
+  recordJobTimerIntent,
+  getTimerKeyForStaff,
+  getJobActiveTimersMap,
+  getJobPausedTimersMap,
+  getStaffActiveTimerOnJob,
+  getStaffPausedTimerOnJob,
+  removeStaffFromTimerMap,
+  withUpdatedJobTimers,
+  doesSingleDrafterNameMatch,
+  doesTimerEntryMatchStaff
 } from './utils/timeUtils';
 
 const PHASES: JobPhase[] = [
@@ -206,19 +215,19 @@ export default function App() {
   const devEntriesRef = useRef<GregDevTimeEntry[]>(devEntries);
   const jobsRef = useRef<Job[]>(jobs);
   const pendingDevCardMutationRef = useRef<Record<string, { atMs: number; card: GregDevProjectCard }>>({});
-  const pendingJobTimerMutationRef = useRef<Record<string, {
+  const pendingJobTimerMutationRef = useRef<Record<string, Record<string, {
     atMs: number;
-    active_timer_start?: string;
-    active_timer_task?: string;
-    active_timer_drafter_id?: string;
-    active_timer_drafter_name?: string;
-    active_timer_delegated_task_id?: string;
-    paused_by_break?: boolean;
-    paused_timer_task?: string;
-    paused_timer_drafter_id?: string;
-    paused_timer_drafter_name?: string;
-    paused_elapsed_seconds?: number;
-  }>>({});
+    drafterKey: string;
+    drafterId: string;
+    drafterName: string;
+    state: 'running' | 'paused' | 'stopped';
+    startTime?: string;
+    task?: string;
+    delegatedTaskId?: string;
+    pausedAt?: string;
+    elapsedSeconds?: number;
+    stoppedAt?: string;
+  }>>>({});
   const pendingJobTaskMutationRef = useRef<Record<string, Record<string, { atMs: number; task: DelegatedWorkItem; retryAttempted?: boolean }>>>({});
   const pendingJobCommentMutationRef = useRef<Record<string, Record<string, { atMs: number; comment: JobComment; retryAttempted?: boolean }>>>(getStoredPendingJobComments());
   const pendingJobDeliverableMutationRef = useRef<Record<string, Record<string, { atMs: number; deliverable: DeliverableFile; retryAttempted?: boolean }>>>({});
@@ -515,90 +524,136 @@ export default function App() {
       const result = cloudJobs.map(job => {
         let protectedJob = job;
 
-        // 1. Protect in-flight job timer mutations (20s immediate window)
-        const pendingTimer = pendingJobTimerMutationRef.current[job.id];
-        if (pendingTimer) {
-          const cloudMatchesExpected =
-            (job.active_timer_start || '') === (pendingTimer.active_timer_start || '') &&
-            Boolean(job.paused_by_break) === Boolean(pendingTimer.paused_by_break);
+        // 1. Protect in-flight per-drafter job timer mutations (20s immediate window)
+        // Strictly updates ONLY the mutated drafter's slot so other drafters' concurrent timers are never touched.
+        const pendingByDrafter = pendingJobTimerMutationRef.current[job.id];
+        if (pendingByDrafter) {
+          const drafterKeys = Object.keys(pendingByDrafter);
+          if (drafterKeys.length > 0) {
+            let nextActiveMap = getJobActiveTimersMap(protectedJob);
+            let nextPausedMap = getJobPausedTimersMap(protectedJob);
+            let nextStops = { ...(protectedJob.timer_explicit_stops || {}) };
+            let didOverride = false;
 
-          if (cloudMatchesExpected || now - pendingTimer.atMs > 20000) {
-            delete pendingJobTimerMutationRef.current[job.id];
-          } else {
-            protectedJob = {
-              ...protectedJob,
-              active_timer_start: pendingTimer.active_timer_start,
-              active_timer_task: pendingTimer.active_timer_task,
-              active_timer_drafter_id: pendingTimer.active_timer_drafter_id,
-              active_timer_drafter_name: pendingTimer.active_timer_drafter_name,
-              active_timer_delegated_task_id: pendingTimer.active_timer_delegated_task_id,
-              paused_by_break: pendingTimer.paused_by_break,
-              paused_timer_task: pendingTimer.paused_timer_task,
-              paused_timer_drafter_id: pendingTimer.paused_timer_drafter_id,
-              paused_timer_drafter_name: pendingTimer.paused_timer_drafter_name,
-              paused_elapsed_seconds: pendingTimer.paused_elapsed_seconds
-            };
+            for (const dKey of drafterKeys) {
+              const entry = pendingByDrafter[dKey];
+              if (!entry) continue;
+              const cloudActiveEntry = nextActiveMap[dKey];
+              const cloudPausedEntry = nextPausedMap[dKey];
+
+              const cloudMatchesExpected =
+                (entry.state === 'running' && (cloudActiveEntry?.startTime || '') === (entry.startTime || '')) ||
+                (entry.state === 'paused' && !cloudActiveEntry && Boolean(cloudPausedEntry)) ||
+                (entry.state === 'stopped' && !cloudActiveEntry && !cloudPausedEntry);
+
+              if (cloudMatchesExpected || now - entry.atMs > 20000) {
+                delete pendingByDrafter[dKey];
+              } else {
+                didOverride = true;
+                nextActiveMap = removeStaffFromTimerMap(nextActiveMap, { id: entry.drafterId, name: entry.drafterName });
+                nextPausedMap = removeStaffFromTimerMap(nextPausedMap, { id: entry.drafterId, name: entry.drafterName });
+                if (entry.state === 'running' && entry.startTime) {
+                  nextActiveMap[dKey] = {
+                    drafterId: entry.drafterId,
+                    drafterName: entry.drafterName,
+                    startTime: entry.startTime,
+                    task: entry.task,
+                    delegatedTaskId: entry.delegatedTaskId
+                  };
+                } else if (entry.state === 'paused') {
+                  nextPausedMap[dKey] = {
+                    drafterId: entry.drafterId,
+                    drafterName: entry.drafterName,
+                    pausedAt: entry.pausedAt || new Date(entry.atMs).toISOString(),
+                    task: entry.task,
+                    delegatedTaskId: entry.delegatedTaskId,
+                    elapsedSeconds: entry.elapsedSeconds
+                  };
+                } else if (entry.stoppedAt) {
+                  nextStops[dKey] = entry.stoppedAt;
+                }
+              }
+            }
+
+            if (Object.keys(pendingByDrafter).length === 0) {
+              delete pendingJobTimerMutationRef.current[job.id];
+            }
+
+            if (didOverride) {
+              protectedJob = withUpdatedJobTimers(protectedJob, nextActiveMap, nextPausedMap, {
+                explicitStops: nextStops
+              });
+            }
           }
         }
 
-        // 1b. Authoritative persisted Job Timer Intent Ledger reconciliation (indefinite protection against stale snapshots)
+        // 1b. Authoritative persisted Job Timer Intent Ledger reconciliation (scoped strictly to current authenticated user)
         const intent = jobIntents[job.id];
-        const cloudStartMs = parseMs(protectedJob.active_timer_start);
-        const cloudHasRunningTimer = Boolean(protectedJob.active_timer_start && !isNaN(cloudStartMs));
+        const authStaffObj = authenticatedStaffRef.current;
+        const myKey = authStaffObj ? getTimerKeyForStaff(authStaffObj) : (myStaffId || '');
+        const myCloudActiveTimer = authStaffObj ? getStaffActiveTimerOnJob(protectedJob, authStaffObj) : undefined;
+        const myCloudPausedTimer = authStaffObj ? getStaffPausedTimerOnJob(protectedJob, authStaffObj) : undefined;
+        const myCloudStartMs = parseMs(myCloudActiveTimer?.startTime);
+        const myCloudHasRunningTimer = Boolean(myCloudActiveTimer?.startTime && !isNaN(myCloudStartMs));
 
         if (intent?.state === 'running') {
-          // Only reconcile/heal a local running intent if it belongs to the currently authenticated user (or before staff finishes hydrating)
           const belongsToCurrentAuthUser =
             !myStaffId ||
             !intent.active_timer_drafter_id ||
             intent.active_timer_drafter_id === myStaffId;
 
-          if (belongsToCurrentAuthUser) {
+          if (belongsToCurrentAuthUser && myKey) {
             const intentStartMs = parseMs(intent.active_timer_start);
-            if (cloudHasRunningTimer) {
-              if (!isNaN(cloudStartMs) && !isNaN(intentStartMs) && cloudStartMs > intentStartMs + 1500) {
+            if (myCloudHasRunningTimer) {
+              if (!isNaN(myCloudStartMs) && !isNaN(intentStartMs) && myCloudStartMs > intentStartMs + 1500) {
                 jobIntents[job.id] = {
                   state: 'running',
-                  active_timer_start: protectedJob.active_timer_start!,
-                  active_timer_task: protectedJob.active_timer_task,
-                  active_timer_drafter_id: protectedJob.active_timer_drafter_id,
-                  active_timer_drafter_name: protectedJob.active_timer_drafter_name,
-                  active_timer_delegated_task_id: protectedJob.active_timer_delegated_task_id,
+                  drafterKey: myKey,
+                  active_timer_start: myCloudActiveTimer!.startTime,
+                  active_timer_task: myCloudActiveTimer!.task,
+                  active_timer_drafter_id: myCloudActiveTimer!.drafterId || myStaffId,
+                  active_timer_drafter_name: myCloudActiveTimer!.drafterName || authStaffObj?.name,
+                  active_timer_delegated_task_id: myCloudActiveTimer!.delegatedTaskId,
                   updatedAtMs: now
                 };
                 jobIntentsChanged = true;
               }
             } else {
-              // Cloud says job timer is NOT running while local intent says running!
+              // Cloud says THIS user's timer is NOT running while local intent says running.
               // Accept stop ONLY if proof exists of a genuine explicit stop or finalized time_log for this session.
-              const explicitStopMs = parseMs(protectedJob.timer_explicit_stop_at);
+              const explicitStopIso =
+                protectedJob.timer_explicit_stops?.[myKey] ||
+                (Object.keys(getJobActiveTimersMap(protectedJob)).length === 0 ? protectedJob.timer_explicit_stop_at : undefined);
+              const explicitStopMs = parseMs(explicitStopIso);
               const hasNewerExplicitStop =
                 !isNaN(intentStartMs) && !isNaN(explicitStopMs) && explicitStopMs >= intentStartMs - 1500;
               const hasFinalizedTimeLog = (protectedJob.time_logs || []).some(tl => {
                 const tlStartMs = parseMs(tl.startTime);
-                return !isNaN(tlStartMs) && !isNaN(intentStartMs) && Math.abs(tlStartMs - intentStartMs) <= 2500;
+                const matchesUser = !authStaffObj || doesSingleDrafterNameMatch(tl.drafterName, authStaffObj);
+                return matchesUser && !isNaN(tlStartMs) && !isNaN(intentStartMs) && Math.abs(tlStartMs - intentStartMs) <= 2500;
               });
 
-              if (hasNewerExplicitStop || Boolean(protectedJob.paused_by_break) || hasFinalizedTimeLog) {
+              if (hasNewerExplicitStop || Boolean(myCloudPausedTimer) || hasFinalizedTimeLog) {
                 jobIntents[job.id] = {
                   state: 'stopped',
-                  stoppedAt: protectedJob.timer_explicit_stop_at || new Date(now).toISOString(),
-                  pausedByBreak: Boolean(protectedJob.paused_by_break),
+                  drafterKey: myKey,
+                  stoppedAt: explicitStopIso || new Date(now).toISOString(),
+                  pausedByBreak: Boolean(myCloudPausedTimer),
                   updatedAtMs: now
                 };
                 jobIntentsChanged = true;
               } else {
-                // Stale snapshot or non-timer overwrite cleared the timer — preserve & heal to Firestore!
-                protectedJob = {
-                  ...protectedJob,
-                  active_timer_start: intent.active_timer_start,
-                  active_timer_task: intent.active_timer_task || protectedJob.active_timer_task,
-                  active_timer_drafter_id: intent.active_timer_drafter_id || protectedJob.active_timer_drafter_id,
-                  active_timer_drafter_name: intent.active_timer_drafter_name || protectedJob.active_timer_drafter_name,
-                  active_timer_delegated_task_id: intent.active_timer_delegated_task_id,
-                  paused_by_break: false,
-                  timer_explicit_stop_at: undefined
+                // Stale snapshot or non-timer overwrite cleared THIS user's timer — preserve & heal ONLY this user's slot!
+                const healedActiveMap = getJobActiveTimersMap(protectedJob);
+                const healedPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(protectedJob), authStaffObj || myKey);
+                healedActiveMap[myKey] = {
+                  drafterId: intent.active_timer_drafter_id || myStaffId || myKey,
+                  drafterName: intent.active_timer_drafter_name || authStaffObj?.name || '',
+                  startTime: intent.active_timer_start,
+                  task: intent.active_timer_task,
+                  delegatedTaskId: intent.active_timer_delegated_task_id
                 };
+                protectedJob = withUpdatedJobTimers(protectedJob, healedActiveMap, healedPausedMap);
 
                 if (now - (lastJobTimerHealAtRef.current[job.id] || 0) > 5000) {
                   lastJobTimerHealAtRef.current[job.id] = now;
@@ -609,52 +664,49 @@ export default function App() {
               }
             }
           }
-        } else if (intent?.state === 'stopped') {
+        } else if (intent?.state === 'stopped' && myKey) {
           const intentStopMs = parseMs(intent.stoppedAt);
-          if (cloudHasRunningTimer) {
-            if (!isNaN(cloudStartMs) && !isNaN(intentStopMs) && cloudStartMs > intentStopMs + 1500) {
-              // Strictly newer timer started after our stop — adopt it if ours
-              if (!myStaffId || !protectedJob.active_timer_drafter_id || protectedJob.active_timer_drafter_id === myStaffId) {
-                jobIntents[job.id] = {
-                  state: 'running',
-                  active_timer_start: protectedJob.active_timer_start!,
-                  active_timer_task: protectedJob.active_timer_task,
-                  active_timer_drafter_id: protectedJob.active_timer_drafter_id,
-                  active_timer_drafter_name: protectedJob.active_timer_drafter_name,
-                  active_timer_delegated_task_id: protectedJob.active_timer_delegated_task_id,
-                  updatedAtMs: now
-                };
-                jobIntentsChanged = true;
-              }
-            } else if (!myStaffId || !protectedJob.active_timer_drafter_id || protectedJob.active_timer_drafter_id === myStaffId) {
-              // Stale pre-stop cloud echo: keep stopped and heal cloud
-              protectedJob = {
-                ...protectedJob,
-                active_timer_start: undefined,
-                active_timer_task: undefined,
-                active_timer_drafter_id: undefined,
-                active_timer_drafter_name: undefined,
-                active_timer_delegated_task_id: undefined,
-                paused_by_break: Boolean(intent.pausedByBreak),
-                timer_explicit_stop_at: intent.stoppedAt
+          if (myCloudHasRunningTimer) {
+            if (!isNaN(myCloudStartMs) && !isNaN(intentStopMs) && myCloudStartMs > intentStopMs + 1500) {
+              // Strictly newer timer started by this user after our stop — adopt it
+              jobIntents[job.id] = {
+                state: 'running',
+                drafterKey: myKey,
+                active_timer_start: myCloudActiveTimer!.startTime,
+                active_timer_task: myCloudActiveTimer!.task,
+                active_timer_drafter_id: myCloudActiveTimer!.drafterId || myStaffId,
+                active_timer_drafter_name: myCloudActiveTimer!.drafterName || authStaffObj?.name,
+                active_timer_delegated_task_id: myCloudActiveTimer!.delegatedTaskId,
+                updatedAtMs: now
               };
+              jobIntentsChanged = true;
+            } else {
+              // Stale pre-stop cloud echo for THIS user ONLY: keep stopped and heal cloud without touching other drafters
+              const healedActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(protectedJob), authStaffObj || myKey);
+              const healedPausedMap = getJobPausedTimersMap(protectedJob);
+              const healedStops = { ...(protectedJob.timer_explicit_stops || {}), [myKey]: intent.stoppedAt };
+              protectedJob = withUpdatedJobTimers(protectedJob, healedActiveMap, healedPausedMap, {
+                explicitStops: healedStops,
+                explicitStopAt: Object.keys(healedActiveMap).length === 0 ? intent.stoppedAt : undefined
+              });
               if (now - (lastJobTimerHealAtRef.current[job.id] || 0) > 5000) {
                 lastJobTimerHealAtRef.current[job.id] = now;
-                saveJobToFirestore(protectedJob, { allowTimerClear: true }).catch(err =>
+                saveJobToFirestore(protectedJob, { timerClearedForKeys: [myKey] }).catch(err =>
                   console.warn('[Firestore] Job timer stop-heal notice:', job.job_number, err)
                 );
               }
             }
           }
-        } else if (cloudHasRunningTimer && myStaffId && protectedJob.active_timer_drafter_id === myStaffId) {
-          // Record running timer started on another device so this device protects it going forward
+        } else if (myCloudHasRunningTimer && myKey) {
+          // Record running timer started by THIS user on another device so this device protects it going forward
           jobIntents[job.id] = {
             state: 'running',
-            active_timer_start: protectedJob.active_timer_start!,
-            active_timer_task: protectedJob.active_timer_task,
-            active_timer_drafter_id: protectedJob.active_timer_drafter_id,
-            active_timer_drafter_name: protectedJob.active_timer_drafter_name,
-            active_timer_delegated_task_id: protectedJob.active_timer_delegated_task_id,
+            drafterKey: myKey,
+            active_timer_start: myCloudActiveTimer!.startTime,
+            active_timer_task: myCloudActiveTimer!.task,
+            active_timer_drafter_id: myCloudActiveTimer!.drafterId || myStaffId,
+            active_timer_drafter_name: myCloudActiveTimer!.drafterName || authStaffObj?.name,
+            active_timer_delegated_task_id: myCloudActiveTimer!.delegatedTaskId,
             updatedAtMs: now
           };
           jobIntentsChanged = true;
@@ -1545,7 +1597,12 @@ export default function App() {
   const updateJobsState = (
     newJobsOrUpdater: Job[] | ((prev: Job[]) => Job[]),
     specificJobId?: string | string[],
-    options?: { allowTimerClear?: boolean }
+    options?: {
+      allowTimerClear?: boolean;
+      timerClearedForKeys?: string[];
+      timerPausedForKeys?: string[];
+      timerResumedForKeys?: string[];
+    }
   ): Promise<boolean> => {
     const prevJobs = jobsRef.current;
     const nextJobs = typeof newJobsOrUpdater === 'function'
@@ -1679,46 +1736,95 @@ export default function App() {
         }
       }
 
-      // Never allow a stale non-timer modal edit to accidentally wipe an actively running job timer
-      const triedToDropTimer = Boolean(prevJob.active_timer_start && !safeJob.active_timer_start);
+      // Never allow a stale non-timer modal edit to accidentally wipe any drafter's actively running timer
+      const prevActiveMap = getJobActiveTimersMap(prevJob);
+      const nextActiveMap = getJobActiveTimersMap(safeJob);
+      const prevPausedMap = getJobPausedTimersMap(prevJob);
+      const nextPausedMap = getJobPausedTimersMap(safeJob);
       const isLegitTimerStop = Boolean(
         safeJob.timer_explicit_stop_at ||
-        safeJob.paused_by_break ||
         (safeJob.time_logs?.length || 0) > (prevJob.time_logs?.length || 0)
       );
 
-      if (triedToDropTimer && !isLegitTimerStop) {
-        safeJob = {
-          ...safeJob,
-          active_timer_start: prevJob.active_timer_start,
-          active_timer_task: prevJob.active_timer_task,
-          active_timer_drafter_id: prevJob.active_timer_drafter_id,
-          active_timer_drafter_name: prevJob.active_timer_drafter_name,
-          active_timer_delegated_task_id: prevJob.active_timer_delegated_task_id
-        };
-      } else if (triedToDropTimer && isLegitTimerStop) {
+      const clearedKeys: string[] = [];
+      let restoredAny = false;
+      for (const [k, prevTimer] of Object.entries(prevActiveMap)) {
+        if (!nextActiveMap[k]) {
+          const hasExplicitStopForKey = Boolean(safeJob.timer_explicit_stops?.[k]);
+          if (!isLegitTimerStop && !hasExplicitStopForKey && !nextPausedMap[k]) {
+            nextActiveMap[k] = prevTimer;
+            restoredAny = true;
+          } else {
+            clearedKeys.push(k);
+          }
+        }
+      }
+
+      if (restoredAny) {
+        safeJob = withUpdatedJobTimers(safeJob, nextActiveMap, nextPausedMap);
+      }
+
+      if (clearedKeys.length > 0) {
         allowTimerClear = true;
       }
 
-      // Guard any genuine timer state changes against stale snapshots
-      if (
-        (prevJob.active_timer_start || '') !== (safeJob.active_timer_start || '') ||
-        Boolean(prevJob.paused_by_break) !== Boolean(safeJob.paused_by_break)
-      ) {
-        pendingJobTimerMutationRef.current[safeJob.id] = {
-          atMs: Date.now(),
-          active_timer_start: safeJob.active_timer_start,
-          active_timer_task: safeJob.active_timer_task,
-          active_timer_drafter_id: safeJob.active_timer_drafter_id,
-          active_timer_drafter_name: safeJob.active_timer_drafter_name,
-          active_timer_delegated_task_id: safeJob.active_timer_delegated_task_id,
-          paused_by_break: safeJob.paused_by_break,
-          paused_timer_task: safeJob.paused_timer_task,
-          paused_timer_drafter_id: safeJob.paused_timer_drafter_id,
-          paused_timer_drafter_name: safeJob.paused_timer_drafter_name,
-          paused_elapsed_seconds: safeJob.paused_elapsed_seconds
-        };
+      // Guard any genuine per-drafter timer state changes against stale snapshots
+      const allKeys = new Set([...Object.keys(prevActiveMap), ...Object.keys(nextActiveMap), ...Object.keys(prevPausedMap), ...Object.keys(nextPausedMap)]);
+      for (const k of allKeys) {
+        const pAct = prevActiveMap[k];
+        const nAct = nextActiveMap[k];
+        const pPau = prevPausedMap[k];
+        const nPau = nextPausedMap[k];
+        if ((pAct?.startTime || '') !== (nAct?.startTime || '') || Boolean(pPau) !== Boolean(nPau)) {
+          if (!pendingJobTimerMutationRef.current[safeJob.id]) {
+            pendingJobTimerMutationRef.current[safeJob.id] = {};
+          }
+          if (nAct) {
+            pendingJobTimerMutationRef.current[safeJob.id][k] = {
+              atMs: Date.now(),
+              drafterKey: k,
+              drafterId: nAct.drafterId || k,
+              drafterName: nAct.drafterName || currentStaff.name,
+              state: 'running',
+              startTime: nAct.startTime,
+              task: nAct.task,
+              delegatedTaskId: nAct.delegatedTaskId
+            };
+          } else if (nPau) {
+            pendingJobTimerMutationRef.current[safeJob.id][k] = {
+              atMs: Date.now(),
+              drafterKey: k,
+              drafterId: nPau.drafterId || k,
+              drafterName: nPau.drafterName || currentStaff.name,
+              state: 'paused',
+              pausedAt: nPau.pausedAt,
+              task: nPau.task,
+              delegatedTaskId: nPau.delegatedTaskId,
+              elapsedSeconds: nPau.elapsedSeconds
+            };
+          } else {
+            pendingJobTimerMutationRef.current[safeJob.id][k] = {
+              atMs: Date.now(),
+              drafterKey: k,
+              drafterId: pAct?.drafterId || pPau?.drafterId || k,
+              drafterName: pAct?.drafterName || pPau?.drafterName || currentStaff.name,
+              state: 'stopped',
+              stoppedAt: safeJob.timer_explicit_stops?.[k] || safeJob.timer_explicit_stop_at || new Date().toISOString()
+            };
+          }
+        }
       }
+
+      updateJobsState(
+        prevJobs => prevJobs.map(j => (j.id === safeJob.id ? safeJob : j)),
+        safeJob.id,
+        clearedKeys.length > 0
+          ? { timerClearedForKeys: clearedKeys }
+          : allowTimerClear
+          ? { allowTimerClear: true }
+          : undefined
+      );
+      return;
     }
 
     updateJobsState(
@@ -2230,7 +2336,7 @@ export default function App() {
     notificationPrefs.tabTitleBadgeEnabled,
   ]);
 
-  // Timer Start Handler (prompts for required note if not provided)
+  // Timer Start Handler (prompts for required note if not provided; supports multiple drafters working concurrently on the same job)
   const handleStartTimer = (jobId: string, taskNote?: string, delegatedTaskId?: string) => {
     const trimmed = taskNote ? taskNote.trim() : '';
 
@@ -2244,91 +2350,96 @@ export default function App() {
     }
 
     const startTimestamp = new Date().toISOString();
+    const myKey = getTimerKeyForStaff(currentStaff);
 
-    updateJobsState(prevJobs =>
-      prevJobs.map(j => {
-        if (isTargetJob(j, jobId)) {
-          // If a delegated task was selected, ONLY that specific task is started; never alter completed tasks!
-          let matchedTaskId = delegatedTaskId;
-          const updatedTasks = (j.delegated_tasks || []).map(t => {
-            const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
-            // A completed task or task waiting review can NEVER be reverted to In Progress by starting a timer (unless sent back for revisions)!
-            if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
+    updateJobsState(
+      prevJobs =>
+        prevJobs.map(j => {
+          if (isTargetJob(j, jobId)) {
+            // If a delegated task was selected, ONLY that specific task is started; never alter completed tasks!
+            let matchedTaskId = delegatedTaskId;
+            const updatedTasks = (j.delegated_tasks || []).map(t => {
+              const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+              if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
+                return t;
+              }
+
+              const isMatch = delegatedTaskId
+                ? String(t.id).trim() === String(delegatedTaskId).trim()
+                : Boolean(trimmed && t.componentTitle && trimmed.trim().toLowerCase() === t.componentTitle.trim().toLowerCase());
+
+              if (isMatch) {
+                matchedTaskId = t.id;
+                return {
+                  ...t,
+                  status: isRevisionTask ? ('Revision Requested' as const) : ('In Progress' as const),
+                  activeTimerStart: startTimestamp,
+                  activeTimerDrafterName: currentStaff.name
+                };
+              }
               return t;
+            });
+
+            // Preserve ALL other drafters' concurrent active & paused timers; update ONLY currentStaff's slot!
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            nextActiveMap[myKey] = {
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              startTime: startTimestamp,
+              task: trimmed,
+              delegatedTaskId: matchedTaskId
+            };
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
             }
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
+              atMs: Date.now(),
+              drafterKey: myKey,
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              state: 'running',
+              startTime: startTimestamp,
+              task: trimmed,
+              delegatedTaskId: matchedTaskId
+            };
 
-            // If a specific delegatedTaskId is given, match ONLY that exact task ID!
-            // If no delegatedTaskId is given, only match if the note strictly matches an active pending task
-            const isMatch = delegatedTaskId 
-              ? String(t.id).trim() === String(delegatedTaskId).trim()
-              : Boolean(trimmed && t.componentTitle && trimmed.trim().toLowerCase() === t.componentTitle.trim().toLowerCase());
+            recordJobTimerIntent(j.id, {
+              state: 'running',
+              drafterKey: myKey,
+              active_timer_start: startTimestamp,
+              active_timer_task: trimmed,
+              active_timer_drafter_id: currentStaff.id,
+              active_timer_drafter_name: currentStaff.name,
+              active_timer_delegated_task_id: matchedTaskId,
+              updatedAtMs: Date.now()
+            });
 
-            if (isMatch) {
-              matchedTaskId = t.id;
-              return { 
-                ...t, 
-                status: isRevisionTask ? ('Revision Requested' as const) : ('In Progress' as const),
-                activeTimerStart: startTimestamp,
-                activeTimerDrafterName: currentStaff.name
-              };
-            }
-            return t;
-          });
+            const withTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              clearGlobalExplicitStop: true
+            });
 
-          pendingJobTimerMutationRef.current[j.id] = {
-            atMs: Date.now(),
-            active_timer_start: startTimestamp,
-            active_timer_task: trimmed,
-            active_timer_drafter_id: currentStaff.id,
-            active_timer_drafter_name: currentStaff.name,
-            active_timer_delegated_task_id: matchedTaskId,
-            paused_by_break: false,
-            paused_timer_task: undefined,
-            paused_timer_drafter_id: undefined,
-            paused_timer_drafter_name: undefined,
-            paused_elapsed_seconds: undefined
-          };
-
-          recordJobTimerIntent(j.id, {
-            state: 'running',
-            active_timer_start: startTimestamp,
-            active_timer_task: trimmed,
-            active_timer_drafter_id: currentStaff.id,
-            active_timer_drafter_name: currentStaff.name,
-            active_timer_delegated_task_id: matchedTaskId,
-            updatedAtMs: Date.now()
-          });
-
-          return {
-            ...j,
-            hourly_rate: j.hourly_rate || 85,
-            active_timer_start: startTimestamp,
-            active_timer_task: trimmed,
-            active_timer_drafter_id: currentStaff.id,
-            active_timer_drafter_name: currentStaff.name,
-            active_timer_delegated_task_id: matchedTaskId,
-            timer_explicit_stop_at: undefined,
-            paused_by_break: false,
-            paused_timer_task: undefined,
-            paused_timer_drafter_id: undefined,
-            paused_timer_drafter_name: undefined,
-            paused_elapsed_seconds: undefined,
-            delegated_tasks: updatedTasks,
-            audit_logs: [
-              {
-                id: `a-${Date.now()}`,
-                action: 'Timer Started',
-                performedBy: currentStaff.name || j.assigned_drafter.split(',')[0],
-                timestamp: startTimestamp,
-                details: `Started drafting timer for: ${trimmed} (@ $${j.hourly_rate || 85}/hr)`
-              },
-              ...j.audit_logs
-            ]
-          };
-        }
-        return j;
-      }),
-      jobId
+            return {
+              ...withTimers,
+              hourly_rate: j.hourly_rate || 85,
+              delegated_tasks: updatedTasks,
+              audit_logs: [
+                {
+                  id: `a-${Date.now()}`,
+                  action: 'Timer Started',
+                  performedBy: currentStaff.name || j.assigned_drafter.split(',')[0],
+                  timestamp: startTimestamp,
+                  details: `Started drafting timer for: ${trimmed} (@ $${j.hourly_rate || 85}/hr)`
+                },
+                ...j.audit_logs
+              ]
+            };
+          }
+          return j;
+        }),
+      jobId,
+      { timerResumedForKeys: [myKey] }
     );
 
     if (authenticatedStaff?.id) {
@@ -2338,164 +2449,182 @@ export default function App() {
     setTimerPromptJob(null);
   };
 
-  // Confirm and execute stopping of the timer with a required work completed note
+  // Confirm and execute stopping of ONLY currentStaff's timer with a required work completed note
   const handleConfirmStopTimer = (jobId: string, completedWorkNote: string, delegatedTaskId?: string) => {
     const trimmed = completedWorkNote.trim();
     if (!trimmed) return;
 
-    updateJobsState(prevJobs =>
-      prevJobs.map(j => {
-        if (isTargetJob(j, jobId)) {
-          const hasRunningTimer = Boolean(j.active_timer_start || j.paused_by_break);
-          const startMs = j.active_timer_start ? new Date(j.active_timer_start).getTime() : Date.now();
-          const endMs = Date.now();
-          const durationSeconds = j.active_timer_start 
-            ? Math.max(1, Math.floor((endMs - startMs) / 1000))
-            : (j.paused_elapsed_seconds || 0);
+    const myKey = getTimerKeyForStaff(currentStaff);
 
-          const drafterDisplayName = j.active_timer_drafter_name || currentStaff.name || j.assigned_drafter.split(',')[0];
-          const durationFormatted = formatSecondsToReadable(durationSeconds);
-
-          const effectiveTaskId = delegatedTaskId || j.active_timer_delegated_task_id;
-          let matchedTaskTitle: string | undefined;
-
-          // Add workedSeconds to the matched delegated task ONLY
-          const updatedTasks = (j.delegated_tasks || []).map(t => {
-            const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
-            // Completed tasks must NEVER have their status reverted or changed (unless sent back for revisions)
-            if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
-              return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
+    updateJobsState(
+      prevJobs =>
+        prevJobs.map(j => {
+          if (isTargetJob(j, jobId)) {
+            const myActiveTimer = getStaffActiveTimerOnJob(j, currentStaff);
+            const myPausedTimer = getStaffPausedTimerOnJob(j, currentStaff);
+            const hasMyTimer = Boolean(myActiveTimer || myPausedTimer);
+            if (!hasMyTimer) {
+              // Never stop another drafter's running timer if currentStaff doesn't have a timer on this job
+              return j;
             }
 
-            const isMatch = effectiveTaskId 
-              ? String(t.id).trim() === String(effectiveTaskId).trim()
-              : Boolean(t.activeTimerStart || (trimmed && t.componentTitle && trimmed.trim().toLowerCase() === t.componentTitle.trim().toLowerCase()));
+            const startMs = myActiveTimer?.startTime ? new Date(myActiveTimer.startTime).getTime() : Date.now();
+            const endMs = Date.now();
+            const durationSeconds = myActiveTimer?.startTime
+              ? Math.max(1, Math.floor((endMs - startMs) / 1000))
+              : (myPausedTimer?.elapsedSeconds || 0);
 
-            if (isMatch) {
-              matchedTaskTitle = t.componentTitle;
-              const curWorked = t.workedSeconds || 0;
-              return {
-                ...t,
-                status: isRevisionTask ? ('Revision Requested' as const) : (t.status === 'In Progress' ? 'Pending' as const : t.status),
-                activeTimerStart: undefined,
-                activeTimerDrafterName: undefined,
-                workedSeconds: curWorked + durationSeconds
-              };
+            const drafterDisplayName = currentStaff.name || myActiveTimer?.drafterName || myPausedTimer?.drafterName || j.assigned_drafter.split(',')[0];
+            const durationFormatted = formatSecondsToReadable(durationSeconds);
+
+            const effectiveTaskId = delegatedTaskId || myActiveTimer?.delegatedTaskId || myPausedTimer?.delegatedTaskId;
+            let matchedTaskTitle: string | undefined;
+
+            // Update ONLY delegated tasks that currentStaff was actively timing
+            const updatedTasks = (j.delegated_tasks || []).map(t => {
+              const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
+              const isMyTaskTimer = Boolean(
+                t.activeTimerStart &&
+                (!t.activeTimerDrafterName || doesSingleDrafterNameMatch(t.activeTimerDrafterName, currentStaff))
+              );
+              if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
+                return isMyTaskTimer ? { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined } : t;
+              }
+
+              const isMatch = effectiveTaskId
+                ? String(t.id).trim() === String(effectiveTaskId).trim()
+                : Boolean(isMyTaskTimer || (trimmed && t.componentTitle && trimmed.trim().toLowerCase() === t.componentTitle.trim().toLowerCase()));
+
+              if (isMatch) {
+                matchedTaskTitle = t.componentTitle;
+                const curWorked = t.workedSeconds || 0;
+                return {
+                  ...t,
+                  status: isRevisionTask ? ('Revision Requested' as const) : (t.status === 'In Progress' ? 'Pending' as const : t.status),
+                  activeTimerStart: isMyTaskTimer || effectiveTaskId ? undefined : t.activeTimerStart,
+                  activeTimerDrafterName: isMyTaskTimer || effectiveTaskId ? undefined : t.activeTimerDrafterName,
+                  workedSeconds: curWorked + durationSeconds
+                };
+              }
+              if (isMyTaskTimer) {
+                return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
+              }
+              return t;
+            });
+
+            // Only add a new time log if there was an active/paused timer session with duration > 0
+            const effectiveRate = j.hourly_rate || 85;
+            const newLog: TimeLog | null = durationSeconds > 0 ? {
+              id: `tl-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+              drafterName: drafterDisplayName,
+              startTime: myActiveTimer?.startTime || new Date().toISOString(),
+              endTime: new Date(endMs).toISOString(),
+              durationSeconds,
+              taskDescription: trimmed,
+              hourlyRate: effectiveRate,
+              billableAmount: Math.round(((durationSeconds / 3600) * effectiveRate) * 100) / 100,
+              delegatedTaskId: effectiveTaskId,
+              delegatedTaskTitle: matchedTaskTitle
+            } : null;
+
+            // Post work completed note as an item in the Messages & Notes area inside the project card
+            const timerComment: JobComment = {
+              id: `c-timer-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+              author: drafterDisplayName,
+              authorId: currentStaff.id,
+              role: 'drafter',
+              text: `⏱️ Drafting Session Completed (${durationFormatted}):\n"${trimmed}"`,
+              timestamp: new Date().toISOString()
+            };
+
+            const updatedLogs = newLog ? [...(j.time_logs || []), newLog] : (j.time_logs || []);
+            const totalSec = updatedLogs.reduce((s, l) => s + (l.durationSeconds || 0), 0);
+            const totalMins = Math.round(totalSec / 60);
+            const totalHours = Number((totalSec / 3600).toFixed(2));
+
+            const stopIso = new Date(endMs).toISOString();
+
+            // Remove ONLY currentStaff's timer entry; leave all other drafters' timers running untouched!
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+            const nextStops = { ...(j.timer_explicit_stops || {}), [myKey]: stopIso };
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
             }
-            if (t.activeTimerStart) {
-              return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
-            }
-            return t;
-          });
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
+              atMs: Date.now(),
+              drafterKey: myKey,
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              state: 'stopped',
+              stoppedAt: stopIso
+            };
 
-          // Only add a new time log if there was an active timer session
-          const effectiveRate = j.hourly_rate || 85;
-          const newLog: TimeLog | null = hasRunningTimer && durationSeconds > 0 ? {
-            id: `tl-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-            drafterName: drafterDisplayName,
-            startTime: j.active_timer_start || new Date().toISOString(),
-            endTime: new Date(endMs).toISOString(),
-            durationSeconds,
-            taskDescription: trimmed,
-            hourlyRate: effectiveRate,
-            billableAmount: Math.round(((durationSeconds / 3600) * effectiveRate) * 100) / 100,
-            delegatedTaskId: effectiveTaskId,
-            delegatedTaskTitle: matchedTaskTitle
-          } : null;
+            recordJobTimerIntent(j.id, {
+              state: 'stopped',
+              drafterKey: myKey,
+              stoppedAt: stopIso,
+              updatedAtMs: endMs
+            });
 
-          // Post work completed note as an item in the Messages & Notes area inside the project card
-          const timerComment: JobComment = {
-            id: `c-timer-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-            author: drafterDisplayName,
-            authorId: currentStaff.id,
-            role: 'drafter',
-            text: `⏱️ Drafting Session Completed (${durationFormatted}):\n"${trimmed}"`,
-            timestamp: new Date().toISOString()
-          };
+            const withTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: Object.keys(nextActiveMap).length === 0 ? stopIso : undefined
+            });
 
-          const updatedLogs = newLog ? [...(j.time_logs || []), newLog] : (j.time_logs || []);
-          const totalSec = updatedLogs.reduce((s, l) => s + (l.durationSeconds || 0), 0);
-          const totalMins = Math.round(totalSec / 60);
-          const totalHours = Number((totalSec / 3600).toFixed(2));
-
-          const stopIso = new Date(endMs).toISOString();
-
-          pendingJobTimerMutationRef.current[j.id] = {
-            atMs: Date.now(),
-            active_timer_start: undefined,
-            active_timer_task: undefined,
-            active_timer_drafter_id: undefined,
-            active_timer_drafter_name: undefined,
-            active_timer_delegated_task_id: undefined,
-            paused_by_break: false,
-            paused_timer_task: undefined,
-            paused_timer_drafter_id: undefined,
-            paused_timer_drafter_name: undefined,
-            paused_elapsed_seconds: undefined
-          };
-
-          recordJobTimerIntent(j.id, {
-            state: 'stopped',
-            stoppedAt: stopIso,
-            updatedAtMs: endMs
-          });
-
-          return {
-            ...j,
-            hourly_rate: effectiveRate,
-            active_timer_start: undefined,
-            active_timer_task: undefined,
-            active_timer_drafter_id: undefined,
-            active_timer_drafter_name: undefined,
-            active_timer_delegated_task_id: undefined,
-            timer_explicit_stop_at: stopIso,
-            paused_by_break: false,
-            paused_timer_task: undefined,
-            paused_timer_drafter_id: undefined,
-            paused_timer_drafter_name: undefined,
-            paused_elapsed_seconds: undefined,
-            delegated_tasks: updatedTasks,
-            time_logs: updatedLogs,
-            total_time_entries: updatedLogs.length,
-            total_duration_minutes: totalMins,
-            total_duration_hours: totalHours,
-            comments: [...(j.comments || []), timerComment],
-            audit_logs: [
-              {
-                id: `a-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-                action: 'Timer Stopped & Work Logged',
-                performedBy: drafterDisplayName,
-                timestamp: stopIso,
-                details: durationSeconds > 0 
-                  ? `Logged ${durationFormatted} for: "${trimmed}" (posted to Messages & Notes)`
-                  : `Session stopped for: "${trimmed}"`
-              },
-              ...j.audit_logs
-            ]
-          };
-        }
-        return j;
-      }),
+            return {
+              ...withTimers,
+              hourly_rate: effectiveRate,
+              delegated_tasks: updatedTasks,
+              time_logs: updatedLogs,
+              total_time_entries: updatedLogs.length,
+              total_duration_minutes: totalMins,
+              total_duration_hours: totalHours,
+              comments: [...(j.comments || []), timerComment],
+              audit_logs: [
+                {
+                  id: `a-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+                  action: 'Timer Stopped & Work Logged',
+                  performedBy: drafterDisplayName,
+                  timestamp: stopIso,
+                  details: durationSeconds > 0
+                    ? `Logged ${durationFormatted} for: "${trimmed}" (posted to Messages & Notes)`
+                    : `Session stopped for: "${trimmed}"`
+                },
+                ...j.audit_logs
+              ]
+            };
+          }
+          return j;
+        }),
       jobId,
-      { allowTimerClear: true }
+      { timerClearedForKeys: [myKey] }
     );
 
     setStopTimerPromptJob(null);
   };
 
-  // Timer Stop Handler - prompts for mandatory note if missing
+  // Timer Stop Handler - prompts for mandatory note if missing (strictly for currentStaff's own timer)
   const handleStopTimer = (jobId: string, taskNote?: string, delegatedTaskId?: string) => {
+    const target = jobs.find(j => isTargetJob(j, jobId));
+    if (!target) return;
+
+    const myActiveTimer = getStaffActiveTimerOnJob(target, currentStaff);
+    const myPausedTimer = getStaffPausedTimerOnJob(target, currentStaff);
+    if (!myActiveTimer && !myPausedTimer) {
+      // Current user does not have a running or paused timer on this job — never interfere with another drafter's timer
+      return;
+    }
+
     const trimmed = taskNote ? taskNote.trim() : '';
 
     // If no note provided, prompt user with StopTimerModal to require work note
     if (!trimmed) {
-      const target = jobs.find(j => isTargetJob(j, jobId));
-      if (target) {
-        setStopTimerPromptJob({
-          job: target,
-          initialNote: target.active_timer_task || ''
-        });
-      }
+      setStopTimerPromptJob({
+        job: target,
+        initialNote: myActiveTimer?.task || myPausedTimer?.task || ''
+      });
       return;
     }
 
@@ -2585,23 +2714,12 @@ export default function App() {
     if (isStaffExemptFromClock(currentStaff)) return;
 
     const normalizedBreakNote = (breakNote || '').trim().slice(0, 500);
-    const curStaffLower = (currentStaff.name || '').toLowerCase().trim();
+    const myKey = getTimerKeyForStaff(currentStaff);
     const pausedJobNumbers: string[] = [];
     const pausedJobIds: string[] = [];
 
-    // Helper to determine if an active timer belongs to the current staff member
-    const isJobTimerForCurrentStaff = (j: Job) => {
-      if (!j.active_timer_start) return false;
-      if (j.active_timer_drafter_id) return j.active_timer_drafter_id === currentStaff.id;
-      if (j.active_timer_drafter_name) return j.active_timer_drafter_name.toLowerCase().trim() === curStaffLower;
-      const assigned = (j.assigned_drafter || '').toLowerCase().trim();
-      const assignedFirst = assigned.split(',')[0].trim();
-      if ((curStaffLower.length > 0 && assigned.includes(curStaffLower)) || (assignedFirst.length > 0 && curStaffLower.includes(assignedFirst))) return true;
-      return false;
-    };
-
-    // Identify jobs to pause up front so we only touch & sync those specific jobs
-    const targetJobsToPause = jobs.filter(isJobTimerForCurrentStaff);
+    // Identify ONLY jobs where currentStaff has an active running timer
+    const targetJobsToPause = jobs.filter(j => Boolean(getStaffActiveTimerOnJob(j, currentStaff)));
     targetJobsToPause.forEach(j => {
       pausedJobNumbers.push(j.job_number);
       pausedJobIds.push(j.id);
@@ -2609,24 +2727,28 @@ export default function App() {
 
     if (pausedJobIds.length > 0) {
       const endMs = Date.now();
+      const breakIso = new Date(endMs).toISOString();
       updateJobsState(
         prevJobs =>
           prevJobs.map(j => {
-            if (!pausedJobIds.includes(j.id) || !j.active_timer_start) return j;
-            const startMs = new Date(j.active_timer_start).getTime();
+            if (!pausedJobIds.includes(j.id)) return j;
+            const myTimer = getStaffActiveTimerOnJob(j, currentStaff);
+            if (!myTimer?.startTime) return j;
+            const startMs = new Date(myTimer.startTime).getTime();
             const durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
-            const taskNote = j.active_timer_task || `Drafting ${j.current_status}`;
+            const taskNote = myTimer.task || `Drafting ${j.current_status}`;
 
             const effectiveBreakRate = j.hourly_rate || 85;
             const partialLog: TimeLog = {
               id: `tl-break-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
               drafterName: currentStaff.name,
-              startTime: j.active_timer_start,
-              endTime: new Date(endMs).toISOString(),
+              startTime: myTimer.startTime,
+              endTime: breakIso,
               durationSeconds,
               taskDescription: `${taskNote} (Pre-Break Segment)`,
               hourlyRate: effectiveBreakRate,
-              billableAmount: Math.round(((durationSeconds / 3600) * effectiveBreakRate) * 100) / 100
+              billableAmount: Math.round(((durationSeconds / 3600) * effectiveBreakRate) * 100) / 100,
+              delegatedTaskId: myTimer.delegatedTaskId
             };
 
             const updatedLogs = [...(j.time_logs || []), partialLog];
@@ -2634,22 +2756,34 @@ export default function App() {
             const totalMins = Math.round(totalSec / 60);
             const totalHours = Number((totalSec / 3600).toFixed(2));
 
-            const breakIso = new Date(endMs).toISOString();
-            pendingJobTimerMutationRef.current[j.id] = {
+            // Move ONLY currentStaff's slot from active_timers to paused_timers; leave all other drafters running!
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+            nextPausedMap[myKey] = {
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              pausedAt: breakIso,
+              task: taskNote,
+              delegatedTaskId: myTimer.delegatedTaskId
+            };
+            const nextStops = { ...(j.timer_explicit_stops || {}), [myKey]: breakIso };
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
               atMs: Date.now(),
-              active_timer_start: undefined,
-              active_timer_task: undefined,
-              active_timer_drafter_id: undefined,
-              active_timer_drafter_name: undefined,
-              active_timer_delegated_task_id: undefined,
-              paused_by_break: true,
-              paused_timer_task: taskNote,
-              paused_timer_drafter_id: currentStaff.id,
-              paused_timer_drafter_name: currentStaff.name,
-              paused_elapsed_seconds: undefined
+              drafterKey: myKey,
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              state: 'paused',
+              pausedAt: breakIso,
+              task: taskNote,
+              delegatedTaskId: myTimer.delegatedTaskId
             };
             recordJobTimerIntent(j.id, {
               state: 'stopped',
+              drafterKey: myKey,
               stoppedAt: breakIso,
               pausedByBreak: true,
               paused_timer_task: taskNote,
@@ -2658,18 +2792,14 @@ export default function App() {
               updatedAtMs: endMs
             });
 
+            const withTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: Object.keys(nextActiveMap).length === 0 ? breakIso : undefined
+            });
+
             return {
-              ...j,
+              ...withTimers,
               hourly_rate: effectiveBreakRate,
-              active_timer_start: undefined,
-              active_timer_task: undefined,
-              active_timer_drafter_id: undefined,
-              active_timer_drafter_name: undefined,
-              timer_explicit_stop_at: breakIso,
-              paused_by_break: true,
-              paused_timer_task: taskNote,
-              paused_timer_drafter_id: currentStaff.id,
-              paused_timer_drafter_name: currentStaff.name,
               time_logs: updatedLogs,
               total_time_entries: updatedLogs.length,
               total_duration_minutes: totalMins,
@@ -2687,7 +2817,7 @@ export default function App() {
             };
           }),
         pausedJobIds,
-        { allowTimerClear: true }
+        { timerPausedForKeys: [myKey] }
       );
       setPausedJobsNotice({ jobNumbers: pausedJobNumbers, type: 'paused' });
     }
@@ -2866,7 +2996,7 @@ export default function App() {
     if (authenticatedStaff && currentStaff.id !== authenticatedStaff.id) return;
     if (isStaffExemptFromClock(currentStaff)) return;
 
-    const curStaffLower = (currentStaff.name || '').toLowerCase().trim();
+    const myKey = getTimerKeyForStaff(currentStaff);
     const resumedJobNumbers: string[] = [];
     const resumedJobIds: string[] = [];
 
@@ -2874,16 +3004,10 @@ export default function App() {
     const activeShift = timeCards.find(s => isShiftForStaff(s, currentStaff) && s.status === 'on_break');
     const pausedJobIds = activeShift?.pausedProjectJobIds || [];
 
-    // Helper to determine if a paused job belongs to this returning staff member
+    // Identify ONLY jobs paused for this returning staff member
     const isJobPausedForCurrentStaff = (j: Job) => {
-      if (!j.paused_by_break && !pausedJobIds.includes(j.id)) return false;
       if (pausedJobIds.includes(j.id)) return true;
-      if (j.paused_timer_drafter_id) return j.paused_timer_drafter_id === currentStaff.id;
-      if (j.paused_timer_drafter_name) return j.paused_timer_drafter_name.toLowerCase().trim() === curStaffLower;
-      const assigned = (j.assigned_drafter || '').toLowerCase().trim();
-      const assignedFirst = assigned.split(',')[0].trim();
-      if ((curStaffLower.length > 0 && assigned.includes(curStaffLower)) || (assignedFirst.length > 0 && curStaffLower.includes(assignedFirst))) return true;
-      return false;
+      return Boolean(getStaffPausedTimerOnJob(j, currentStaff));
     };
 
     jobs.filter(isJobPausedForCurrentStaff).forEach(j => {
@@ -2897,40 +3021,50 @@ export default function App() {
         prevJobs =>
           prevJobs.map(j => {
             if (!resumedJobIds.includes(j.id)) return j;
-            const taskToResume = j.paused_timer_task || `Drafting ${j.current_status}`;
-            pendingJobTimerMutationRef.current[j.id] = {
+            const myPaused = getStaffPausedTimerOnJob(j, currentStaff);
+            const taskToResume = myPaused?.task || `Drafting ${j.current_status}`;
+            const taskIdToResume = myPaused?.delegatedTaskId;
+
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            nextActiveMap[myKey] = {
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              startTime: nowIso,
+              task: taskToResume,
+              delegatedTaskId: taskIdToResume
+            };
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
               atMs: Date.now(),
-              active_timer_start: nowIso,
-              active_timer_task: taskToResume,
-              active_timer_drafter_id: currentStaff.id,
-              active_timer_drafter_name: currentStaff.name,
-              active_timer_delegated_task_id: j.active_timer_delegated_task_id,
-              paused_by_break: false,
-              paused_timer_task: undefined,
-              paused_timer_drafter_id: undefined,
-              paused_timer_drafter_name: undefined,
-              paused_elapsed_seconds: undefined
+              drafterKey: myKey,
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              state: 'running',
+              startTime: nowIso,
+              task: taskToResume,
+              delegatedTaskId: taskIdToResume
             };
             recordJobTimerIntent(j.id, {
               state: 'running',
+              drafterKey: myKey,
               active_timer_start: nowIso,
               active_timer_task: taskToResume,
               active_timer_drafter_id: currentStaff.id,
               active_timer_drafter_name: currentStaff.name,
-              active_timer_delegated_task_id: j.active_timer_delegated_task_id,
+              active_timer_delegated_task_id: taskIdToResume,
               updatedAtMs: Date.now()
             });
+
+            const withTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              clearGlobalExplicitStop: true
+            });
+
             return {
-              ...j,
-              paused_by_break: false,
-              paused_timer_task: undefined,
-              paused_timer_drafter_id: undefined,
-              paused_timer_drafter_name: undefined,
-              active_timer_start: nowIso,
-              active_timer_task: taskToResume,
-              active_timer_drafter_id: currentStaff.id,
-              active_timer_drafter_name: currentStaff.name,
-              timer_explicit_stop_at: undefined,
+              ...withTimers,
               audit_logs: [
                 {
                   id: `a-${Date.now()}`,
@@ -2943,7 +3077,8 @@ export default function App() {
               ]
             };
           }),
-        resumedJobIds
+        resumedJobIds,
+        { timerResumedForKeys: [myKey] }
       );
       setPausedJobsNotice({ jobNumbers: resumedJobNumbers, type: 'resumed' });
     }
@@ -3031,31 +3166,24 @@ export default function App() {
     if (authenticatedStaff && currentStaff.id !== authenticatedStaff.id) return;
     if (isStaffExemptFromClock(currentStaff)) return;
 
-    const curStaffLower = (currentStaff.name || '').toLowerCase().trim();
+    const myKey = getTimerKeyForStaff(currentStaff);
     const stoppedJobNumbers: string[] = [];
     const stoppedJobIds: string[] = [];
     const stoppedDevProjects: string[] = [];
 
     const isTaskTimerForCurrentStaff = (t: DelegatedWorkItem) => {
       if (!t.activeTimerStart) return false;
-      const drafter = (t.activeTimerDrafterName || t.assignedTo || '').toLowerCase().trim();
-      if (!drafter || !curStaffLower) return false;
-      return drafter === curStaffLower || drafter.includes(curStaffLower) || curStaffLower.includes(drafter.split(' ')[0]);
+      if (t.activeTimerDrafterName) {
+        return doesSingleDrafterNameMatch(t.activeTimerDrafterName, currentStaff);
+      }
+      return doesSingleDrafterNameMatch(t.assignedTo, currentStaff);
     };
 
-    // Helper to determine if an active or paused job timer (or delegated task timer) belongs to this clocking-out staff
+    // Helper to determine if an active or paused job timer (or delegated task timer) belongs strictly to this clocking-out staff
     const isJobTimerForCurrentStaff = (j: Job) => {
       const hasTaskTimer = (j.delegated_tasks || []).some(isTaskTimerForCurrentStaff);
       if (hasTaskTimer) return true;
-      if (!j.active_timer_start && !j.paused_by_break) return false;
-      if (j.active_timer_drafter_id) return j.active_timer_drafter_id === currentStaff.id;
-      if (j.paused_timer_drafter_id) return j.paused_timer_drafter_id === currentStaff.id;
-      if (j.active_timer_drafter_name) return j.active_timer_drafter_name.toLowerCase().trim() === curStaffLower;
-      if (j.paused_timer_drafter_name) return j.paused_timer_drafter_name.toLowerCase().trim() === curStaffLower;
-      const assigned = (j.assigned_drafter || '').toLowerCase().trim();
-      const assignedFirst = assigned.split(',')[0].trim();
-      if ((curStaffLower.length > 0 && assigned.includes(curStaffLower)) || (assignedFirst.length > 0 && curStaffLower.includes(assignedFirst))) return true;
-      return false;
+      return Boolean(getStaffActiveTimerOnJob(j, currentStaff) || getStaffPausedTimerOnJob(j, currentStaff));
     };
 
     jobs.filter(isJobTimerForCurrentStaff).forEach(j => {
@@ -3063,7 +3191,7 @@ export default function App() {
       stoppedJobIds.push(j.id);
     });
 
-    // Stop and save ONLY the jobs that have active/paused timers for this user
+    // Stop and save ONLY the current staff member's timer slot (never stop other drafters' timers on shared jobs)
     if (stoppedJobIds.length > 0) {
       const stopEndMs = Date.now();
       const stopEndIso = new Date(stopEndMs).toISOString();
@@ -3073,39 +3201,40 @@ export default function App() {
           prevJobs.map(j => {
             if (!stoppedJobIds.includes(j.id)) return j;
 
+            const myActiveTimer = getStaffActiveTimerOnJob(j, currentStaff);
+            const myPausedTimer = getStaffPausedTimerOnJob(j, currentStaff);
             const newLogs: TimeLog[] = [];
             let durationSeconds = 0;
-            const taskNote = j.active_timer_task || j.paused_timer_task || `Drafting ${j.current_status}`;
+            const taskNote = myActiveTimer?.task || myPausedTimer?.task || `Drafting ${j.current_status}`;
 
             const effectiveClockOutRate = j.hourly_rate || 85;
-            if (j.active_timer_start) {
-              const startMs = new Date(j.active_timer_start).getTime();
+            if (myActiveTimer?.startTime) {
+              const startMs = new Date(myActiveTimer.startTime).getTime();
               durationSeconds = Math.max(1, Math.floor((stopEndMs - startMs) / 1000));
               newLogs.push({
                 id: `tl-${stopEndMs}-${Math.random().toString(36).substr(2, 5)}`,
                 drafterName: currentStaff.name,
-                startTime: j.active_timer_start,
+                startTime: myActiveTimer.startTime,
                 endTime: stopEndIso,
                 durationSeconds,
                 taskDescription: `${taskNote} (Shift End Auto-Stop)`,
                 hourlyRate: effectiveClockOutRate,
                 billableAmount: Math.round(((durationSeconds / 3600) * effectiveClockOutRate) * 100) / 100,
-                delegatedTaskId: j.active_timer_delegated_task_id
+                delegatedTaskId: myActiveTimer.delegatedTaskId
               });
             }
 
             // Also stop any delegated task timers belonging to this staff member
             const updatedTasks = (j.delegated_tasks || []).map(t => {
               const isRevisionTask = t.status === 'Revision Requested' || Boolean(t.revisionRequested);
-              // Never alter status of already Completed or Under Review tasks upon clock-out (unless in revisions)
+              if (!isTaskTimerForCurrentStaff(t)) return t;
               if (!isRevisionTask && (t.status === 'Completed' || t.status === 'Under Review' || Boolean(t.isReviewed) || Boolean(t.completedAt))) {
                 return { ...t, activeTimerStart: undefined, activeTimerDrafterName: undefined };
               }
-              if (!isTaskTimerForCurrentStaff(t)) return t;
               const tStartMs = t.activeTimerStart ? new Date(t.activeTimerStart).getTime() : stopEndMs;
               const tElapsed = t.activeTimerStart ? Math.max(1, Math.floor((stopEndMs - tStartMs) / 1000)) : 0;
               // If job-level timer wasn't already tracking this task, record its time log too
-              if (tElapsed > 0 && j.active_timer_delegated_task_id !== t.id && !j.active_timer_start) {
+              if (tElapsed > 0 && myActiveTimer?.delegatedTaskId !== t.id && !myActiveTimer?.startTime) {
                 newLogs.push({
                   id: `tl-task-${stopEndMs}-${Math.random().toString(36).substr(2, 5)}`,
                   drafterName: currentStaff.name,
@@ -3134,40 +3263,37 @@ export default function App() {
             const totalMins = Math.round(totalSec / 60);
             const totalHours = Number((totalSec / 3600).toFixed(2));
 
-            pendingJobTimerMutationRef.current[j.id] = {
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+            const nextStops = { ...(j.timer_explicit_stops || {}), [myKey]: stopEndIso };
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
               atMs: Date.now(),
-              active_timer_start: undefined,
-              active_timer_task: undefined,
-              active_timer_drafter_id: undefined,
-              active_timer_drafter_name: undefined,
-              active_timer_delegated_task_id: undefined,
-              paused_by_break: false,
-              paused_timer_task: undefined,
-              paused_timer_drafter_id: undefined,
-              paused_timer_drafter_name: undefined,
-              paused_elapsed_seconds: undefined
+              drafterKey: myKey,
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              state: 'stopped',
+              stoppedAt: stopEndIso
             };
 
             recordJobTimerIntent(j.id, {
               state: 'stopped',
+              drafterKey: myKey,
               stoppedAt: stopEndIso,
               updatedAtMs: stopEndMs
             });
 
+            const withTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: Object.keys(nextActiveMap).length === 0 ? stopEndIso : undefined
+            });
+
             return {
-              ...j,
+              ...withTimers,
               hourly_rate: effectiveClockOutRate,
-              active_timer_start: undefined,
-              active_timer_task: undefined,
-              active_timer_drafter_id: undefined,
-              active_timer_drafter_name: undefined,
-              active_timer_delegated_task_id: undefined,
-              timer_explicit_stop_at: stopEndIso,
-              paused_by_break: false,
-              paused_timer_task: undefined,
-              paused_timer_drafter_id: undefined,
-              paused_timer_drafter_name: undefined,
-              paused_elapsed_seconds: undefined,
               delegated_tasks: updatedTasks,
               time_logs: updatedLogs,
               total_time_entries: updatedLogs.length,
@@ -3188,7 +3314,7 @@ export default function App() {
             };
           }),
         stoppedJobIds,
-        { allowTimerClear: true }
+        { timerClearedForKeys: [myKey] }
       );
     }
 
@@ -4892,11 +5018,19 @@ export default function App() {
     const nextTitle = (updates.componentTitle || existingTask.componentTitle).trim();
     const nowIso = new Date().toISOString();
 
-    const shouldStopJobTimer = Boolean(
-      isAssigneeChanged &&
-      (targetJob.active_timer_start || targetJob.paused_by_break) &&
-      String(targetJob.active_timer_delegated_task_id || '').trim() === String(taskId).trim()
-    );
+    const matchingTimerKeys = isAssigneeChanged
+      ? Array.from(
+          new Set([
+            ...Object.entries(getJobActiveTimersMap(targetJob))
+              .filter(([, entry]) => String(entry.delegatedTaskId || '').trim() === String(taskId).trim())
+              .map(([k]) => k),
+            ...Object.entries(getJobPausedTimersMap(targetJob))
+              .filter(([, entry]) => String(entry.delegatedTaskId || '').trim() === String(taskId).trim())
+              .map(([k]) => k),
+          ])
+        )
+      : [];
+    const shouldStopJobTimer = matchingTimerKeys.length > 0;
 
     let updatedJobRef: Job | null = null;
 
@@ -4944,15 +5078,32 @@ export default function App() {
               }
             : null;
 
+          let nextBaseJob: Job = j;
+          if (shouldStopJobTimer) {
+            const nextActiveMap = { ...getJobActiveTimersMap(j) };
+            const nextPausedMap = { ...getJobPausedTimersMap(j) };
+            const nextStops = { ...(j.timer_explicit_stops || {}) };
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            matchingTimerKeys.forEach(k => {
+              delete nextActiveMap[k];
+              delete nextPausedMap[k];
+              nextStops[k] = nowIso;
+              pendingJobTimerMutationRef.current[j.id][k] = {
+                atMs: Date.now(),
+                state: 'stopped'
+              };
+            });
+            nextBaseJob = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: Object.keys(nextActiveMap).length === 0 ? nowIso : undefined
+            });
+          }
+
           const nextJob: Job = {
-            ...j,
+            ...nextBaseJob,
             delegated_tasks: updatedTasks,
-            active_timer_start: shouldStopJobTimer ? undefined : j.active_timer_start,
-            active_timer_task: shouldStopJobTimer ? undefined : j.active_timer_task,
-            active_timer_drafter_id: shouldStopJobTimer ? undefined : j.active_timer_drafter_id,
-            active_timer_drafter_name: shouldStopJobTimer ? undefined : j.active_timer_drafter_name,
-            active_timer_delegated_task_id: shouldStopJobTimer ? undefined : j.active_timer_delegated_task_id,
-            paused_by_break: shouldStopJobTimer ? false : j.paused_by_break,
             comments: reassignmentComment ? [...j.comments, reassignmentComment] : j.comments,
             audit_logs: [
               {
@@ -4972,7 +5123,7 @@ export default function App() {
           return nextJob;
         }),
       targetJob.id,
-      shouldStopJobTimer ? { allowTimerClear: true } : undefined
+      shouldStopJobTimer ? { timerClearedForKeys: matchingTimerKeys } : undefined
     );
 
     if (
@@ -5109,12 +5260,20 @@ export default function App() {
       (jobId && j.id === jobId)
     );
     const targetJobId = targetJob ? targetJob.id : jobId;
-    const willClearJobTimer = Boolean(
-      newStatus === 'Completed' &&
-      targetJob &&
-      (targetJob.active_timer_start || targetJob.paused_by_break) &&
-      (String(targetJob.active_timer_delegated_task_id || '').trim() === String(taskId).trim() || !targetJob.active_timer_delegated_task_id)
-    );
+    const myKey = getTimerKeyForStaff(currentStaff);
+    const matchingClearKeys: string[] = [];
+    if (newStatus === 'Completed' && targetJob) {
+      Object.entries(getJobActiveTimersMap(targetJob)).forEach(([k, entry]) => {
+        const matchesTask = String(entry.delegatedTaskId || '').trim() === String(taskId).trim();
+        const isMineUnbound = !entry.delegatedTaskId && doesTimerEntryMatchStaff(entry, currentStaff);
+        if (matchesTask || isMineUnbound) matchingClearKeys.push(k);
+      });
+      Object.entries(getJobPausedTimersMap(targetJob)).forEach(([k, entry]) => {
+        const matchesTask = String(entry.delegatedTaskId || '').trim() === String(taskId).trim();
+        const isMineUnbound = !entry.delegatedTaskId && doesTimerEntryMatchStaff(entry, currentStaff);
+        if ((matchesTask || isMineUnbound) && !matchingClearKeys.includes(k)) matchingClearKeys.push(k);
+      });
+    }
 
     updateJobsState(prevJobs =>
       prevJobs.map(j => {
@@ -5147,94 +5306,103 @@ export default function App() {
             recordPendingTaskMutation(j.id, updatedTaskRef);
           }
 
-          // Timer management for task status changes
-          let activeTimerStart = j.active_timer_start;
-          let activeTimerTask = j.active_timer_task;
-          let activeTimerDrafterId = j.active_timer_drafter_id;
-          let activeTimerDrafterName = j.active_timer_drafter_name;
-          let activeTimerDelegatedTaskId = j.active_timer_delegated_task_id;
-          let timerExplicitStopAt = j.timer_explicit_stop_at;
-          let pausedByBreak = j.paused_by_break;
-          let pausedTimerTask = j.paused_timer_task;
-          let pausedTimerDrafterId = j.paused_timer_drafter_id;
-          let pausedTimerDrafterName = j.paused_timer_drafter_name;
-          let pausedElapsedSeconds = j.paused_elapsed_seconds;
-          let timerChanged = false;
+          // Multi-drafter timer management for task status changes (never clobber other drafters' timers)
+          let nextJobWithTimers: Job = j;
+          const myExistingTimer = getStaffActiveTimerOnJob(j, currentStaff);
 
-          if (newStatus === 'In Progress' && !j.active_timer_start) {
-            activeTimerStart = new Date().toISOString();
-            activeTimerTask = completedTaskTitle ? `Task: ${completedTaskTitle}` : (j.active_timer_task || 'Delegated Task');
-            activeTimerDrafterId = currentStaff.id;
-            activeTimerDrafterName = currentStaff.name;
-            activeTimerDelegatedTaskId = taskId;
-            timerExplicitStopAt = undefined;
-            pausedByBreak = false;
-            pausedTimerTask = undefined;
-            pausedTimerDrafterId = undefined;
-            pausedTimerDrafterName = undefined;
-            pausedElapsedSeconds = undefined;
-            timerChanged = true;
+          if (newStatus === 'In Progress' && !myExistingTimer) {
+            const startIso = new Date().toISOString();
+            const taskLabel = completedTaskTitle ? `Task: ${completedTaskTitle}` : 'Delegated Task';
+            const nextActiveMap = removeStaffFromTimerMap(getJobActiveTimersMap(j), currentStaff);
+            const nextPausedMap = removeStaffFromTimerMap(getJobPausedTimersMap(j), currentStaff);
+            const myEntry: JobActiveTimer = {
+              drafterId: currentStaff.id,
+              drafterName: currentStaff.name,
+              startTime: startIso,
+              task: taskLabel,
+              delegatedTaskId: taskId
+            };
+            nextActiveMap[myKey] = myEntry;
+            const nextStops = { ...(j.timer_explicit_stops || {}) };
+            delete nextStops[myKey];
+
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            pendingJobTimerMutationRef.current[j.id][myKey] = {
+              atMs: Date.now(),
+              state: 'running',
+              activeEntry: myEntry
+            };
             recordJobTimerIntent(j.id, {
               state: 'running',
-              active_timer_start: activeTimerStart,
-              active_timer_task: activeTimerTask,
+              drafterKey: myKey,
+              active_timer_start: startIso,
+              active_timer_task: taskLabel,
               active_timer_drafter_id: currentStaff.id,
               active_timer_drafter_name: currentStaff.name,
               active_timer_delegated_task_id: taskId,
               updatedAtMs: Date.now()
             });
-          } else if (newStatus === 'Completed' && (String(j.active_timer_delegated_task_id || '').trim() === String(taskId).trim() || !j.active_timer_delegated_task_id)) {
-            if (j.active_timer_start || j.paused_by_break) {
+            nextJobWithTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: undefined
+            });
+          } else if (newStatus === 'Completed') {
+            const curActiveMap = getJobActiveTimersMap(j);
+            const curPausedMap = getJobPausedTimersMap(j);
+            const keysToClear = new Set<string>();
+            Object.entries(curActiveMap).forEach(([k, entry]) => {
+              if (
+                String(entry.delegatedTaskId || '').trim() === String(taskId).trim() ||
+                (!entry.delegatedTaskId && doesTimerEntryMatchStaff(entry, currentStaff))
+              ) {
+                keysToClear.add(k);
+              }
+            });
+            Object.entries(curPausedMap).forEach(([k, entry]) => {
+              if (
+                String(entry.delegatedTaskId || '').trim() === String(taskId).trim() ||
+                (!entry.delegatedTaskId && doesTimerEntryMatchStaff(entry, currentStaff))
+              ) {
+                keysToClear.add(k);
+              }
+            });
+
+            if (keysToClear.size > 0) {
               const stopIso = new Date().toISOString();
-              activeTimerStart = undefined;
-              activeTimerTask = undefined;
-              activeTimerDrafterId = undefined;
-              activeTimerDrafterName = undefined;
-              activeTimerDelegatedTaskId = undefined;
-              timerExplicitStopAt = stopIso;
-              pausedByBreak = false;
-              pausedTimerTask = undefined;
-              pausedTimerDrafterId = undefined;
-              pausedTimerDrafterName = undefined;
-              pausedElapsedSeconds = undefined;
-              timerChanged = true;
-              recordJobTimerIntent(j.id, {
-                state: 'stopped',
-                stoppedAt: stopIso,
-                updatedAtMs: Date.now()
+              const nextActiveMap = { ...curActiveMap };
+              const nextPausedMap = { ...curPausedMap };
+              const nextStops = { ...(j.timer_explicit_stops || {}) };
+              if (!pendingJobTimerMutationRef.current[j.id]) {
+                pendingJobTimerMutationRef.current[j.id] = {};
+              }
+              keysToClear.forEach(k => {
+                delete nextActiveMap[k];
+                delete nextPausedMap[k];
+                nextStops[k] = stopIso;
+                pendingJobTimerMutationRef.current[j.id][k] = {
+                  atMs: Date.now(),
+                  state: 'stopped'
+                };
+              });
+              if (keysToClear.has(myKey)) {
+                recordJobTimerIntent(j.id, {
+                  state: 'stopped',
+                  drafterKey: myKey,
+                  stoppedAt: stopIso,
+                  updatedAtMs: Date.now()
+                });
+              }
+              nextJobWithTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+                explicitStops: nextStops,
+                explicitStopAt: Object.keys(nextActiveMap).length === 0 ? stopIso : undefined
               });
             }
           }
 
-          if (timerChanged) {
-            pendingJobTimerMutationRef.current[j.id] = {
-              atMs: Date.now(),
-              active_timer_start: activeTimerStart,
-              active_timer_task: activeTimerTask,
-              active_timer_drafter_id: activeTimerDrafterId,
-              active_timer_drafter_name: activeTimerDrafterName,
-              active_timer_delegated_task_id: activeTimerDelegatedTaskId,
-              paused_by_break: pausedByBreak,
-              paused_timer_task: pausedTimerTask,
-              paused_timer_drafter_id: pausedTimerDrafterId,
-              paused_timer_drafter_name: pausedTimerDrafterName,
-              paused_elapsed_seconds: pausedElapsedSeconds
-            };
-          }
-
           return {
-            ...j,
-            active_timer_start: activeTimerStart,
-            active_timer_task: activeTimerTask,
-            active_timer_drafter_id: activeTimerDrafterId,
-            active_timer_drafter_name: activeTimerDrafterName,
-            active_timer_delegated_task_id: activeTimerDelegatedTaskId,
-            timer_explicit_stop_at: timerExplicitStopAt,
-            paused_by_break: pausedByBreak,
-            paused_timer_task: pausedTimerTask,
-            paused_timer_drafter_id: pausedTimerDrafterId,
-            paused_timer_drafter_name: pausedTimerDrafterName,
-            paused_elapsed_seconds: pausedElapsedSeconds,
+            ...nextJobWithTimers,
             delegated_tasks: updatedTasks,
             audit_logs: [
               {
@@ -5251,7 +5419,7 @@ export default function App() {
         return j;
       }),
       targetJobId,
-      willClearJobTimer ? { allowTimerClear: true } : undefined
+      matchingClearKeys.length > 0 ? { timerClearedForKeys: matchingClearKeys } : undefined
     );
 
     // If marked Completed, notify delegator (Kyle / Jason / Greg)
@@ -5295,14 +5463,29 @@ export default function App() {
     const targetJobId = targetJob.id;
     let targetTaskTitle = '';
     const nowIso = payload.completedAtDate || new Date().toISOString();
+    const myKey = getTimerKeyForStaff(currentStaff);
     const preCheckTask = (targetJob.delegated_tasks || []).find(t => String(t.id).trim() === String(payload.taskId).trim());
     const preCheckTitle = preCheckTask ? preCheckTask.componentTitle : '';
-    const willClearJobTimer = Boolean(
-      (targetJob.active_timer_start || targetJob.paused_by_break) && (
-        (targetJob.active_timer_delegated_task_id && String(targetJob.active_timer_delegated_task_id).trim() === String(payload.taskId).trim()) ||
-        Boolean(preCheckTask?.activeTimerStart) ||
-        (!targetJob.active_timer_delegated_task_id && preCheckTitle && (targetJob.active_timer_task || targetJob.paused_timer_task) && (targetJob.active_timer_task || targetJob.paused_timer_task || '').toLowerCase().includes(preCheckTitle.toLowerCase()))
-      )
+    const matchesCompletedTaskTimer = (entry: { delegatedTaskId?: string; task?: string }, title: string, taskHasTimer: boolean, isSelf: boolean) => {
+      if (entry.delegatedTaskId && String(entry.delegatedTaskId).trim() === String(payload.taskId).trim()) return true;
+      if (!entry.delegatedTaskId && title && entry.task && entry.task.toLowerCase().includes(title.toLowerCase())) return true;
+      if (taskHasTimer && isSelf && !entry.delegatedTaskId) return true;
+      return false;
+    };
+
+    const preClearKeys = Array.from(
+      new Set([
+        ...Object.entries(getJobActiveTimersMap(targetJob))
+          .filter(([, entry]) =>
+            matchesCompletedTaskTimer(entry, preCheckTitle, Boolean(preCheckTask?.activeTimerStart), doesTimerEntryMatchStaff(entry, currentStaff))
+          )
+          .map(([k]) => k),
+        ...Object.entries(getJobPausedTimersMap(targetJob))
+          .filter(([, entry]) =>
+            matchesCompletedTaskTimer(entry, preCheckTitle, Boolean(preCheckTask?.activeTimerStart), doesTimerEntryMatchStaff(entry, currentStaff))
+          )
+          .map(([k]) => k),
+      ])
     );
 
     const saved = await updateJobsState(prevJobs =>
@@ -5312,21 +5495,34 @@ export default function App() {
           targetTaskTitle = targetTask ? targetTask.componentTitle : '';
           const manualLoggedSec = payload.loggedHours ? Math.round(payload.loggedHours * 3600) : 0;
 
-          // Check if an active timer was running on this job for this task
-          const isTimerOnThisTask = Boolean(
-            (j.active_timer_start || j.paused_by_break) && (
-              (j.active_timer_delegated_task_id && String(j.active_timer_delegated_task_id).trim() === String(payload.taskId).trim()) ||
-              Boolean(targetTask?.activeTimerStart) ||
-              (!j.active_timer_delegated_task_id && targetTaskTitle && (j.active_timer_task || j.paused_timer_task) && (j.active_timer_task || j.paused_timer_task || '').toLowerCase().includes(targetTaskTitle.toLowerCase()))
-            )
+          const curActiveMap = getJobActiveTimersMap(j);
+          const curPausedMap = getJobPausedTimersMap(j);
+          const matchingActiveEntries = Object.entries(curActiveMap).filter(([, entry]) =>
+            matchesCompletedTaskTimer(entry, targetTaskTitle, Boolean(targetTask?.activeTimerStart), doesTimerEntryMatchStaff(entry, currentStaff))
+          );
+          const matchingPausedEntries = Object.entries(curPausedMap).filter(([, entry]) =>
+            matchesCompletedTaskTimer(entry, targetTaskTitle, Boolean(targetTask?.activeTimerStart), doesTimerEntryMatchStaff(entry, currentStaff))
+          );
+          const keysToClear = Array.from(
+            new Set([
+              ...matchingActiveEntries.map(([k]) => k),
+              ...matchingPausedEntries.map(([k]) => k),
+            ])
           );
 
+          const primaryActiveEntry =
+            matchingActiveEntries.find(([, e]) => doesTimerEntryMatchStaff(e, currentStaff))?.[1] ||
+            matchingActiveEntries[0]?.[1];
+          const primaryPausedEntry =
+            matchingPausedEntries.find(([, e]) => doesTimerEntryMatchStaff(e, currentStaff))?.[1] ||
+            matchingPausedEntries[0]?.[1];
+
           let liveTimerSec = 0;
-          if (isTimerOnThisTask && j.active_timer_start) {
-            const startMs = new Date(j.active_timer_start).getTime();
+          if (primaryActiveEntry?.startTime) {
+            const startMs = new Date(primaryActiveEntry.startTime).getTime();
             liveTimerSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
-          } else if (isTimerOnThisTask && j.paused_elapsed_seconds) {
-            liveTimerSec = Math.max(0, j.paused_elapsed_seconds);
+          } else if (primaryPausedEntry?.elapsedSeconds) {
+            liveTimerSec = Math.max(0, primaryPausedEntry.elapsedSeconds);
           } else if (targetTask?.activeTimerStart) {
             const startMs = new Date(targetTask.activeTimerStart).getTime();
             liveTimerSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
@@ -5396,8 +5592,8 @@ export default function App() {
           } else if (liveTimerSec > 0) {
             const liveLog: TimeLog = {
               id: `log-live-${Date.now()}`,
-              drafterName: currentStaff.name || j.active_timer_drafter_name || 'Kyle',
-              startTime: j.active_timer_start || targetTask?.activeTimerStart || new Date(Date.now() - liveTimerSec * 1000).toISOString(),
+              drafterName: primaryActiveEntry?.drafterName || primaryPausedEntry?.drafterName || currentStaff.name,
+              startTime: primaryActiveEntry?.startTime || targetTask?.activeTimerStart || new Date(Date.now() - liveTimerSec * 1000).toISOString(),
               endTime: nowIso,
               durationSeconds: liveTimerSec,
               taskDescription: `Completed: ${targetTaskTitle}`,
@@ -5413,26 +5609,35 @@ export default function App() {
           const totalMins = Math.round(totalSec / 60);
           const totalHours = Number((totalSec / 3600).toFixed(2));
 
-          // If the job had an active/paused timer running on this task, clear it atomically & protect from stale snapshots
-          const shouldClearJobTimer = isTimerOnThisTask;
-          if (shouldClearJobTimer) {
-            pendingJobTimerMutationRef.current[j.id] = {
-              atMs: Date.now(),
-              active_timer_start: undefined,
-              active_timer_task: undefined,
-              active_timer_drafter_id: undefined,
-              active_timer_drafter_name: undefined,
-              active_timer_delegated_task_id: undefined,
-              paused_by_break: false,
-              paused_timer_task: undefined,
-              paused_timer_drafter_id: undefined,
-              paused_timer_drafter_name: undefined,
-              paused_elapsed_seconds: undefined
-            };
-            recordJobTimerIntent(j.id, {
-              state: 'stopped',
-              stoppedAt: nowIso,
-              updatedAtMs: Date.now()
+          // Clear ONLY matching task timer(s) without disturbing other drafters' timers on the same job
+          let nextJobWithTimers: Job = j;
+          if (keysToClear.length > 0) {
+            const nextActiveMap = { ...curActiveMap };
+            const nextPausedMap = { ...curPausedMap };
+            const nextStops = { ...(j.timer_explicit_stops || {}) };
+            if (!pendingJobTimerMutationRef.current[j.id]) {
+              pendingJobTimerMutationRef.current[j.id] = {};
+            }
+            keysToClear.forEach(k => {
+              delete nextActiveMap[k];
+              delete nextPausedMap[k];
+              nextStops[k] = nowIso;
+              pendingJobTimerMutationRef.current[j.id][k] = {
+                atMs: Date.now(),
+                state: 'stopped'
+              };
+            });
+            if (keysToClear.includes(myKey)) {
+              recordJobTimerIntent(j.id, {
+                state: 'stopped',
+                drafterKey: myKey,
+                stoppedAt: nowIso,
+                updatedAtMs: Date.now()
+              });
+            }
+            nextJobWithTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+              explicitStops: nextStops,
+              explicitStopAt: Object.keys(nextActiveMap).length === 0 ? nowIso : undefined
             });
           }
 
@@ -5448,19 +5653,8 @@ export default function App() {
           recordPendingCommentMutation(j.id, completionComment);
 
           return {
-            ...j,
+            ...nextJobWithTimers,
             hourly_rate: effectiveCompRate,
-            active_timer_start: shouldClearJobTimer ? undefined : j.active_timer_start,
-            active_timer_task: shouldClearJobTimer ? undefined : j.active_timer_task,
-            active_timer_drafter_id: shouldClearJobTimer ? undefined : j.active_timer_drafter_id,
-            active_timer_drafter_name: shouldClearJobTimer ? undefined : j.active_timer_drafter_name,
-            active_timer_delegated_task_id: shouldClearJobTimer ? undefined : j.active_timer_delegated_task_id,
-            timer_explicit_stop_at: shouldClearJobTimer ? nowIso : j.timer_explicit_stop_at,
-            paused_by_break: shouldClearJobTimer ? false : j.paused_by_break,
-            paused_timer_task: shouldClearJobTimer ? undefined : j.paused_timer_task,
-            paused_timer_drafter_id: shouldClearJobTimer ? undefined : j.paused_timer_drafter_id,
-            paused_timer_drafter_name: shouldClearJobTimer ? undefined : j.paused_timer_drafter_name,
-            paused_elapsed_seconds: shouldClearJobTimer ? undefined : j.paused_elapsed_seconds,
             delegated_tasks: updatedTasks,
             deliverables: updatedDeliverables,
             time_logs: updatedTimeLogs,
@@ -5483,7 +5677,7 @@ export default function App() {
         return j;
       }),
       targetJobId,
-      willClearJobTimer ? { allowTimerClear: true } : undefined
+      preClearKeys.length > 0 ? { timerClearedForKeys: preClearKeys } : undefined
     );
 
     const newNotifs: AppNotification[] = [];
@@ -5870,45 +6064,62 @@ export default function App() {
           return true;
         });
 
-        // Clear active timer if running on this delegated task
-        const isTimerOnThisTask = Boolean(
-          j.active_timer_start && (
-            j.active_timer_delegated_task_id === taskId ||
-            (taskTitle && j.active_timer_task && j.active_timer_task.toLowerCase().includes(taskTitle.toLowerCase()))
-          )
+        // Clear ONLY active/paused timer entries targeting this deleted delegated task
+        const curActiveMap = getJobActiveTimersMap(j);
+        const curPausedMap = getJobPausedTimersMap(j);
+        const deletedTaskTimerKeys = Array.from(
+          new Set([
+            ...Object.entries(curActiveMap)
+              .filter(([, entry]) =>
+                entry.delegatedTaskId === taskId ||
+                Boolean(taskTitle && entry.task && entry.task.toLowerCase().includes(taskTitle.toLowerCase()))
+              )
+              .map(([k]) => k),
+            ...Object.entries(curPausedMap)
+              .filter(([, entry]) =>
+                entry.delegatedTaskId === taskId ||
+                Boolean(taskTitle && entry.task && entry.task.toLowerCase().includes(taskTitle.toLowerCase()))
+              )
+              .map(([k]) => k),
+          ])
         );
 
-        if (isTimerOnThisTask) {
-          pendingJobTimerMutationRef.current[j.id] = {
-            atMs: Date.now(),
-            active_timer_start: undefined,
-            active_timer_task: undefined,
-            active_timer_drafter_id: undefined,
-            active_timer_drafter_name: undefined,
-            active_timer_delegated_task_id: undefined,
-            paused_by_break: false,
-            paused_timer_task: undefined,
-            paused_timer_drafter_id: undefined,
-            paused_timer_drafter_name: undefined,
-            paused_elapsed_seconds: undefined
-          };
-          recordJobTimerIntent(j.id, {
-            state: 'stopped',
-            stoppedAt: nowIso,
-            updatedAtMs: Date.now()
+        let nextJobWithTimers: Job = j;
+        if (deletedTaskTimerKeys.length > 0) {
+          const myKey = getTimerKeyForStaff(currentStaff);
+          const nextActiveMap = { ...curActiveMap };
+          const nextPausedMap = { ...curPausedMap };
+          const nextStops = { ...(j.timer_explicit_stops || {}) };
+          if (!pendingJobTimerMutationRef.current[j.id]) {
+            pendingJobTimerMutationRef.current[j.id] = {};
+          }
+          deletedTaskTimerKeys.forEach(k => {
+            delete nextActiveMap[k];
+            delete nextPausedMap[k];
+            nextStops[k] = nowIso;
+            pendingJobTimerMutationRef.current[j.id][k] = {
+              atMs: Date.now(),
+              state: 'stopped'
+            };
+          });
+          if (deletedTaskTimerKeys.includes(myKey)) {
+            recordJobTimerIntent(j.id, {
+              state: 'stopped',
+              drafterKey: myKey,
+              stoppedAt: nowIso,
+              updatedAtMs: Date.now()
+            });
+          }
+          nextJobWithTimers = withUpdatedJobTimers(j, nextActiveMap, nextPausedMap, {
+            explicitStops: nextStops,
+            explicitStopAt: Object.keys(nextActiveMap).length === 0 ? nowIso : undefined
           });
         }
 
         return {
-          ...j,
+          ...nextJobWithTimers,
           delegated_tasks: remainingTasks,
           deliverables: remainingDeliverables,
-          active_timer_start: isTimerOnThisTask ? undefined : j.active_timer_start,
-          active_timer_task: isTimerOnThisTask ? undefined : j.active_timer_task,
-          active_timer_drafter_id: isTimerOnThisTask ? undefined : j.active_timer_drafter_id,
-          active_timer_drafter_name: isTimerOnThisTask ? undefined : j.active_timer_drafter_name,
-          active_timer_delegated_task_id: isTimerOnThisTask ? undefined : j.active_timer_delegated_task_id,
-          timer_explicit_stop_at: isTimerOnThisTask ? nowIso : j.timer_explicit_stop_at,
           audit_logs: [
             {
               id: `a-${Date.now()}`,
@@ -5924,13 +6135,27 @@ export default function App() {
       return j;
     });
 
-    const didClearDeletedTaskTimer = Boolean(
-      targetJob.active_timer_start && (
-        targetJob.active_timer_delegated_task_id === taskId ||
-        (taskTitle && targetJob.active_timer_task && targetJob.active_timer_task.toLowerCase().includes(taskTitle.toLowerCase()))
-      )
+    const clearedKeysForDeletedTask = Array.from(
+      new Set([
+        ...Object.entries(getJobActiveTimersMap(targetJob))
+          .filter(([, entry]) =>
+            entry.delegatedTaskId === taskId ||
+            Boolean(taskTitle && entry.task && entry.task.toLowerCase().includes(taskTitle.toLowerCase()))
+          )
+          .map(([k]) => k),
+        ...Object.entries(getJobPausedTimersMap(targetJob))
+          .filter(([, entry]) =>
+            entry.delegatedTaskId === taskId ||
+            Boolean(taskTitle && entry.task && entry.task.toLowerCase().includes(taskTitle.toLowerCase()))
+          )
+          .map(([k]) => k),
+      ])
     );
-    updateJobsState(updatedJobs, targetJobId, didClearDeletedTaskTimer ? { allowTimerClear: true } : undefined);
+    updateJobsState(
+      updatedJobs,
+      targetJobId,
+      clearedKeysForDeletedTask.length > 0 ? { timerClearedForKeys: clearedKeysForDeletedTask } : undefined
+    );
 
     // Call dedicated Firestore deletion helper for instant cloud cleanup
     deleteDelegatedTaskFromFirestore(targetJobId, taskId).catch(err => {

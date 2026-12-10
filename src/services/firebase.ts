@@ -820,10 +820,21 @@ function isFirestoreDocSizeError(err: any): boolean {
 
 export async function saveJobToFirestore(
   job: Job,
-  options?: { allowTimerClear?: boolean }
+  options?: {
+    allowTimerClear?: boolean;
+    timerClearedForKeys?: string[];
+    timerPausedForKeys?: string[];
+    timerResumedForKeys?: string[];
+  }
 ): Promise<boolean> {
   const path = `jobs/${job.id}`;
   const allowTimerClear = Boolean(options?.allowTimerClear);
+  const explicitlyClearedKeys = new Set<string>((options?.timerClearedForKeys || []).filter(Boolean));
+  const explicitlyPausedKeys = new Set<string>((options?.timerPausedForKeys || []).filter(Boolean));
+  const explicitlyResumedKeys = new Set<string>((options?.timerResumedForKeys || []).filter(Boolean));
+  const hasScopedTimerMutation =
+    explicitlyClearedKeys.size > 0 || explicitlyPausedKeys.size > 0 || explicitlyResumedKeys.size > 0;
+
   try {
     const cleanJob: Record<string, any> = JSON.parse(JSON.stringify(job));
 
@@ -841,61 +852,85 @@ export async function saveJobToFirestore(
       );
     }
 
-    // CRITICAL TIMER PROTECTION:
-    // Only send deleteField() for active_timer_* when an EXPLICIT timer-stopping action
-    // (Stop, Break, Clock Out, Task Completion, Task Delete) requests it.
-    // Normal non-timer edits (comments, notes, phases, custom charges, delegations) simply
-    // omit inactive timer fields so a concurrent/stale save can NEVER kill a running timer!
-    if (!job.active_timer_start) {
-      if (allowTimerClear) {
-        cleanJob.active_timer_start = deleteField();
-        cleanJob.active_timer_task = deleteField();
-        cleanJob.active_timer_drafter_id = deleteField();
-        cleanJob.active_timer_drafter_name = deleteField();
-        cleanJob.active_timer_delegated_task_id = deleteField();
-      } else {
-        delete cleanJob.active_timer_start;
-        delete cleanJob.active_timer_task;
-        delete cleanJob.active_timer_drafter_id;
-        delete cleanJob.active_timer_drafter_name;
-        delete cleanJob.active_timer_delegated_task_id;
+    const extractActiveMap = (raw: Record<string, any> | undefined): Record<string, any> => {
+      const map: Record<string, any> = {};
+      if (!raw) return map;
+      if (raw.active_timers && typeof raw.active_timers === 'object') {
+        for (const [k, v] of Object.entries<any>(raw.active_timers)) {
+          if (v && v.startTime && !Number.isNaN(new Date(v.startTime).getTime())) {
+            map[k] = v;
+          }
+        }
+        return map;
       }
-    }
-
-    // Only clear paused timer fields when explicitly stopping/resuming or when a timer is actively running
-    if (!job.paused_by_break) {
-      if (allowTimerClear || Boolean(job.active_timer_start)) {
-        cleanJob.paused_by_break = false;
-        cleanJob.paused_timer_task = deleteField();
-        cleanJob.paused_timer_drafter_id = deleteField();
-        cleanJob.paused_timer_drafter_name = deleteField();
-        cleanJob.paused_elapsed_seconds = deleteField();
-      } else {
-        delete cleanJob.paused_by_break;
-        delete cleanJob.paused_timer_task;
-        delete cleanJob.paused_timer_drafter_id;
-        delete cleanJob.paused_timer_drafter_name;
-        delete cleanJob.paused_elapsed_seconds;
+      if (raw.active_timer_start && !Number.isNaN(new Date(raw.active_timer_start).getTime())) {
+        const key =
+          (raw.active_timer_drafter_id && String(raw.active_timer_drafter_id).trim()) ||
+          (raw.active_timer_drafter_name
+            ? `name_${String(raw.active_timer_drafter_name).toLowerCase().trim().replace(/[^a-z0-9]+/g, '_')}`
+            : 'legacy');
+        map[key] = {
+          drafterId: raw.active_timer_drafter_id || '',
+          drafterName: raw.active_timer_drafter_name || '',
+          startTime: raw.active_timer_start,
+          task: raw.active_timer_task,
+          delegatedTaskId: raw.active_timer_delegated_task_id
+        };
       }
-    }
+      return map;
+    };
 
-    if (job.active_timer_start) {
-      cleanJob.timer_explicit_stop_at = deleteField();
-    } else if (!job.timer_explicit_stop_at) {
-      delete cleanJob.timer_explicit_stop_at;
-    }
+    const extractPausedMap = (raw: Record<string, any> | undefined): Record<string, any> => {
+      const map: Record<string, any> = {};
+      if (!raw) return map;
+      if (raw.paused_timers && typeof raw.paused_timers === 'object') {
+        for (const [k, v] of Object.entries<any>(raw.paused_timers)) {
+          if (v) map[k] = v;
+        }
+        return map;
+      }
+      if (raw.paused_by_break) {
+        const key =
+          (raw.paused_timer_drafter_id && String(raw.paused_timer_drafter_id).trim()) ||
+          (raw.paused_timer_drafter_name
+            ? `name_${String(raw.paused_timer_drafter_name).toLowerCase().trim().replace(/[^a-z0-9]+/g, '_')}`
+            : 'legacy');
+        map[key] = {
+          drafterId: raw.paused_timer_drafter_id || '',
+          drafterName: raw.paused_timer_drafter_name || '',
+          pausedAt: raw.timer_explicit_stop_at || new Date().toISOString(),
+          task: raw.paused_timer_task,
+          delegatedTaskId: raw.active_timer_delegated_task_id,
+          elapsedSeconds: raw.paused_elapsed_seconds
+        };
+      }
+      return map;
+    };
+
+    const localActiveMap = extractActiveMap(cleanJob);
+    const localPausedMap = extractPausedMap(cleanJob);
+    const localStops: Record<string, string> =
+      cleanJob.timer_explicit_stops && typeof cleanJob.timer_explicit_stops === 'object'
+        ? { ...cleanJob.timer_explicit_stops }
+        : {};
+
+    let cloudRawActiveKeys: string[] = [];
+    let cloudRawPausedKeys: string[] = [];
+    const mergedActiveMap: Record<string, any> = { ...localActiveMap };
+    const mergedPausedMap: Record<string, any> = { ...localPausedMap };
+    const mergedStops: Record<string, string> = { ...localStops };
 
     const docRef = doc(db, 'jobs', job.id);
 
-    // CRITICAL COMMENT PRESERVATION:
-    // Because setDoc(..., { merge: true }) replaces top-level arrays, a concurrent non-comment edit
-    // (timer start/stop, status change, delegation, billing) from a slightly stale tab could otherwise
-    // overwrite and erase another teammate's newly posted job messages/comments!
-    // Read existing cloud comments and union them by ID with incoming comments before writing.
+    // CRITICAL CONCURRENT PRESERVATION (Comments, Time Logs, & Multi-Drafter Active/Paused Timers):
+    // Read existing cloud doc before merging so two drafters working concurrently on the same job
+    // never overwrite each other's running timers, paused timers, freshly logged sessions, or comments.
     try {
       const existingSnap = await getDoc(docRef);
       if (existingSnap.exists()) {
         const existingData = existingSnap.data() as Record<string, any>;
+
+        // 1. Merge comments by ID
         const cloudComments = Array.isArray(existingData?.comments) ? existingData.comments : [];
         const localComments = Array.isArray(cleanJob.comments) ? cleanJob.comments : [];
         if (cloudComments.length > 0) {
@@ -918,9 +953,193 @@ export async function saveJobToFirestore(
             fitJobDocumentWithinFirestoreLimit(cleanJob);
           }
         }
+
+        // 2. Preserve very recent concurrent time logs saved by another drafter (within last 5 mins)
+        const cloudLogs = Array.isArray(existingData?.time_logs) ? existingData.time_logs : [];
+        const localLogs = Array.isArray(cleanJob.time_logs) ? cleanJob.time_logs : [];
+        if (cloudLogs.length > 0) {
+          const localLogIds = new Set(localLogs.map((l: any) => String(l?.id || '')));
+          const fiveMinsAgo = Date.now() - 5 * 60 * 1000;
+          const missingRecentCloudLogs = cloudLogs.filter((cl: any) => {
+            if (!cl?.id || localLogIds.has(String(cl.id))) return false;
+            const endMs = new Date(cl.endTime || cl.startTime || 0).getTime();
+            return !Number.isNaN(endMs) && endMs >= fiveMinsAgo;
+          });
+          if (missingRecentCloudLogs.length > 0) {
+            const combinedLogs = [...localLogs, ...missingRecentCloudLogs];
+            const totalSec = combinedLogs.reduce((s: number, l: any) => s + (Number(l?.durationSeconds) || 0), 0);
+            cleanJob.time_logs = combinedLogs;
+            cleanJob.total_time_entries = combinedLogs.length;
+            cleanJob.total_duration_minutes = Math.round(totalSec / 60);
+            cleanJob.total_duration_hours = Number((totalSec / 3600).toFixed(2));
+          }
+        }
+
+        // 3. Merge per-drafter explicit stop timestamps
+        const cloudStops =
+          existingData?.timer_explicit_stops && typeof existingData.timer_explicit_stops === 'object'
+            ? existingData.timer_explicit_stops
+            : {};
+        for (const [k, iso] of Object.entries<any>(cloudStops)) {
+          if (typeof iso !== 'string') continue;
+          const prevMs = mergedStops[k] ? new Date(mergedStops[k]).getTime() : 0;
+          const cloudMs = new Date(iso).getTime();
+          if (!Number.isNaN(cloudMs) && cloudMs > prevMs) {
+            mergedStops[k] = iso;
+          }
+        }
+
+        // 4. Merge multi-drafter active_timers safely
+        if (existingData?.active_timers && typeof existingData.active_timers === 'object') {
+          cloudRawActiveKeys = Object.keys(existingData.active_timers);
+        }
+        const cloudActiveMap = extractActiveMap(existingData);
+        for (const [k, cloudTimer] of Object.entries(cloudActiveMap)) {
+          if (mergedActiveMap[k]) continue;
+          const isExplicitlyCleared =
+            explicitlyClearedKeys.has(k) ||
+            explicitlyPausedKeys.has(k) ||
+            (allowTimerClear && !hasScopedTimerMutation);
+          if (isExplicitlyCleared) continue;
+
+          const stopIso = mergedStops[k];
+          const stopMs = stopIso ? new Date(stopIso).getTime() : NaN;
+          const startMs = new Date(cloudTimer.startTime).getTime();
+          if (!Number.isNaN(stopMs) && !Number.isNaN(startMs) && stopMs >= startMs - 1500) {
+            continue;
+          }
+          mergedActiveMap[k] = cloudTimer;
+        }
+
+        // 5. Merge multi-drafter paused_timers safely
+        if (existingData?.paused_timers && typeof existingData.paused_timers === 'object') {
+          cloudRawPausedKeys = Object.keys(existingData.paused_timers);
+        }
+        const cloudPausedMap = extractPausedMap(existingData);
+        for (const [k, cloudPaused] of Object.entries(cloudPausedMap)) {
+          if (mergedActiveMap[k] || mergedPausedMap[k]) continue;
+          const isExplicitlyRemoved =
+            explicitlyClearedKeys.has(k) ||
+            explicitlyResumedKeys.has(k) ||
+            (allowTimerClear && !hasScopedTimerMutation);
+          if (isExplicitlyRemoved) continue;
+          mergedPausedMap[k] = cloudPaused;
+        }
       }
     } catch (mergeErr) {
-      console.warn('[Firestore] Comment merge pre-check notice for job:', job.job_number, mergeErr);
+      console.warn('[Firestore] Concurrent merge pre-check notice for job:', job.job_number, mergeErr);
+    }
+
+    // Build Firestore-ready nested maps with deleteField() for explicitly removed keys
+    // (required because setDoc(..., { merge: true }) deep-merges nested maps)
+    const firestoreActiveTimers: Record<string, any> = { ...mergedActiveMap };
+    for (const oldKey of cloudRawActiveKeys) {
+      if (!(oldKey in mergedActiveMap)) {
+        firestoreActiveTimers[oldKey] = deleteField();
+      }
+    }
+    for (const clearedKey of explicitlyClearedKeys) {
+      if (!(clearedKey in mergedActiveMap)) {
+        firestoreActiveTimers[clearedKey] = deleteField();
+      }
+    }
+    for (const pausedKey of explicitlyPausedKeys) {
+      if (!(pausedKey in mergedActiveMap)) {
+        firestoreActiveTimers[pausedKey] = deleteField();
+      }
+    }
+
+    const firestorePausedTimers: Record<string, any> = { ...mergedPausedMap };
+    for (const oldKey of cloudRawPausedKeys) {
+      if (!(oldKey in mergedPausedMap)) {
+        firestorePausedTimers[oldKey] = deleteField();
+      }
+    }
+    for (const clearedKey of explicitlyClearedKeys) {
+      if (!(clearedKey in mergedPausedMap)) {
+        firestorePausedTimers[clearedKey] = deleteField();
+      }
+    }
+    for (const resumedKey of explicitlyResumedKeys) {
+      if (!(resumedKey in mergedPausedMap)) {
+        firestorePausedTimers[resumedKey] = deleteField();
+      }
+    }
+
+    if (Object.keys(firestoreActiveTimers).length > 0) {
+      cleanJob.active_timers = firestoreActiveTimers;
+    } else if (allowTimerClear || hasScopedTimerMutation) {
+      cleanJob.active_timers = {};
+    } else {
+      delete cleanJob.active_timers;
+    }
+
+    if (Object.keys(firestorePausedTimers).length > 0) {
+      cleanJob.paused_timers = firestorePausedTimers;
+    } else if (allowTimerClear || hasScopedTimerMutation) {
+      cleanJob.paused_timers = {};
+    } else {
+      delete cleanJob.paused_timers;
+    }
+
+    if (Object.keys(mergedStops).length > 0) {
+      cleanJob.timer_explicit_stops = mergedStops;
+    } else {
+      delete cleanJob.timer_explicit_stops;
+    }
+
+    // Synchronize legacy single-timer scalar fields from the merged multi-drafter maps
+    const activeValues = Object.values(mergedActiveMap);
+    const pausedValues = Object.values(mergedPausedMap);
+    const primaryActive = activeValues[0];
+    const primaryPaused = pausedValues[0];
+
+    if (primaryActive) {
+      cleanJob.active_timer_start = primaryActive.startTime;
+      cleanJob.active_timer_task = primaryActive.task || deleteField();
+      cleanJob.active_timer_drafter_id = primaryActive.drafterId || deleteField();
+      cleanJob.active_timer_drafter_name = primaryActive.drafterName || deleteField();
+      cleanJob.active_timer_delegated_task_id = primaryActive.delegatedTaskId || deleteField();
+      cleanJob.timer_explicit_stop_at = deleteField();
+    } else if (allowTimerClear || hasScopedTimerMutation) {
+      cleanJob.active_timer_start = deleteField();
+      cleanJob.active_timer_task = deleteField();
+      cleanJob.active_timer_drafter_id = deleteField();
+      cleanJob.active_timer_drafter_name = deleteField();
+      cleanJob.active_timer_delegated_task_id = deleteField();
+      if (!cleanJob.timer_explicit_stop_at) {
+        delete cleanJob.timer_explicit_stop_at;
+      }
+    } else {
+      delete cleanJob.active_timer_start;
+      delete cleanJob.active_timer_task;
+      delete cleanJob.active_timer_drafter_id;
+      delete cleanJob.active_timer_drafter_name;
+      delete cleanJob.active_timer_delegated_task_id;
+      if (!cleanJob.timer_explicit_stop_at) {
+        delete cleanJob.timer_explicit_stop_at;
+      }
+    }
+
+    if (primaryPaused) {
+      cleanJob.paused_by_break = true;
+      cleanJob.paused_timer_task = primaryPaused.task || deleteField();
+      cleanJob.paused_timer_drafter_id = primaryPaused.drafterId || deleteField();
+      cleanJob.paused_timer_drafter_name = primaryPaused.drafterName || deleteField();
+      cleanJob.paused_elapsed_seconds =
+        typeof primaryPaused.elapsedSeconds === 'number' ? primaryPaused.elapsedSeconds : deleteField();
+    } else if (allowTimerClear || hasScopedTimerMutation || Boolean(primaryActive)) {
+      cleanJob.paused_by_break = false;
+      cleanJob.paused_timer_task = deleteField();
+      cleanJob.paused_timer_drafter_id = deleteField();
+      cleanJob.paused_timer_drafter_name = deleteField();
+      cleanJob.paused_elapsed_seconds = deleteField();
+    } else {
+      delete cleanJob.paused_by_break;
+      delete cleanJob.paused_timer_task;
+      delete cleanJob.paused_timer_drafter_id;
+      delete cleanJob.paused_timer_drafter_name;
+      delete cleanJob.paused_elapsed_seconds;
     }
 
     let lastErr: unknown = null;
@@ -969,6 +1188,9 @@ export async function saveJobToFirestore(
                 version_snapshots: [],
                 snapshots: deleteField()
               };
+              if (cleanJob.active_timers !== undefined) surgicalPatch.active_timers = mergedActiveMap;
+              if (cleanJob.paused_timers !== undefined) surgicalPatch.paused_timers = mergedPausedMap;
+              if (cleanJob.timer_explicit_stops !== undefined) surgicalPatch.timer_explicit_stops = mergedStops;
               if (cleanJob.active_timer_start !== undefined) surgicalPatch.active_timer_start = cleanJob.active_timer_start;
               if (cleanJob.active_timer_task !== undefined) surgicalPatch.active_timer_task = cleanJob.active_timer_task;
               if (cleanJob.active_timer_drafter_id !== undefined) surgicalPatch.active_timer_drafter_id = cleanJob.active_timer_drafter_id;
@@ -1113,24 +1335,61 @@ export async function deleteDelegatedTaskFromFirestore(
       return true;
     });
 
-    const isTimerOnThisTask = Boolean(
-      currentJob.active_timer_start && (
-        currentJob.active_timer_delegated_task_id === taskId ||
-        (taskTitle && currentJob.active_timer_task && currentJob.active_timer_task.toLowerCase().includes(taskTitle.toLowerCase()))
-      )
-    );
-
     const updates: Record<string, any> = {
       delegated_tasks: updatedTasks,
       deliverables: updatedDeliverables
     };
 
-    if (isTimerOnThisTask) {
-      updates.active_timer_start = deleteField();
-      updates.active_timer_task = deleteField();
-      updates.active_timer_drafter_id = deleteField();
-      updates.active_timer_drafter_name = deleteField();
-      updates.active_timer_delegated_task_id = deleteField();
+    const existingTimers = currentJob.active_timers && typeof currentJob.active_timers === 'object'
+      ? { ...currentJob.active_timers }
+      : null;
+
+    if (existingTimers) {
+      let removedAny = false;
+      for (const [k, t] of Object.entries(existingTimers)) {
+        const matchesDeletedTask = Boolean(
+          t && (
+            t.delegatedTaskId === taskId ||
+            (taskTitle && t.task && t.task.toLowerCase().includes(taskTitle.toLowerCase()))
+          )
+        );
+        if (matchesDeletedTask) {
+          delete existingTimers[k];
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        updates.active_timers = existingTimers;
+        const primary = Object.values(existingTimers)[0];
+        if (primary) {
+          updates.active_timer_start = primary.startTime;
+          updates.active_timer_task = primary.task || deleteField();
+          updates.active_timer_drafter_id = primary.drafterId || deleteField();
+          updates.active_timer_drafter_name = primary.drafterName || deleteField();
+          updates.active_timer_delegated_task_id = primary.delegatedTaskId || deleteField();
+        } else {
+          updates.active_timer_start = deleteField();
+          updates.active_timer_task = deleteField();
+          updates.active_timer_drafter_id = deleteField();
+          updates.active_timer_drafter_name = deleteField();
+          updates.active_timer_delegated_task_id = deleteField();
+        }
+      }
+    } else {
+      const isTimerOnThisTask = Boolean(
+        currentJob.active_timer_start && (
+          currentJob.active_timer_delegated_task_id === taskId ||
+          (taskTitle && currentJob.active_timer_task && currentJob.active_timer_task.toLowerCase().includes(taskTitle.toLowerCase()))
+        )
+      );
+
+      if (isTimerOnThisTask) {
+        updates.active_timer_start = deleteField();
+        updates.active_timer_task = deleteField();
+        updates.active_timer_drafter_id = deleteField();
+        updates.active_timer_drafter_name = deleteField();
+        updates.active_timer_delegated_task_id = deleteField();
+      }
     }
 
     await updateDoc(jobDocRef, updates);

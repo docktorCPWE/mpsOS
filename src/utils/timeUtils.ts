@@ -1,14 +1,350 @@
-import { Job, DelegatedWorkItem, StaffUser, GregDevProjectCard, TimeCardShift } from '../types';
+import { Job, JobActiveTimer, JobPausedTimer, DelegatedWorkItem, StaffUser, GregDevProjectCard, TimeCardShift } from '../types';
 import { isStaffCurrentlyOnline } from '../data/mockData';
 import { isShiftForStaff } from './timeCardExport';
 
 /** Standard hourly billing rate applied when any drafter runs a timer on a job */
 export const STANDARD_DRAFTING_HOURLY_RATE = 85;
 
+export type StaffMatchTarget = { id?: string; name?: string } | string;
+
+/**
+ * Stable map key for storing per-drafter timers inside `job.active_timers` / `job.paused_timers`.
+ */
+export function getTimerKeyForStaff(staff?: StaffMatchTarget | null): string {
+  if (!staff) return '';
+  if (typeof staff === 'string') {
+    const clean = staff.trim();
+    if (!clean) return '';
+    return clean.startsWith('staff-') ? clean : `name_${clean.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+  }
+  if (staff.id && staff.id.trim()) {
+    return staff.id.trim();
+  }
+  const cleanName = (staff.name || '').trim();
+  return cleanName ? `name_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}` : '';
+}
+
+/**
+ * Strict single-person name comparison (avoids false positives between different people or multi-drafter lists).
+ */
+export function doesSingleDrafterNameMatch(rawName: string | undefined | null, staffOrName: StaffMatchTarget | null | undefined): boolean {
+  if (!rawName || !staffOrName) return false;
+  const raw = rawName.toLowerCase().trim();
+  const target = (typeof staffOrName === 'string' ? staffOrName : staffOrName.name || '').toLowerCase().trim();
+  if (!raw || !target) return false;
+  if (raw === target) return true;
+
+  const rawParts = raw.split(/\s+/).filter(Boolean);
+  const targetParts = target.split(/\s+/).filter(Boolean);
+  const rawFirst = rawParts[0] || '';
+  const targetFirst = targetParts[0] || '';
+
+  // If both names include a last name, require matching first AND last names
+  if (rawParts.length >= 2 && targetParts.length >= 2) {
+    return rawFirst === targetFirst && rawParts[rawParts.length - 1] === targetParts[targetParts.length - 1];
+  }
+
+  // If one side is first-name-only (e.g. "Kyle" vs "Kyle Edmonson"), match first token
+  if (rawParts.length === 1 && targetFirst.length >= 2) {
+    return rawFirst === targetFirst;
+  }
+  if (targetParts.length === 1 && rawFirst.length >= 2) {
+    return targetFirst === rawFirst;
+  }
+  return false;
+}
+
+/**
+ * Check if a timer entry (active or paused) belongs to a given staff member (by ID or drafterName).
+ */
+export function doesTimerEntryMatchStaff(
+  entry: { drafterId?: string; drafterName?: string } | undefined | null,
+  staffOrName?: StaffMatchTarget | null
+): boolean {
+  if (!entry || !staffOrName) return false;
+  if (typeof staffOrName === 'object') {
+    if (entry.drafterId && staffOrName.id && entry.drafterId.trim() === staffOrName.id.trim()) {
+      return true;
+    }
+    if (entry.drafterName && doesSingleDrafterNameMatch(entry.drafterName, staffOrName)) {
+      return true;
+    }
+    return false;
+  }
+  const str = staffOrName.trim();
+  if (!str) return false;
+  if (entry.drafterId && entry.drafterId.trim() === str) return true;
+  if (entry.drafterName && doesSingleDrafterNameMatch(entry.drafterName, str)) return true;
+  return false;
+}
+
+/**
+ * Returns the map of all currently running per-drafter timers on a job.
+ * Backwards-compatible with legacy single-timer `active_timer_start` fields when `active_timers` is absent.
+ */
+export function getJobActiveTimersMap(job?: Job | null): Record<string, JobActiveTimer> {
+  if (!job) return {};
+  const result: Record<string, JobActiveTimer> = {};
+
+  if (job.active_timers && typeof job.active_timers === 'object') {
+    for (const [key, entry] of Object.entries(job.active_timers)) {
+      if (!entry || !entry.startTime) continue;
+      const ms = new Date(entry.startTime).getTime();
+      if (Number.isNaN(ms)) continue;
+      const safeKey = key.trim() || getTimerKeyForStaff({ id: entry.drafterId, name: entry.drafterName }) || 'legacy';
+      result[safeKey] = {
+        drafterId: entry.drafterId || safeKey,
+        drafterName: entry.drafterName || '',
+        startTime: entry.startTime,
+        task: entry.task,
+        delegatedTaskId: entry.delegatedTaskId
+      };
+    }
+    return result;
+  }
+
+  // Legacy fallback only when `active_timers` has never been written on this job document
+  if (job.active_timer_start) {
+    const ms = new Date(job.active_timer_start).getTime();
+    if (!Number.isNaN(ms)) {
+      const key =
+        getTimerKeyForStaff({ id: job.active_timer_drafter_id, name: job.active_timer_drafter_name }) ||
+        'legacy';
+      result[key] = {
+        drafterId: job.active_timer_drafter_id || '',
+        drafterName: job.active_timer_drafter_name || '',
+        startTime: job.active_timer_start,
+        task: job.active_timer_task,
+        delegatedTaskId: job.active_timer_delegated_task_id
+      };
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Returns all active timers running on a job as a deduplicated array.
+ */
+export function getJobActiveTimers(job?: Job | null): JobActiveTimer[] {
+  return Object.values(getJobActiveTimersMap(job));
+}
+
+/**
+ * Returns the map of all break-paused per-drafter timers on a job.
+ * Backwards-compatible with legacy `paused_by_break` fields when `paused_timers` is absent.
+ */
+export function getJobPausedTimersMap(job?: Job | null): Record<string, JobPausedTimer> {
+  if (!job) return {};
+  const result: Record<string, JobPausedTimer> = {};
+
+  if (job.paused_timers && typeof job.paused_timers === 'object') {
+    for (const [key, entry] of Object.entries(job.paused_timers)) {
+      if (!entry) continue;
+      const safeKey = key.trim() || getTimerKeyForStaff({ id: entry.drafterId, name: entry.drafterName }) || 'legacy';
+      result[safeKey] = {
+        drafterId: entry.drafterId || safeKey,
+        drafterName: entry.drafterName || '',
+        pausedAt: entry.pausedAt || job.timer_explicit_stop_at || new Date().toISOString(),
+        task: entry.task,
+        delegatedTaskId: entry.delegatedTaskId,
+        elapsedSeconds: entry.elapsedSeconds
+      };
+    }
+    return result;
+  }
+
+  if (job.paused_by_break) {
+    const key =
+      getTimerKeyForStaff({ id: job.paused_timer_drafter_id, name: job.paused_timer_drafter_name }) ||
+      'legacy';
+    result[key] = {
+      drafterId: job.paused_timer_drafter_id || '',
+      drafterName: job.paused_timer_drafter_name || '',
+      pausedAt: job.timer_explicit_stop_at || new Date().toISOString(),
+      task: job.paused_timer_task,
+      delegatedTaskId: job.active_timer_delegated_task_id,
+      elapsedSeconds: job.paused_elapsed_seconds
+    };
+  }
+
+  return result;
+}
+
+export function getJobPausedTimers(job?: Job | null): JobPausedTimer[] {
+  return Object.values(getJobPausedTimersMap(job));
+}
+
+/**
+ * Finds the active timer owned strictly by `staffOrName` on `job`.
+ * Never attributes another drafter's running timer to an assigned drafter.
+ */
+export function getStaffActiveTimerOnJob(
+  job?: Job | null,
+  staffOrName?: StaffMatchTarget | null
+): JobActiveTimer | undefined {
+  if (!job || !staffOrName) return undefined;
+  const timers = getJobActiveTimers(job);
+  for (const timer of timers) {
+    const hasExplicitOwner = Boolean(timer.drafterId || timer.drafterName);
+    if (hasExplicitOwner) {
+      if (doesTimerEntryMatchStaff(timer, staffOrName)) {
+        return timer;
+      }
+    } else {
+      // Ultra-legacy unattributed timer: attribute ONLY to the primary (first) assigned drafter
+      const primaryAssigned = (job.assigned_drafter || '').split(',')[0]?.trim();
+      if (primaryAssigned && doesSingleDrafterNameMatch(primaryAssigned, staffOrName)) {
+        return timer;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Finds the break-paused timer owned strictly by `staffOrName` on `job`.
+ */
+export function getStaffPausedTimerOnJob(
+  job?: Job | null,
+  staffOrName?: StaffMatchTarget | null
+): JobPausedTimer | undefined {
+  if (!job || !staffOrName) return undefined;
+  const paused = getJobPausedTimers(job);
+  for (const entry of paused) {
+    const hasExplicitOwner = Boolean(entry.drafterId || entry.drafterName);
+    if (hasExplicitOwner) {
+      if (doesTimerEntryMatchStaff(entry, staffOrName)) {
+        return entry;
+      }
+    } else {
+      const primaryAssigned = (job.assigned_drafter || '').split(',')[0]?.trim();
+      if (primaryAssigned && doesSingleDrafterNameMatch(primaryAssigned, staffOrName)) {
+        return entry;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns active timers on `job` that belong to OTHER drafters (excluding `staffOrName`).
+ */
+export function getOtherActiveTimersOnJob(
+  job?: Job | null,
+  staffOrName?: StaffMatchTarget | null
+): JobActiveTimer[] {
+  if (!job) return [];
+  const timers = getJobActiveTimers(job);
+  if (!staffOrName) return timers;
+  const ownTimer = getStaffActiveTimerOnJob(job, staffOrName);
+  if (!ownTimer) return timers;
+  return timers.filter(t => t !== ownTimer);
+}
+
+/**
+ * Removes all entries in an active/paused timer map that match `staffOrName`.
+ */
+export function removeStaffFromTimerMap<T extends { drafterId?: string; drafterName?: string }>(
+  map: Record<string, T>,
+  staffOrName: StaffMatchTarget
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  const targetKey = getTimerKeyForStaff(staffOrName);
+  for (const [k, v] of Object.entries(map)) {
+    if (k === targetKey || doesTimerEntryMatchStaff(v, staffOrName)) {
+      continue;
+    }
+    next[k] = v;
+  }
+  return next;
+}
+
+/**
+ * Returns a new Job with updated `active_timers` & `paused_timers` maps and synchronized legacy scalar fields.
+ */
+export function withUpdatedJobTimers(
+  job: Job,
+  nextActiveMap: Record<string, JobActiveTimer>,
+  nextPausedMap: Record<string, JobPausedTimer>,
+  options?: {
+    explicitStops?: Record<string, string>;
+    explicitStopAt?: string;
+    clearGlobalExplicitStop?: boolean;
+  }
+): Job {
+  const activeEntries = Object.values(nextActiveMap);
+  const pausedEntries = Object.values(nextPausedMap);
+  const primaryActive = activeEntries[0];
+  const primaryPaused = pausedEntries[0];
+
+  const nextExplicitStops =
+    options?.explicitStops !== undefined
+      ? options.explicitStops
+      : job.timer_explicit_stops;
+
+  const nextExplicitStopAt = options?.clearGlobalExplicitStop
+    ? undefined
+    : options?.explicitStopAt !== undefined
+    ? options.explicitStopAt
+    : primaryActive
+    ? undefined
+    : job.timer_explicit_stop_at;
+
+  return {
+    ...job,
+    active_timers: nextActiveMap,
+    paused_timers: nextPausedMap,
+    timer_explicit_stops: nextExplicitStops,
+    active_timer_start: primaryActive?.startTime,
+    active_timer_task: primaryActive?.task,
+    active_timer_drafter_id: primaryActive?.drafterId || undefined,
+    active_timer_drafter_name: primaryActive?.drafterName || undefined,
+    active_timer_delegated_task_id: primaryActive?.delegatedTaskId,
+    paused_by_break: pausedEntries.length > 0,
+    paused_timer_task: primaryPaused?.task,
+    paused_timer_drafter_id: primaryPaused?.drafterId || undefined,
+    paused_timer_drafter_name: primaryPaused?.drafterName || undefined,
+    paused_elapsed_seconds: primaryPaused?.elapsedSeconds,
+    timer_explicit_stop_at: nextExplicitStopAt
+  };
+}
+
+/**
+ * Calculate time logged specifically by ONE staff member on a job (completed time_logs + their own active timer).
+ */
+export function calculateStaffSecondsOnJob(
+  job: Job,
+  staffOrName: StaffMatchTarget,
+  nowTimestamp?: number
+): { completedSeconds: number; activeSeconds: number; totalSeconds: number; sessionsCount: number } {
+  const matchingLogs = (job.time_logs || []).filter(log =>
+    doesSingleDrafterNameMatch(log.drafterName, staffOrName)
+  );
+  const completedSeconds = matchingLogs.reduce((sum, log) => sum + (log.durationSeconds || 0), 0);
+
+  let activeSeconds = 0;
+  const ownTimer = getStaffActiveTimerOnJob(job, staffOrName);
+  if (ownTimer?.startTime) {
+    const startMs = new Date(ownTimer.startTime).getTime();
+    if (!Number.isNaN(startMs)) {
+      const currentMs = nowTimestamp || Date.now();
+      activeSeconds = Math.max(0, Math.floor((currentMs - startMs) / 1000));
+    }
+  }
+
+  return {
+    completedSeconds,
+    activeSeconds,
+    totalSeconds: completedSeconds + activeSeconds,
+    sessionsCount: matchingLogs.length
+  };
+}
+
 /**
  * Calculate total seconds worked on a specific delegated work item.
  * Combines task.workedSeconds, any time logs explicitly tagged with task.id or matching task title,
- * and any currently running active timer specifically on this task.
+ * and any currently running active timer(s) specifically on this task.
  */
 export function calculateDelegatedTaskWorkedSeconds(
   task: DelegatedWorkItem,
@@ -35,19 +371,21 @@ export function calculateDelegatedTaskWorkedSeconds(
     return Math.max(0, seconds);
   }
 
-  // Active timer on task directly
-  if (task.activeTimerStart) {
+  const currentMs = nowTimestamp || Date.now();
+  const jobTaskTimers = getJobActiveTimers(job).filter(t => t.delegatedTaskId === task.id);
+
+  if (jobTaskTimers.length > 0) {
+    for (const timer of jobTaskTimers) {
+      const startMs = new Date(timer.startTime).getTime();
+      if (!Number.isNaN(startMs)) {
+        seconds += Math.max(0, Math.floor((currentMs - startMs) / 1000));
+      }
+    }
+  } else if (task.activeTimerStart) {
     const startMs = new Date(task.activeTimerStart).getTime();
-    const currentMs = nowTimestamp || Date.now();
-    seconds += Math.max(0, Math.floor((currentMs - startMs) / 1000));
-  } else if (
-    job &&
-    job.active_timer_start &&
-    job.active_timer_delegated_task_id === task.id
-  ) {
-    const startMs = new Date(job.active_timer_start).getTime();
-    const currentMs = nowTimestamp || Date.now();
-    seconds += Math.max(0, Math.floor((currentMs - startMs) / 1000));
+    if (!Number.isNaN(startMs)) {
+      seconds += Math.max(0, Math.floor((currentMs - startMs) / 1000));
+    }
   }
 
   return Math.max(0, seconds);
@@ -80,7 +418,7 @@ export function formatSecondsToReadable(seconds: number): string {
 }
 
 /**
- * Calculate total logged seconds for a job, including completed logs and currently running timer if active.
+ * Calculate total logged seconds for a job, including completed logs and ALL currently running concurrent timers.
  */
 export function calculateJobTotalSeconds(job: Job, nowTimestamp?: number): number {
   let completedSeconds = (job.time_logs || []).reduce(
@@ -94,10 +432,12 @@ export function calculateJobTotalSeconds(job: Job, nowTimestamp?: number): numbe
   }
 
   let activeSeconds = 0;
-  if (job.active_timer_start) {
-    const startMs = new Date(job.active_timer_start).getTime();
-    const currentMs = nowTimestamp || Date.now();
-    activeSeconds = Math.max(0, Math.floor((currentMs - startMs) / 1000));
+  const currentMs = nowTimestamp || Date.now();
+  for (const timer of getJobActiveTimers(job)) {
+    const startMs = new Date(timer.startTime).getTime();
+    if (!Number.isNaN(startMs)) {
+      activeSeconds += Math.max(0, Math.floor((currentMs - startMs) / 1000));
+    }
   }
 
   return Math.max(0, completedSeconds + activeSeconds);
@@ -144,11 +484,13 @@ export function calculateJobBillableAmount(job: Job, nowTimestamp?: number): num
   }
 
   let activeBillable = 0;
-  if (job.active_timer_start) {
-    const startMs = new Date(job.active_timer_start).getTime();
-    const currentMs = nowTimestamp || Date.now();
-    const activeSec = Math.max(0, Math.floor((currentMs - startMs) / 1000));
-    activeBillable = (activeSec / 3600) * defaultRate;
+  const currentMs = nowTimestamp || Date.now();
+  for (const timer of getJobActiveTimers(job)) {
+    const startMs = new Date(timer.startTime).getTime();
+    if (!Number.isNaN(startMs)) {
+      const activeSec = Math.max(0, Math.floor((currentMs - startMs) / 1000));
+      activeBillable += (activeSec / 3600) * defaultRate;
+    }
   }
 
   return Math.max(0, Math.round((completedBillable + activeBillable) * 100) / 100);
@@ -409,74 +751,63 @@ export function getStaffActiveWork(
       }
 
       if (isTaskOpen && !runningTaskItem) {
+        const staffJobTimerForTask = getJobActiveTimers(job).find(
+          t => t.delegatedTaskId === task.id && doesTimerEntryMatchStaff(t, staff)
+        );
         const taskTimerStart =
-          task.activeTimerStart ||
-          (job.active_timer_start && job.active_timer_delegated_task_id === task.id
-            ? job.active_timer_start
+          staffJobTimerForTask?.startTime ||
+          (task.activeTimerStart && (
+            task.activeTimerDrafterName
+              ? doesSingleDrafterNameMatch(task.activeTimerDrafterName, staff)
+              : isAssignedToStaff
+          )
+            ? task.activeTimerStart
             : undefined);
 
         if (taskTimerStart) {
-          const isRunningByStaff =
-            (job.active_timer_drafter_id && job.active_timer_drafter_id === staff.id) ||
-            (task.activeTimerDrafterName && matchesStaffName(task.activeTimerDrafterName, staff)) ||
-            (job.active_timer_drafter_name && matchesStaffName(job.active_timer_drafter_name, staff)) ||
-            isAssignedToStaff;
-
-          if (isRunningByStaff) {
-            const startMs = new Date(taskTimerStart).getTime();
-            const elapsed = isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowTimestamp - startMs) / 1000));
-            runningTaskItem = {
-              kind: 'delegated_task',
-              label: `${job.job_number} — ${task.componentTitle}`,
-              sublabel: job.customer_name,
-              jobId: job.id,
-              startTime: taskTimerStart,
-              elapsedSeconds: elapsed,
-              isPaused: false
-            };
-          }
+          const startMs = new Date(taskTimerStart).getTime();
+          const elapsed = isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowTimestamp - startMs) / 1000));
+          runningTaskItem = {
+            kind: 'delegated_task',
+            label: `${job.job_number} — ${task.componentTitle}`,
+            sublabel: job.customer_name,
+            jobId: job.id,
+            startTime: taskTimerStart,
+            elapsedSeconds: elapsed,
+            isPaused: false
+          };
         }
       }
     }
 
-    // Check active running job-level timer for this staff member
-    if (!runningJobItem && job.active_timer_start) {
-      const hasExplicitDrafter = Boolean(job.active_timer_drafter_id || job.active_timer_drafter_name);
-      const isRunningForStaff =
-        (Boolean(job.active_timer_drafter_id) && job.active_timer_drafter_id === staff.id) ||
-        (Boolean(job.active_timer_drafter_name) && matchesStaffName(job.active_timer_drafter_name, staff)) ||
-        (!hasExplicitDrafter && matchesStaffName(job.assigned_drafter, staff));
-
-      if (isRunningForStaff) {
-        const startMs = new Date(job.active_timer_start).getTime();
+    // Check active running job-level timer strictly owned by this staff member
+    if (!runningJobItem) {
+      const staffTimer = getStaffActiveTimerOnJob(job, staff);
+      if (staffTimer?.startTime) {
+        const startMs = new Date(staffTimer.startTime).getTime();
         const elapsed = isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowTimestamp - startMs) / 1000));
         runningJobItem = {
           kind: 'job',
           label: `${job.job_number} (${job.customer_name})`,
-          sublabel: job.active_timer_task || job.current_status,
+          sublabel: staffTimer.task || job.current_status,
           jobId: job.id,
-          startTime: job.active_timer_start,
+          startTime: staffTimer.startTime,
           elapsedSeconds: elapsed,
           isPaused: false
         };
       }
     }
 
-    // Check paused-on-break timer for this staff member
-    if (!pausedJobItem && job.paused_by_break) {
-      const hasExplicitPausedDrafter = Boolean(job.paused_timer_drafter_id || job.paused_timer_drafter_name);
-      const isPausedForStaff =
-        (Boolean(job.paused_timer_drafter_id) && job.paused_timer_drafter_id === staff.id) ||
-        (Boolean(job.paused_timer_drafter_name) && matchesStaffName(job.paused_timer_drafter_name, staff)) ||
-        (!hasExplicitPausedDrafter && matchesStaffName(job.assigned_drafter, staff));
-
-      if (isPausedForStaff) {
+    // Check paused-on-break timer strictly owned by this staff member
+    if (!pausedJobItem) {
+      const staffPaused = getStaffPausedTimerOnJob(job, staff);
+      if (staffPaused) {
         pausedJobItem = {
           kind: 'job',
           label: `${job.job_number} (${job.customer_name})`,
-          sublabel: job.paused_timer_task || 'Paused on Break',
+          sublabel: staffPaused.task || 'Paused on Break',
           jobId: job.id,
-          elapsedSeconds: job.paused_elapsed_seconds || 0,
+          elapsedSeconds: staffPaused.elapsedSeconds || 0,
           isPaused: true
         };
       }
@@ -543,6 +874,7 @@ export const JOB_TIMER_INTENTS_STORAGE_KEY = 'myplanstore_job_timer_intents_v1';
 export type JobTimerIntent =
   | {
       state: 'running';
+      drafterKey?: string;
       active_timer_start: string;
       active_timer_task?: string;
       active_timer_drafter_id?: string;
@@ -552,6 +884,7 @@ export type JobTimerIntent =
     }
   | {
       state: 'stopped';
+      drafterKey?: string;
       stoppedAt: string;
       pausedByBreak?: boolean;
       paused_timer_task?: string;

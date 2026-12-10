@@ -27,6 +27,9 @@
         "hourly_rate": { "type": "number", "description": "Hourly billing rate for drafting services" },
         "is_archived": { "type": "boolean", "description": "Flag indicating if job is archived" },
         "target_completion_date": { "type": "string", "description": "Estimated or target completion ISO date" },
+        "active_timers": { "type": "object", "description": "Map of currently active per-drafter timers keyed by staff ID so multiple drafters can track time concurrently on the same job" },
+        "paused_timers": { "type": "object", "description": "Map of break-paused per-drafter timers keyed by staff ID" },
+        "timer_explicit_stops": { "type": "object", "description": "Map of per-drafter explicit stop ISO timestamps keyed by staff ID" },
         "created_at": { "type": "string", "description": "Creation timestamp ISO string" },
         "updated_at": { "type": "string", "description": "Last updated timestamp ISO string" }
       },

@@ -8,7 +8,7 @@ import {
 import { Job, StaffUser, InvoiceStatus, EmailTemplate, AppNotification, TimeLog, JobPhase, AdditionalBillingCategory, CustomJobCharge } from '../types';
 import { calculateBusinessDueDate, applyInvoiceStatusTransition, isJasonApproved } from '../utils/invoiceWorkflow';
 import { generateInvoicePDF, triggerDownloadBlob } from '../utils/pdfGenerator';
-import { formatSecondsToReadable } from '../utils/timeUtils';
+import { formatSecondsToReadable, getJobActiveTimers } from '../utils/timeUtils';
 import { getLocalDateString } from '../utils/timeCardExport';
 import { canUserAddCustomJobCharge } from '../data/mockData';
 
@@ -182,10 +182,13 @@ export const OfficialInvoiceModal: React.FC<OfficialInvoiceModalProps> = ({
   }, 0);
   const savedLogsHours = savedLogsSeconds / 3600;
 
-  // Include live in-progress timer session so invoice preview reflects real-time total mid-job
-  const activeTimerSeconds = job.active_timer_start
-    ? Math.max(0, Math.floor((nowTimestamp - new Date(job.active_timer_start).getTime()) / 1000))
-    : 0;
+  // Include all live in-progress concurrent timer sessions so invoice preview reflects real-time total mid-job
+  const activeTimers = getJobActiveTimers(job);
+  const activeTimerSeconds = activeTimers.reduce((sum, entry) => {
+    const startMs = new Date(entry.startTime).getTime();
+    if (Number.isNaN(startMs)) return sum;
+    return sum + Math.max(0, Math.floor((nowTimestamp - startMs) / 1000));
+  }, 0);
   const activeTimerHours = activeTimerSeconds / 3600;
   const activeTimerBillable = Math.round((activeTimerHours * effectiveHourlyRate) * 100) / 100;
 
@@ -1997,32 +2000,39 @@ My Plan Store`,
                         );
                       })}
 
-                      {/* Live In-Progress Timer Session Row */}
-                      {activeTimerSeconds > 0 && (
-                        <tr className="text-emerald-900 text-[11px] bg-emerald-50/70 border-t border-emerald-200">
-                          <td className="py-2 px-3 pl-5">
-                            <span className="font-bold text-emerald-900 inline-flex items-center gap-1.5">
-                              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0 print:hidden" />
-                              <span>In Progress (Active Timer): {job.active_timer_task || `Drafting ${job.current_status}`}</span>
-                            </span>
-                            <span className="text-emerald-700 font-mono text-[10px] ml-2">
-                              ({formatSecondsToReadable(activeTimerSeconds)} elapsed)
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 text-center text-emerald-800 font-mono text-[10px]">
-                            {job.active_timer_drafter_name || assignedDrafter.split(',')[0]}
-                          </td>
-                          <td className="py-2 px-3 text-center font-mono font-bold text-[10px] text-emerald-800">
-                            {activeTimerHours.toFixed(2)} hrs
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono text-[10px] text-emerald-700">
-                            ${effectiveHourlyRate.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-emerald-900">
-                            ${activeTimerBillable.toFixed(2)}
-                          </td>
-                        </tr>
-                      )}
+                      {/* Live In-Progress Timer Session Row(s) — one per concurrent active drafter */}
+                      {activeTimers.map((entry, idx) => {
+                        const startMs = new Date(entry.startTime).getTime();
+                        const entrySeconds = Number.isNaN(startMs) ? 0 : Math.max(0, Math.floor((nowTimestamp - startMs) / 1000));
+                        if (entrySeconds <= 0) return null;
+                        const entryHours = entrySeconds / 3600;
+                        const entryBillable = Math.round((entryHours * effectiveHourlyRate) * 100) / 100;
+                        return (
+                          <tr key={`live-timer-${entry.drafterId || entry.drafterName}-${idx}`} className="text-emerald-900 text-[11px] bg-emerald-50/70 border-t border-emerald-200">
+                            <td className="py-2 px-3 pl-5">
+                              <span className="font-bold text-emerald-900 inline-flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0 print:hidden" />
+                                <span>In Progress (Active Timer): {entry.task || `Drafting ${job.current_status}`}</span>
+                              </span>
+                              <span className="text-emerald-700 font-mono text-[10px] ml-2">
+                                ({formatSecondsToReadable(entrySeconds)} elapsed)
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-center text-emerald-800 font-mono text-[10px]">
+                              {entry.drafterName || assignedDrafter.split(',')[0]}
+                            </td>
+                            <td className="py-2 px-3 text-center font-mono font-bold text-[10px] text-emerald-800">
+                              {entryHours.toFixed(2)} hrs
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono text-[10px] text-emerald-700">
+                              ${effectiveHourlyRate.toFixed(2)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-bold text-emerald-900">
+                              ${entryBillable.toFixed(2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
 
                       {/* Separate Line Item(s) for Custom Job Charges (when used) */}
                       {customCharges.length > 0 && customCharges.map((charge) => (

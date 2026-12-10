@@ -499,6 +499,11 @@ export interface Job {
   time_logs?: TimeLog[];
   delegated_tasks?: DelegatedWorkItem[];
   version_snapshots?: JobVersionSnapshot[];
+  // Multi-drafter concurrent active & break-paused timers (keyed by staff ID / normalized key)
+  active_timers?: Record<string, JobActiveTimer>;
+  paused_timers?: Record<string, JobPausedTimer>;
+  timer_explicit_stops?: Record<string, string>; // Per-drafter explicit stop ISO timestamps
+  // Legacy single-timer scalar fields (kept synced as backwards-compatible projection of primary active timer)
   active_timer_start?: string; // ISO string if timer is currently running
   active_timer_task?: string;  // Note for current active session
   active_timer_drafter_id?: string;
@@ -513,6 +518,23 @@ export interface Job {
   comments: JobComment[];
   deliverables: DeliverableFile[];
   audit_logs: AuditLog[];
+}
+
+export interface JobActiveTimer {
+  drafterId: string;
+  drafterName: string;
+  startTime: string; // ISO string
+  task?: string;
+  delegatedTaskId?: string;
+}
+
+export interface JobPausedTimer {
+  drafterId: string;
+  drafterName: string;
+  pausedAt: string; // ISO string
+  task?: string;
+  delegatedTaskId?: string;
+  elapsedSeconds?: number;
 }
 
 export interface EmailAttachment {

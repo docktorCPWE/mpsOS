@@ -2,7 +2,19 @@ import React, { useState, useEffect } from 'react';
 import { Kanban, Grid, List, Search, Filter, AlertTriangle, Layers, Plus, CheckCircle2, Clock, ShieldAlert, ArrowRight, Download, DollarSign, Play, Square, FileSpreadsheet, X, Share2, ListTodo, Paperclip, CheckCircle, UserCheck, Sparkles, FileText, ChevronDown, ChevronUp, User, ExternalLink, Users, Briefcase, Activity, Lock, RotateCcw, Archive, Hammer, Building, MapPin, Mail, Phone, Edit3, Pin, BookmarkCheck, Check, Eye, FolderOpen, Globe, ArrowUpDown, ArrowUp, ArrowDown, Calendar, Trash2, LifeBuoy } from 'lucide-react';
 import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDevTimeEntry, TaskAttachment } from '../types';
 import { JobCard } from './JobCard';
-import { calculateJobTotalSeconds, calculateJobGrossInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
+import {
+  calculateJobTotalSeconds,
+  calculateJobGrossInvoiceAmount,
+  calculateStaffSecondsOnJob,
+  formatSecondsToReadable,
+  formatSecondsToHHMMSS,
+  exportInvoicingCSV,
+  calculateDelegatedTaskWorkedSeconds,
+  getJobActiveTimers,
+  getStaffActiveTimerOnJob,
+  getOtherActiveTimersOnJob,
+  doesTimerEntryMatchStaff
+} from '../utils/timeUtils';
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, isJobArchived, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, doesNameMatchStaff, isStaffDeleted, canUserViewFinancials } from '../data/mockData';
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
 import { RequestRevisionModal } from './RequestRevisionModal';
@@ -271,37 +283,45 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
     );
   };
 
-  // Check if a timer is running for a delegated task
+  // Check if a timer is running for a delegated task (supports concurrent multi-drafter timers)
   const isTaskTimerRunning = (task: DelegatedWorkItem, parentJob?: Job): boolean => {
     const isRevisionReq = task.status === 'Revision Requested' || Boolean(task.revisionRequested);
     // A completed or reviewed task can NEVER have a running timer (unless sent back for revisions)
     if (!isRevisionReq && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt))) {
       return false;
     }
-    if (!parentJob || !parentJob.active_timer_start) {
+    if (!parentJob) {
       return false;
     }
-    // If parent job specifies which delegated task is active, it MUST match this exact task ID
-    if (parentJob.active_timer_delegated_task_id) {
-      return String(parentJob.active_timer_delegated_task_id).trim() === String(task.id).trim();
+    const activeTimers = getJobActiveTimers(parentJob);
+    if (activeTimers.length === 0) {
+      return false;
     }
-    // If the task itself has an active timer start recorded
+    if (activeTimers.some(t => t.delegatedTaskId && String(t.delegatedTaskId).trim() === String(task.id).trim())) {
+      return true;
+    }
     if (task.activeTimerStart) {
       return true;
     }
-    // Ephemeral active delegated task ID
     if (activeDelegatedTaskId && String(activeDelegatedTaskId).trim() === String(task.id).trim()) {
-      return true;
+      const myTimer = getStaffActiveTimerOnJob(parentJob, currentStaff);
+      if (myTimer && (!myTimer.delegatedTaskId || String(myTimer.delegatedTaskId).trim() === String(task.id).trim())) {
+        return true;
+      }
     }
     return false;
   };
 
   // Live timer elapsed text for a delegated task
   const getTaskElapsedTime = (task: DelegatedWorkItem, parentJob?: Job): string | null => {
-    if (!isTaskTimerRunning(task, parentJob)) return null;
-    const startMs = parentJob?.active_timer_start 
-      ? new Date(parentJob.active_timer_start).getTime() 
-      : (nowTimestamp || Date.now());
+    if (!isTaskTimerRunning(task, parentJob) || !parentJob) return null;
+    const activeTimers = getJobActiveTimers(parentJob);
+    const matchingEntry =
+      activeTimers.find(t => t.delegatedTaskId && String(t.delegatedTaskId).trim() === String(task.id).trim()) ||
+      getStaffActiveTimerOnJob(parentJob, currentStaff) ||
+      activeTimers[0];
+    const startIso = matchingEntry?.startTime || task.activeTimerStart;
+    const startMs = startIso ? new Date(startIso).getTime() : (nowTimestamp || Date.now());
     const elapsedSeconds = Math.max(0, Math.floor(((nowTimestamp || Date.now()) - startMs) / 1000));
     return formatSecondsToHHMMSS(elapsedSeconds);
   };
@@ -454,6 +474,14 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       });
     });
 
+    // 6. Currently active timer drafters (so anyone actively working on the plan is always listed)
+    getJobActiveTimers(job).forEach(entry => {
+      if (entry.drafterName) {
+        const c = canonicalizeDrafterName(entry.drafterName);
+        if (c) namesSet.add(c);
+      }
+    });
+
     return Array.from(namesSet).filter(Boolean);
   };
 
@@ -487,7 +515,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       matchesDrafter(t.assignedTo)
     );
     const activeTasks = delegatedTasks.filter(t => t.status !== 'Completed' || (t.status === 'Completed' && !t.isReviewed));
-    const hasActiveTimer = relevantJobs.some(j => Boolean(j.active_timer_start));
+    const hasActiveTimer = activeJobs.some(j => Boolean(getStaffActiveTimerOnJob(j, drafterName)));
 
     return {
       projectCount: relevantJobs.length,
@@ -630,8 +658,14 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
   // Time & Invoicing Aggregate Calculations
   const totalTrackedSeconds = filteredJobs.reduce((acc, j) => acc + calculateJobTotalSeconds(j, nowTimestamp), 0);
+  const myTotalTrackedSeconds = filteredJobs.reduce(
+    (acc, j) => acc + calculateStaffSecondsOnJob(j, currentStaff, nowTimestamp).totalSeconds,
+    0
+  );
   const totalInvoicingValue = filteredJobs.reduce((acc, j) => acc + calculateJobGrossInvoiceAmount(j, nowTimestamp), 0);
-  const runningTimers = filteredJobs.filter(j => j.active_timer_start);
+  const myRunningTimers = filteredJobs.filter(j => Boolean(getStaffActiveTimerOnJob(j, currentStaff)));
+  const allRunningTimerEntriesCount = filteredJobs.reduce((sum, j) => sum + getJobActiveTimers(j).length, 0);
+  const otherTeamRunningCount = filteredJobs.reduce((sum, j) => sum + getOtherActiveTimersOnJob(j, currentStaff).length, 0);
 
   const activeDrafterStaff = effectiveStaff.find(s => s.name.toLowerCase() === activeDrafterTarget.toLowerCase()) || (isIndividualDrafter ? currentStaff : undefined);
   const activeDrafterStats = activeDrafterTarget !== 'all' ? getDrafterStats(activeDrafterTarget) : null;
@@ -997,10 +1031,17 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
         {/* Metric 1: Total Logged Time */}
         <div className="bg-gradient-to-br from-slate-900 to-slate-800 text-white p-4 rounded-xl shadow-xs flex items-center justify-between border border-slate-700">
           <div>
-            <div className="text-[10px] font-mono uppercase text-slate-400 font-semibold">Total Logged Time</div>
-            <div className="text-xl font-bold font-mono mt-0.5 text-emerald-400">
-              {formatSecondsToReadable(totalTrackedSeconds)}
+            <div className="text-[10px] font-mono uppercase text-slate-400 font-semibold">
+              {isIndividualDrafter ? 'My Logged CAD Time' : 'Total Logged Time (All Drafters)'}
             </div>
+            <div className="text-xl font-bold font-mono mt-0.5 text-emerald-400">
+              {formatSecondsToReadable(isIndividualDrafter ? myTotalTrackedSeconds : totalTrackedSeconds)}
+            </div>
+            {isIndividualDrafter && (
+              <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                All Drafters Total: {formatSecondsToReadable(totalTrackedSeconds)}
+              </div>
+            )}
           </div>
           <div className="bg-slate-700/60 p-2.5 rounded-lg border border-slate-600">
             <Clock className="w-5 h-5 text-emerald-400" />
@@ -1023,13 +1064,20 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
         {/* Metric 3: Active Live Timers & Projects */}
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
           <div>
-            <div className="text-[10px] font-mono uppercase text-slate-400 font-semibold">Active Live Timers</div>
+            <div className="text-[10px] font-mono uppercase text-slate-400 font-semibold">
+              {isIndividualDrafter ? 'My Active Timers' : 'Active Live Timers'}
+            </div>
             <div className="text-xl font-bold font-mono mt-0.5 text-slate-800 flex items-center gap-2">
-              <span>{runningTimers.length} Active</span>
-              {runningTimers.length > 0 && (
+              <span>{isIndividualDrafter ? myRunningTimers.length : allRunningTimerEntriesCount} Active</span>
+              {(isIndividualDrafter ? myRunningTimers.length : allRunningTimerEntriesCount) > 0 && (
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-ping"></span>
               )}
             </div>
+            {isIndividualDrafter && otherTeamRunningCount > 0 && (
+              <div className="text-[10px] text-sky-700 font-semibold mt-0.5">
+                {otherTeamRunningCount} other drafter timer{otherTeamRunningCount === 1 ? '' : 's'} active on shared plans
+              </div>
+            )}
           </div>
           
           <div className="text-right">
@@ -2391,10 +2439,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   <span className="text-[10px] bg-blue-500/20 text-blue-300 border border-blue-400/30 px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider">
                     {drafterScopeFilter === 'all' ? 'All Company Plans' : 'My Touched Plans'}
                   </span>
-                  {runningTimers.length > 0 && (
+                  {myRunningTimers.length > 0 && (
                     <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded-full font-bold flex items-center gap-1">
                       <Clock className="w-3 h-3 text-emerald-400 animate-spin" />
-                      Timer Active
+                      Your Timer Active
                     </span>
                   )}
                 </div>
@@ -2421,8 +2469,8 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 <span className="text-sm font-bold text-indigo-300 font-mono">{myAssignedTasks.length} Components</span>
               </div>
               <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl px-3.5 py-2 text-xs">
-                <span className="text-slate-400 block text-[10px] uppercase font-bold">Logged CAD Time</span>
-                <span className="text-sm font-bold text-emerald-400 font-mono">{formatSecondsToReadable(totalTrackedSeconds)}</span>
+                <span className="text-slate-400 block text-[10px] uppercase font-bold">My CAD Time</span>
+                <span className="text-sm font-bold text-emerald-400 font-mono">{formatSecondsToReadable(myTotalTrackedSeconds)}</span>
               </div>
               {renderProjectViewControls()}
             </div>
@@ -2795,8 +2843,18 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                 {/* Column Job Cards List */}
                 <div className="space-y-3 overflow-y-auto flex-1 pr-1">
                   {phaseJobs.map((job) => {
-                    const isRunning = Boolean(job.active_timer_start);
+                    const allActiveTimers = getJobActiveTimers(job);
+                    const myActiveTimer = getStaffActiveTimerOnJob(job, currentStaff);
+                    const otherActiveTimers = getOtherActiveTimersOnJob(job, currentStaff);
+                    const isMyTimerRunning = Boolean(myActiveTimer);
+                    const hasOtherActiveTimers = otherActiveTimers.length > 0;
+                    const anyTimerRunning = allActiveTimers.length > 0;
+                    const otherActiveNames = otherActiveTimers.map(t => t.drafterName).join(', ');
+                    const myActiveSessionSecs = myActiveTimer?.startTime
+                      ? Math.max(0, Math.floor((nowTimestamp - new Date(myActiveTimer.startTime).getTime()) / 1000))
+                      : 0;
                     const jobSecs = calculateJobTotalSeconds(job, nowTimestamp);
+                    const myJobStats = calculateStaffSecondsOnJob(job, currentStaff, nowTimestamp);
                     const jobBillable = calculateJobGrossInvoiceAmount(job, nowTimestamp);
                     const jobRate = job.hourly_rate || 85;
                     const delegatedCount = (job.delegated_tasks || []).length;
@@ -2805,7 +2863,13 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       <div
                         key={job.id}
                         className={`bg-white p-4 rounded-xl border shadow-xs hover:shadow-md transition space-y-2.5 ${
-                          isRunning ? 'border-emerald-400 bg-emerald-50/20' : job.roadblock ? 'border-red-300 bg-red-50/30' : 'border-slate-200 hover:border-blue-400'
+                          isMyTimerRunning
+                            ? 'border-emerald-400 bg-emerald-50/20'
+                            : hasOtherActiveTimers
+                            ? 'border-sky-300 bg-sky-50/20'
+                            : job.roadblock
+                            ? 'border-red-300 bg-red-50/30'
+                            : 'border-slate-200 hover:border-blue-400'
                         }`}
                       >
                         <div className="flex justify-between items-start gap-1 flex-wrap">
@@ -2826,11 +2890,19 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1">
-                            {isRunning ? (
+                          <div className="flex items-center gap-1 flex-wrap justify-end">
+                            {isMyTimerRunning ? (
                               <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded font-bold flex items-center gap-1 animate-pulse">
                                 <Clock className="w-3 h-3 text-emerald-600 animate-spin" />
-                                Timer Active
+                                Your Timer
+                              </span>
+                            ) : hasOtherActiveTimers ? (
+                              <span
+                                className="text-[10px] bg-sky-100 text-sky-900 border border-sky-200 px-1.5 py-0.5 rounded font-bold flex items-center gap-1 max-w-[165px]"
+                                title={`Actively working: ${otherActiveNames}`}
+                              >
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                                <span className="truncate">Active: {otherActiveNames}</span>
                               </span>
                             ) : job.roadblock ? (
                               <span className="text-[10px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded font-bold flex items-center gap-1">
@@ -2900,6 +2972,13 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                             <span className="truncate">{job.assigned_drafter}</span>
                           </p>
 
+                          {isMyTimerRunning && hasOtherActiveTimers && (
+                            <p className="text-[10px] text-sky-700 font-semibold flex items-center gap-1 mt-1 truncate" title={`Also working now: ${otherActiveNames}`}>
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                              <span className="truncate">Also active: {otherActiveNames}</span>
+                            </p>
+                          )}
+
                           {delegatedCount > 0 && (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded mt-1">
                               <ListTodo className="w-3 h-3" />
@@ -2952,21 +3031,37 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           </div>
                         </div>
 
-                        {/* Kanban Quick Timer Control */}
-                        <div className={`p-2 rounded-lg border flex items-center justify-between text-[11px] transition ${
-                          isRunning ? 'bg-emerald-50/80 border-emerald-300' : 'bg-slate-50 border-slate-200'
+                        {/* Kanban Quick Timer Control (strictly scoped to currentStaff) */}
+                        <div className={`p-2 rounded-lg border flex items-center justify-between gap-2 text-[11px] transition ${
+                          isMyTimerRunning
+                            ? 'bg-emerald-50/80 border-emerald-300'
+                            : hasOtherActiveTimers
+                            ? 'bg-sky-50/60 border-sky-200'
+                            : 'bg-slate-50 border-slate-200'
                         }`}>
-                          <div>
-                            <span className="text-[10px] text-slate-400 font-mono block uppercase">Logged</span>
-                            <span className={`font-mono font-bold ${isRunning ? 'text-emerald-700' : 'text-slate-800'}`}>
-                              {isRunning ? formatSecondsToHHMMSS(jobSecs) : formatSecondsToReadable(jobSecs)}
+                          <div className="min-w-0">
+                            <span className="text-[9px] text-slate-400 font-mono block uppercase">
+                              {isMyTimerRunning ? 'Your Session' : 'Project Total'}
                             </span>
+                            <span className={`font-mono font-bold block ${isMyTimerRunning ? 'text-emerald-700' : 'text-slate-800'}`}>
+                              {isMyTimerRunning ? formatSecondsToHHMMSS(myActiveSessionSecs) : formatSecondsToReadable(jobSecs)}
+                            </span>
+                            {isMyTimerRunning ? (
+                              <span className="text-[9px] text-slate-500 font-mono block">
+                                Total: {formatSecondsToReadable(jobSecs)}
+                              </span>
+                            ) : (myJobStats.totalSeconds > 0 || isIndividualDrafter) ? (
+                              <span className="text-[9px] text-slate-500 font-mono block">
+                                Yours: {formatSecondsToReadable(myJobStats.totalSeconds)}
+                              </span>
+                            ) : null}
                           </div>
                           <div>
-                            {isRunning ? (
+                            {isMyTimerRunning ? (
                               <button
                                 onClick={(e) => { e.stopPropagation(); onStopTimer(job.id); }}
                                 className="bg-red-600 hover:bg-red-700 text-white font-bold px-2.5 py-1 rounded text-[10px] flex items-center gap-1 cursor-pointer shadow-2xs animate-pulse"
+                                title="Stop your live drafting timer"
                               >
                                 <Square className="w-3 h-3 fill-white" />
                                 Stop
@@ -2975,6 +3070,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                               <button
                                 onClick={(e) => { e.stopPropagation(); onStartTimer(job.id); }}
                                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-[10px] flex items-center gap-1 cursor-pointer shadow-2xs"
+                                title={hasOtherActiveTimers ? 'Start your own timer alongside active drafter(s)' : 'Start your drafting timer'}
                               >
                                 <Play className="w-3 h-3 fill-white" />
                                 Start
@@ -2985,13 +3081,13 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
 
                         <div className="pt-1 flex justify-between items-center text-[10px] text-slate-400">
                           {canAccessFinancials ? (
-                            <span className={`font-mono font-semibold flex items-center gap-1 ${isRunning ? 'text-emerald-600 font-bold' : 'text-emerald-700'}`}>
-                              {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />}
+                            <span className={`font-mono font-semibold flex items-center gap-1 ${anyTimerRunning ? 'text-emerald-600 font-bold' : 'text-emerald-700'}`}>
+                              {anyTimerRunning && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />}
                               <span>${jobBillable.toFixed(2)}</span>
                               <span className="text-[9px] text-slate-400 font-normal">@{jobRate}/hr</span>
                             </span>
                           ) : (
-                            <span>{(job.time_logs || []).length} sessions</span>
+                            <span>{(job.time_logs || []).length} project sessions</span>
                           )}
                           <div className="flex items-center gap-2">
                             {canDelete && (
@@ -3036,8 +3132,18 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
       {viewMode === 'list' && (
         <div className="space-y-3">
           {filteredJobs.map((job) => {
-            const isRunning = Boolean(job.active_timer_start);
+            const allActiveTimers = getJobActiveTimers(job);
+            const myActiveTimer = getStaffActiveTimerOnJob(job, currentStaff);
+            const otherActiveTimers = getOtherActiveTimersOnJob(job, currentStaff);
+            const isMyTimerRunning = Boolean(myActiveTimer);
+            const hasOtherActiveTimers = otherActiveTimers.length > 0;
+            const anyTimerRunning = allActiveTimers.length > 0;
+            const otherActiveNames = otherActiveTimers.map(t => t.drafterName).join(', ');
+            const myActiveSessionSecs = myActiveTimer?.startTime
+              ? Math.max(0, Math.floor((nowTimestamp - new Date(myActiveTimer.startTime).getTime()) / 1000))
+              : 0;
             const totalSecs = calculateJobTotalSeconds(job, nowTimestamp);
+            const myJobStats = calculateStaffSecondsOnJob(job, currentStaff, nowTimestamp);
             const billable = calculateJobGrossInvoiceAmount(job, nowTimestamp);
             const jobRate = job.hourly_rate || 85;
             const delegatedTasks = job.delegated_tasks || [];
@@ -3046,8 +3152,10 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
               <div
                 key={`list-${job.id}`}
                 className={`bg-white rounded-2xl border p-4 sm:p-5 transition-all shadow-xs hover:shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
-                  isRunning
+                  isMyTimerRunning
                     ? 'border-emerald-400 ring-2 ring-emerald-300/40 bg-gradient-to-r from-emerald-50/30 via-white to-white'
+                    : hasOtherActiveTimers
+                    ? 'border-sky-300 ring-1 ring-sky-200/60 bg-gradient-to-r from-sky-50/25 via-white to-white'
                     : job.roadblock
                     ? 'border-red-300 ring-1 ring-red-200/50 bg-gradient-to-r from-red-50/20 via-white to-white'
                     : 'border-slate-200/90 hover:border-blue-300'
@@ -3074,13 +3182,25 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       </span>
                     )}
 
-                    {isRunning ? (
+                    {isMyTimerRunning && (
                       <span className="text-[11px] bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1.5 animate-pulse">
                         <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
                         <Clock className="w-3.5 h-3.5 text-emerald-700 animate-spin" />
-                        <span>TIMER ACTIVE</span>
+                        <span>YOUR TIMER ACTIVE</span>
                       </span>
-                    ) : job.roadblock ? (
+                    )}
+
+                    {hasOtherActiveTimers && (
+                      <span
+                        className="text-[11px] bg-sky-100 text-sky-900 border border-sky-300 font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1.5"
+                        title={`Currently running a live timer: ${otherActiveNames}`}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
+                        <span>{isMyTimerRunning ? `ALSO WORKING: ${otherActiveNames}` : `WORKING NOW: ${otherActiveNames}`}</span>
+                      </span>
+                    )}
+
+                    {!isMyTimerRunning && !hasOtherActiveTimers && job.roadblock ? (
                       <span className="text-[11px] bg-red-100 text-red-900 border border-red-300 font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1">
                         <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
                         <span>ROADBLOCK</span>
@@ -3202,25 +3322,60 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                     </select>
                   </div>
 
-                  {/* Assigned & Involved Drafters */}
-                  <div className="space-y-1 min-w-[130px]">
+                  {/* Assigned & Involved Drafters (Actively timing drafters sorted first and highlighted) */}
+                  <div className="space-y-1 min-w-[155px]">
                     <span className="text-[10px] font-mono uppercase font-bold text-slate-400 block">Drafter(s)</span>
                     {(() => {
                       const involved = getJobInvolvedDrafters(job);
                       if (involved.length === 0) {
                         return <span className="text-slate-400 text-xs">—</span>;
                       }
+                      const sortedInvolved = [...involved].sort((a, b) => {
+                        const aActive = allActiveTimers.some(t => doesTimerEntryMatchStaff(t, a)) ? 1 : 0;
+                        const bActive = allActiveTimers.some(t => doesTimerEntryMatchStaff(t, b)) ? 1 : 0;
+                        return bActive - aActive;
+                      });
+                      const visibleCount = Math.max(3, allActiveTimers.length);
                       return (
-                        <div className="flex flex-col gap-1 max-w-[180px]">
-                          {involved.slice(0, 3).map(name => (
-                            <span key={`list-dr-${job.id}-${name}`} className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 bg-indigo-50/70 border border-indigo-200/60 px-2 py-0.5 rounded-md">
-                              <User className="w-3 h-3 text-indigo-500 shrink-0" />
-                              <span className="truncate">{name}</span>
-                            </span>
-                          ))}
-                          {involved.length > 3 && (
+                        <div className="flex flex-col gap-1 max-w-[210px]">
+                          {sortedInvolved.slice(0, visibleCount).map(name => {
+                            const activeEntry = allActiveTimers.find(t => doesTimerEntryMatchStaff(t, name));
+                            const entrySecs = activeEntry?.startTime
+                              ? Math.max(0, Math.floor((nowTimestamp - new Date(activeEntry.startTime).getTime()) / 1000))
+                              : 0;
+                            return (
+                              <span
+                                key={`list-dr-${job.id}-${name}`}
+                                className={`inline-flex items-center justify-between gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-md border ${
+                                  activeEntry
+                                    ? 'text-emerald-950 bg-emerald-50 border-emerald-300 shadow-2xs'
+                                    : 'text-slate-700 bg-slate-50 border-slate-200/80'
+                                }`}
+                                title={
+                                  activeEntry
+                                    ? `${name} has an active timer running (${formatSecondsToHHMMSS(entrySecs)})`
+                                    : `${name} (assigned / involved — no active timer)`
+                                }
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  {activeEntry ? (
+                                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                                  ) : (
+                                    <User className="w-3 h-3 text-slate-400 shrink-0" />
+                                  )}
+                                  <span className="truncate">{name}</span>
+                                </span>
+                                {activeEntry && (
+                                  <span className="text-[9px] font-mono font-bold uppercase text-emerald-700 bg-emerald-100 border border-emerald-200 px-1 py-0.2 rounded shrink-0">
+                                    Active
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })}
+                          {sortedInvolved.length > visibleCount && (
                             <span className="text-[10px] text-slate-500 font-bold">
-                              +{involved.length - 3} more
+                              +{sortedInvolved.length - visibleCount} more
                             </span>
                           )}
                         </div>
@@ -3228,36 +3383,47 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                     })()}
                   </div>
 
-                  {/* Logged Time */}
-                  <div className="space-y-1 min-w-[110px]">
-                    <span className="text-[10px] font-mono uppercase font-bold text-slate-400 block">CAD Time</span>
+                  {/* Logged Time (Clarifies Project Total across all drafters vs current user's own time) */}
+                  <div className="space-y-1 min-w-[135px]">
+                    <span className="text-[10px] font-mono uppercase font-bold text-slate-400 block">
+                      {isMyTimerRunning ? 'Your Session' : 'Project Total'}
+                    </span>
                     <div className="flex items-center gap-1.5 text-sm font-bold font-mono text-slate-900">
-                      <Clock className={`w-3.5 h-3.5 ${isRunning ? 'text-emerald-600 animate-spin' : 'text-slate-400'}`} />
-                      <span className={isRunning ? 'text-emerald-700 font-mono font-black' : ''}>
-                        {isRunning ? formatSecondsToHHMMSS(totalSecs) : formatSecondsToReadable(totalSecs)}
+                      <Clock className={`w-3.5 h-3.5 ${isMyTimerRunning ? 'text-emerald-600 animate-spin' : 'text-slate-400'}`} />
+                      <span className={isMyTimerRunning ? 'text-emerald-700 font-mono font-black' : ''}>
+                        {isMyTimerRunning ? formatSecondsToHHMMSS(myActiveSessionSecs) : formatSecondsToReadable(totalSecs)}
                       </span>
                     </div>
-                    {canAccessFinancials ? (
-                      <span className={`text-[11px] font-mono font-semibold flex items-center gap-1 ${isRunning ? 'text-emerald-600 font-bold' : 'text-emerald-700'}`}>
-                        {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />}
+                    {isMyTimerRunning ? (
+                      <span className="text-[10px] text-slate-500 font-mono block">
+                        Project Total: {formatSecondsToReadable(totalSecs)}
+                      </span>
+                    ) : canAccessFinancials ? (
+                      <span className={`text-[11px] font-mono font-semibold flex items-center gap-1 ${anyTimerRunning ? 'text-emerald-600 font-bold' : 'text-emerald-700'}`}>
+                        {anyTimerRunning && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />}
                         <span>${billable.toFixed(2)}</span>
                         <span className="text-[9px] text-slate-400 font-normal">@${jobRate}/hr</span>
                       </span>
                     ) : (
-                      <span className="text-[10px] text-slate-400 block">
-                        {(job.time_logs || []).length} session{(job.time_logs || []).length === 1 ? '' : 's'}
-                      </span>
+                      <div className="space-y-0.5">
+                        <span className="text-[10px] text-slate-500 font-mono block">
+                          Yours: <strong className="text-slate-700">{formatSecondsToReadable(myJobStats.totalSeconds)}</strong>
+                        </span>
+                        <span className="text-[10px] text-slate-400 block">
+                          All drafters &bull; {(job.time_logs || []).length} session{(job.time_logs || []).length === 1 ? '' : 's'}
+                        </span>
+                      </div>
                     )}
                   </div>
 
-                  {/* Right Actions: Timer, Roadblock, Delegate & Open */}
+                  {/* Right Actions: Timer (strictly scoped to currentStaff), Roadblock, Delegate & Open */}
                   <div className="flex items-center gap-2 pt-2 lg:pt-0">
                     {/* Timer Start / Stop */}
-                    {isRunning ? (
+                    {isMyTimerRunning ? (
                       <button
                         onClick={() => onStopTimer(job.id)}
                         className="flex items-center gap-1.5 px-3 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold shadow-xs transition active:scale-95 cursor-pointer"
-                        title="Stop live drafting timer"
+                        title="Stop your live drafting timer"
                       >
                         <Square className="w-3.5 h-3.5 fill-white" />
                         <span>Stop</span>
@@ -3266,7 +3432,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                       <button
                         onClick={() => onStartTimer(job.id)}
                         className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition active:scale-95 cursor-pointer"
-                        title="Start live drafting timer"
+                        title={hasOtherActiveTimers ? 'Start your own timer alongside active drafter(s)' : 'Start live drafting timer'}
                       >
                         <Play className="w-3.5 h-3.5 fill-white" />
                         <span>Start</span>
@@ -3387,8 +3553,17 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredJobs.map((job) => {
-                  const isRunning = Boolean(job.active_timer_start);
+                  const allActiveTimers = getJobActiveTimers(job);
+                  const myActiveTimer = getStaffActiveTimerOnJob(job, currentStaff);
+                  const otherActiveTimers = getOtherActiveTimersOnJob(job, currentStaff);
+                  const isMyTimerRunning = Boolean(myActiveTimer);
+                  const hasOtherActiveTimers = otherActiveTimers.length > 0;
+                  const anyTimerRunning = allActiveTimers.length > 0;
+                  const myActiveSessionSecs = myActiveTimer?.startTime
+                    ? Math.max(0, Math.floor((nowTimestamp - new Date(myActiveTimer.startTime).getTime()) / 1000))
+                    : 0;
                   const totalSecs = calculateJobTotalSeconds(job, nowTimestamp);
+                  const myJobStats = calculateStaffSecondsOnJob(job, currentStaff, nowTimestamp);
                   const billable = calculateJobGrossInvoiceAmount(job, nowTimestamp);
                   const jobRate = job.hourly_rate || 85;
                   const delegatedTasks = job.delegated_tasks || [];
@@ -3397,7 +3572,16 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                   );
 
                   return (
-                    <tr key={job.id} className={`transition ${isRunning ? 'bg-emerald-50/40' : 'hover:bg-slate-50'}`}>
+                    <tr
+                      key={job.id}
+                      className={`transition ${
+                        isMyTimerRunning
+                          ? 'bg-emerald-50/40'
+                          : hasOtherActiveTimers
+                          ? 'bg-sky-50/30'
+                          : 'hover:bg-slate-50'
+                      }`}
+                    >
                       <td className="p-3.5">
                         <div className="flex flex-col gap-1.5">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -3456,16 +3640,25 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           </div>
                         </div>
                       </td>
-                      {/* Drafter Column: displays any drafter who has worked on, been assigned, or been tagged in this job */}
+                      {/* Drafter Column: highlights ONLY drafters who currently have an active timer */}
                       <td className="p-3.5">
                         {(() => {
                           const involved = getJobInvolvedDrafters(job);
                           if (involved.length === 0) {
                             return <span className="text-slate-400 text-xs">—</span>;
                           }
+                          const sortedInvolved = [...involved].sort((a, b) => {
+                            const aActive = allActiveTimers.some(t => doesTimerEntryMatchStaff(t, a)) ? 1 : 0;
+                            const bActive = allActiveTimers.some(t => doesTimerEntryMatchStaff(t, b)) ? 1 : 0;
+                            return bActive - aActive;
+                          });
                           return (
                             <div className="flex flex-col gap-1">
-                              {involved.map(name => {
+                              {sortedInvolved.map(name => {
+                                const activeEntry = allActiveTimers.find(t => doesTimerEntryMatchStaff(t, name));
+                                const entrySecs = activeEntry?.startTime
+                                  ? Math.max(0, Math.floor((nowTimestamp - new Date(activeEntry.startTime).getTime()) / 1000))
+                                  : 0;
                                 const isLead = (job.assigned_drafter || '').toLowerCase().includes(name.toLowerCase());
                                 const isDelegated = (job.delegated_tasks || []).some(t => (t.assignedTo || '').toLowerCase().includes(name.toLowerCase()));
                                 const hasTime = (job.time_logs || []).some(tl => (tl.drafterName || '').toLowerCase().includes(name.toLowerCase()));
@@ -3481,21 +3674,37 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                                 return (
                                   <span
                                     key={`involved-dr-${job.id}-${name}`}
-                                    className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2 py-0.5 rounded-md w-fit shadow-2xs"
-                                    title={`${name}: ${[
-                                      isLead ? 'Lead Drafter' : '',
-                                      isDelegated ? 'Delegated Work' : '',
-                                      hasTime ? 'Logged Time' : '',
-                                      isTagged ? 'Tagged in Notes' : ''
-                                    ].filter(Boolean).join(', ') || 'Involved'}`}
+                                    className={`inline-flex items-center gap-1.5 text-xs font-bold px-2 py-0.5 rounded-md w-fit shadow-2xs border ${
+                                      activeEntry
+                                        ? 'text-emerald-950 bg-emerald-50 border-emerald-300'
+                                        : 'text-indigo-700 bg-indigo-50 border-indigo-200/80'
+                                    }`}
+                                    title={
+                                      activeEntry
+                                        ? `${name}: Actively working now (${formatSecondsToHHMMSS(entrySecs)})`
+                                        : `${name}: ${[
+                                            isLead ? 'Lead Drafter' : '',
+                                            isDelegated ? 'Delegated Work' : '',
+                                            hasTime ? 'Logged Time' : '',
+                                            isTagged ? 'Tagged in Notes' : ''
+                                          ].filter(Boolean).join(', ') || 'Involved'}`
+                                    }
                                   >
-                                    <User className="w-3 h-3 text-indigo-500 shrink-0" />
+                                    {activeEntry ? (
+                                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                                    ) : (
+                                      <User className="w-3 h-3 text-indigo-500 shrink-0" />
+                                    )}
                                     <span>{name}</span>
-                                    {roleLabel && (
+                                    {activeEntry ? (
+                                      <span className="text-[9px] font-mono font-bold uppercase text-emerald-700 bg-emerald-100 px-1 py-0.2 rounded">
+                                        Active {formatSecondsToHHMMSS(entrySecs)}
+                                      </span>
+                                    ) : roleLabel ? (
                                       <span className="text-[9px] font-mono font-normal text-indigo-600 bg-indigo-100/70 px-1 py-0.2 rounded">
                                         {roleLabel}
                                       </span>
-                                    )}
+                                    ) : null}
                                   </span>
                                 );
                               })}
@@ -3534,18 +3743,30 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                         </div>
                       </td>
                       <td className="p-3.5 font-mono font-bold">
-                        {isRunning ? (
-                          <div className="flex items-center gap-1.5 text-emerald-700">
-                            <Clock className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
-                            <span className="font-mono text-emerald-800 font-black">{formatSecondsToHHMMSS(totalSecs)}</span>
+                        {isMyTimerRunning ? (
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 text-emerald-700">
+                              <Clock className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
+                              <span className="font-mono text-emerald-800 font-black">{formatSecondsToHHMMSS(myActiveSessionSecs)}</span>
+                            </div>
+                            <span className="text-[10px] text-slate-500 font-normal block">
+                              Project Total: {formatSecondsToReadable(totalSecs)}
+                            </span>
                           </div>
                         ) : (
-                          <span className="text-slate-800">{formatSecondsToReadable(totalSecs)}</span>
+                          <div className="space-y-0.5">
+                            <span className="text-slate-800 block">{formatSecondsToReadable(totalSecs)}</span>
+                            <span className="text-[10px] text-slate-400 font-normal block">
+                              {isIndividualDrafter || myJobStats.totalSeconds > 0
+                                ? `Yours: ${formatSecondsToReadable(myJobStats.totalSeconds)} • All drafters`
+                                : 'Project Total (All drafters)'}
+                            </span>
+                          </div>
                         )}
                       </td>
                       {canAccessFinancials && (
                         <td className="p-3.5 font-mono font-bold">
-                          {isRunning ? (
+                          {anyTimerRunning ? (
                             <div>
                               <div className="flex items-center gap-1.5 text-emerald-600">
                                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
@@ -3574,11 +3795,11 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                         </button>
                       </td>
                       <td className="p-3.5">
-                        {isRunning ? (
+                        {isMyTimerRunning ? (
                           <button
                             onClick={() => onStopTimer(job.id)}
                             className="bg-red-600 hover:bg-red-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 shadow-2xs cursor-pointer animate-pulse transition active:scale-95"
-                            title="Stop live drafting timer"
+                            title="Stop your live drafting timer"
                           >
                             <Square className="w-3 h-3 fill-white" />
                             <span>Stop Timer</span>
@@ -3587,7 +3808,7 @@ export const DrafterDashboard: React.FC<DrafterDashboardProps> = ({
                           <button
                             onClick={() => onStartTimer(job.id)}
                             className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 shadow-2xs cursor-pointer transition active:scale-95"
-                            title="Start drafting timer"
+                            title={hasOtherActiveTimers ? 'Start your own timer alongside active drafter(s)' : 'Start drafting timer'}
                           >
                             <Play className="w-3 h-3 fill-white" />
                             <span>Start Timer</span>

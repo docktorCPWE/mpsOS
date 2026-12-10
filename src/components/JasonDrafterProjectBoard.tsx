@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { Job, JobPhase, StaffUser, DelegatedWorkItem, GregDevProjectCard, GregDevTimeEntry, StandardGregDevProjectType } from '../types';
 import { STAFF_USERS, isJobArchived } from '../data/mockData';
-import { formatSecondsToReadable, calculateJobTotalSeconds } from '../utils/timeUtils';
+import { formatSecondsToReadable, calculateJobTotalSeconds, getStaffActiveTimerOnJob, getStaffPausedTimerOnJob } from '../utils/timeUtils';
 import { isUserGregHyatt, getStoredGregDevCards, getStoredGregDevEntries, PRESET_DEV_PROJECT_TYPES } from '../utils/gregDevTimeService';
 import { formatJobSqFt } from '../utils/sqFtUtils';
 
@@ -297,30 +297,28 @@ export const JasonDrafterProjectBoard: React.FC<JasonDrafterProjectBoardProps> =
     ]);
     const allInvolvedJobs = activeJobs.filter(j => allInvolvedJobIds.has(j.id));
 
-    // Live timer check
-    const activeRunningJob = allInvolvedJobs.find(j => 
-      Boolean(j.active_timer_start) && 
-      (matchesThisDrafter(j.active_timer_drafter_name) || (!j.active_timer_drafter_name && matchesThisDrafter(j.assigned_drafter)))
-    );
+    // Live timer check (strictly checks whether THIS drafter has an active timer on any active job)
+    const activeRunningJob = activeJobs.find(j => Boolean(getStaffActiveTimerOnJob(j, drafter)));
 
-    // Paused by break timer check
-    const pausedBreakJob = allInvolvedJobs.find(j =>
-      Boolean(j.paused_by_break) &&
-      (matchesThisDrafter(j.paused_timer_drafter_name) || (!j.paused_timer_drafter_name && matchesThisDrafter(j.assigned_drafter)))
-    );
+    // Paused by break timer check (strictly checks whether THIS drafter has a break-paused timer)
+    const pausedBreakJob = activeJobs.find(j => Boolean(getStaffPausedTimerOnJob(j, drafter)));
 
     // Roadblock count
     const roadblockedJobs = allInvolvedJobs.filter(j => j.roadblock);
 
-    // Total logged time across these jobs for this drafter
+    // Total logged time across active jobs for this drafter (including their own live active timer)
     let totalSeconds = 0;
-    allInvolvedJobs.forEach(j => {
+    const jobsToMeasure = new Map<string, Job>();
+    allInvolvedJobs.forEach(j => jobsToMeasure.set(j.id, j));
+    if (activeRunningJob) jobsToMeasure.set(activeRunningJob.id, activeRunningJob);
+    jobsToMeasure.forEach(j => {
       const logs = (j.time_logs || []).filter(tl => 
         matchesThisDrafter(tl.drafterName)
       );
       totalSeconds += logs.reduce((acc, l) => acc + l.durationSeconds, 0);
-      if (j.active_timer_start && (matchesThisDrafter(j.active_timer_drafter_name) || (!j.active_timer_drafter_name && matchesThisDrafter(j.assigned_drafter)))) {
-        totalSeconds += Math.max(0, Math.floor((nowTimestamp - new Date(j.active_timer_start).getTime()) / 1000));
+      const drafterActiveTimer = getStaffActiveTimerOnJob(j, drafter);
+      if (drafterActiveTimer?.startTime) {
+        totalSeconds += Math.max(0, Math.floor((nowTimestamp - new Date(drafterActiveTimer.startTime).getTime()) / 1000));
       }
     });
 

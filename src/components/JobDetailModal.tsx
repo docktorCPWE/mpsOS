@@ -1,8 +1,31 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, AlertTriangle, CheckCircle2, Clock, FileText, Send, Plus, Trash2, Mail, ShieldAlert, Layers, User, Phone, MapPin, DollarSign, Calendar, RefreshCw, Play, Square, Download, FileSpreadsheet, History, Image, Upload, Paperclip, Sparkles, Maximize2, ExternalLink, FileCode, Edit3, Share2, ListTodo, Lock, RotateCcw, CheckCircle, Archive, Coffee, Receipt, AtSign, Reply, Bell, Users, CornerDownRight, MessageSquare, ChevronDown, Check, Tag, Building, Eye, List, LayoutGrid, Loader2 } from 'lucide-react';
-import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, TaskAttachment, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge } from '../types';
+import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, TaskAttachment, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge, JobActiveTimer } from '../types';
 import { BlueprintCanvas } from './BlueprintCanvas';
-import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateAdditionalBillableHours, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, formatSecondsToHHMMSS, exportInvoicingCSV, calculateDelegatedTaskWorkedSeconds } from '../utils/timeUtils';
+import {
+  calculateJobTotalSeconds,
+  calculateJobBillableAmount,
+  calculateJobGrossInvoiceAmount,
+  calculateAdditionalBillableHours,
+  calculateJobDepositAmount,
+  calculateJobCustomChargesTotal,
+  calculateJobNetInvoiceAmount,
+  calculateStaffSecondsOnJob,
+  formatSecondsToReadable,
+  formatSecondsToHHMMSS,
+  exportInvoicingCSV,
+  calculateDelegatedTaskWorkedSeconds,
+  getJobActiveTimers,
+  getJobActiveTimersMap,
+  getJobPausedTimersMap,
+  getStaffActiveTimerOnJob,
+  getStaffPausedTimerOnJob,
+  getOtherActiveTimersOnJob,
+  getTimerKeyForStaff,
+  removeStaffFromTimerMap,
+  withUpdatedJobTimers,
+  doesTimerEntryMatchStaff
+} from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserEditDelegation, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
 import { applyInvoiceStatusTransition, isJasonApproved, canUserApproveAsJason, canGenerateInvoice } from '../utils/invoiceWorkflow';
@@ -321,18 +344,32 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     const targetTask = job.delegated_tasks.find(t => String(t.id).trim() === String(taskId).trim());
     if (!targetTask) return;
 
-    // Check if active timer was running on this task
-    const isTimerOnThisTask = Boolean(
-      job.active_timer_start && (
-        (job.active_timer_delegated_task_id && String(job.active_timer_delegated_task_id).trim() === String(taskId).trim()) ||
-        Boolean(targetTask.activeTimerStart) ||
-        (!job.active_timer_delegated_task_id && targetTask.componentTitle && job.active_timer_task && job.active_timer_task.toLowerCase().includes(targetTask.componentTitle.toLowerCase()))
-      )
+    // Check if any active/paused timer on this job is tied to this specific task
+    const curActiveMap = getJobActiveTimersMap(job);
+    const curPausedMap = getJobPausedTimersMap(job);
+    const matchesTaskEntry = (entry: { delegatedTaskId?: string; task?: string }, isSelf: boolean) =>
+      Boolean(
+        (entry.delegatedTaskId && String(entry.delegatedTaskId).trim() === String(taskId).trim()) ||
+        (!entry.delegatedTaskId && targetTask.componentTitle && entry.task && entry.task.toLowerCase().includes(targetTask.componentTitle.toLowerCase())) ||
+        (Boolean(targetTask.activeTimerStart) && isSelf && !entry.delegatedTaskId)
+      );
+
+    const matchingActive = Object.entries(curActiveMap).filter(([, entry]) =>
+      matchesTaskEntry(entry, Boolean(currentStaff && doesTimerEntryMatchStaff(entry, currentStaff)))
     );
+    const matchingPaused = Object.entries(curPausedMap).filter(([, entry]) =>
+      matchesTaskEntry(entry, Boolean(currentStaff && doesTimerEntryMatchStaff(entry, currentStaff)))
+    );
+    const keysToClear = Array.from(
+      new Set([...matchingActive.map(([k]) => k), ...matchingPaused.map(([k]) => k)])
+    );
+    const primaryActive =
+      (currentStaff ? matchingActive.find(([, e]) => doesTimerEntryMatchStaff(e, currentStaff))?.[1] : undefined) ||
+      matchingActive[0]?.[1];
 
     let timerElapsedSec = 0;
-    if (isTimerOnThisTask && job.active_timer_start) {
-      timerElapsedSec = Math.max(0, Math.floor((Date.now() - new Date(job.active_timer_start).getTime()) / 1000));
+    if (primaryActive?.startTime) {
+      timerElapsedSec = Math.max(0, Math.floor((Date.now() - new Date(primaryActive.startTime).getTime()) / 1000));
     }
 
     const updatedTasks = job.delegated_tasks.map(t => {
@@ -357,14 +394,13 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
       return t;
     });
 
-    const shouldStopJobTimer = isTimerOnThisTask;
     let updatedLogs = job.time_logs || [];
-    if (shouldStopJobTimer && timerElapsedSec > 0 && job.active_timer_start) {
+    if (primaryActive?.startTime && timerElapsedSec > 0) {
       const effectiveRate = job.hourly_rate || 85;
       const liveLog: TimeLog = {
         id: `log-quick-comp-${Date.now()}`,
-        drafterName: currentStaff?.name || job.active_timer_drafter_name || targetTask.assignedTo || 'Staff User',
-        startTime: job.active_timer_start,
+        drafterName: primaryActive.drafterName || currentStaff?.name || targetTask.assignedTo || 'Staff User',
+        startTime: primaryActive.startTime,
         endTime: nowIso,
         durationSeconds: timerElapsedSec,
         taskDescription: `Completed: ${targetTask.componentTitle}`,
@@ -379,18 +415,24 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
     const totalSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
     const actorName = currentStaff?.name || 'Staff User';
 
+    let baseJob: Job = job;
+    if (keysToClear.length > 0) {
+      const nextActiveMap = { ...curActiveMap };
+      const nextPausedMap = { ...curPausedMap };
+      const nextStops = { ...(job.timer_explicit_stops || {}) };
+      keysToClear.forEach(k => {
+        delete nextActiveMap[k];
+        delete nextPausedMap[k];
+        nextStops[k] = nowIso;
+      });
+      baseJob = withUpdatedJobTimers(job, nextActiveMap, nextPausedMap, {
+        explicitStops: nextStops,
+        explicitStopAt: Object.keys(nextActiveMap).length === 0 ? nowIso : undefined
+      });
+    }
+
     const updatedJob: Job = {
-      ...job,
-      active_timer_start: shouldStopJobTimer ? undefined : job.active_timer_start,
-      active_timer_task: shouldStopJobTimer ? undefined : job.active_timer_task,
-      active_timer_drafter_id: shouldStopJobTimer ? undefined : job.active_timer_drafter_id,
-      active_timer_drafter_name: shouldStopJobTimer ? undefined : job.active_timer_drafter_name,
-      active_timer_delegated_task_id: shouldStopJobTimer ? undefined : job.active_timer_delegated_task_id,
-      paused_by_break: shouldStopJobTimer ? false : job.paused_by_break,
-      paused_timer_task: shouldStopJobTimer ? undefined : job.paused_timer_task,
-      paused_timer_drafter_id: shouldStopJobTimer ? undefined : job.paused_timer_drafter_id,
-      paused_timer_drafter_name: shouldStopJobTimer ? undefined : job.paused_timer_drafter_name,
-      paused_elapsed_seconds: shouldStopJobTimer ? undefined : job.paused_elapsed_seconds,
+      ...baseJob,
       delegated_tasks: updatedTasks,
       time_logs: updatedLogs,
       total_time_entries: updatedLogs.length,
@@ -558,29 +600,37 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
   const handleToggleTaskTimer = (task: DelegatedWorkItem) => {
     if (!job) return;
-    const isTaskRunning = Boolean(
-      task.activeTimerStart ||
-      (job.active_timer_start && (job.active_timer_delegated_task_id === task.id || (job.active_timer_task && job.active_timer_task.toLowerCase().includes(task.componentTitle.toLowerCase()))))
+    const curActiveMap = getJobActiveTimersMap(job);
+    const curPausedMap = getJobPausedTimersMap(job);
+    const matchingActiveEntries = Object.entries(curActiveMap).filter(([, entry]) =>
+      entry.delegatedTaskId === task.id ||
+      Boolean(entry.task && task.componentTitle && entry.task.toLowerCase().includes(task.componentTitle.toLowerCase()))
     );
+    const myMatchingEntry = currentStaff
+      ? matchingActiveEntries.find(([, entry]) => doesTimerEntryMatchStaff(entry, currentStaff))
+      : matchingActiveEntries[0];
+    const primaryMatchingEntry = myMatchingEntry || matchingActiveEntries[0];
+
+    const isTaskRunning = Boolean(task.activeTimerStart || primaryMatchingEntry);
 
     if (isTaskRunning) {
-      // Stop timer for this task
-      let elapsedSeconds = 0;
-      if (task.activeTimerStart) {
-        elapsedSeconds = Math.max(1, Math.floor((Date.now() - new Date(task.activeTimerStart).getTime()) / 1000));
-      } else if (job.active_timer_start) {
-        elapsedSeconds = Math.max(1, Math.floor((Date.now() - new Date(job.active_timer_start).getTime()) / 1000));
+      // Stop timer for this task without disturbing other drafters' concurrent timers on the job
+      const matchedStartIso = primaryMatchingEntry?.[1]?.startTime || task.activeTimerStart;
+      let elapsedSeconds = 1;
+      if (matchedStartIso) {
+        elapsedSeconds = Math.max(1, Math.floor((Date.now() - new Date(matchedStartIso).getTime()) / 1000));
       }
 
       const curWorked = task.workedSeconds || 0;
       const newWorked = curWorked + elapsedSeconds;
+      const stopIso = new Date().toISOString();
 
       const effectiveStopRate = job.hourly_rate || 85;
       const newLog: TimeLog = {
         id: `tl-task-${Date.now()}`,
-        drafterName: currentStaff?.name || task.assignedTo || 'Drafter',
-        startTime: task.activeTimerStart || job.active_timer_start || new Date().toISOString(),
-        endTime: new Date().toISOString(),
+        drafterName: primaryMatchingEntry?.[1]?.drafterName || currentStaff?.name || task.assignedTo || 'Drafter',
+        startTime: matchedStartIso || stopIso,
+        endTime: stopIso,
         durationSeconds: elapsedSeconds,
         taskDescription: `Worked on task: ${task.componentTitle}`,
         hourlyRate: effectiveStopRate,
@@ -604,12 +654,22 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
       const updatedLogs = [...(job.time_logs || []), newLog];
       const totalDurationSec = updatedLogs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
 
+      const nextActiveMap = { ...curActiveMap };
+      const nextPausedMap = { ...curPausedMap };
+      const nextStops = { ...(job.timer_explicit_stops || {}) };
+      if (primaryMatchingEntry) {
+        delete nextActiveMap[primaryMatchingEntry[0]];
+        delete nextPausedMap[primaryMatchingEntry[0]];
+        nextStops[primaryMatchingEntry[0]] = stopIso;
+      }
+      const withTimers = withUpdatedJobTimers(job, nextActiveMap, nextPausedMap, {
+        explicitStops: nextStops,
+        explicitStopAt: Object.keys(nextActiveMap).length === 0 ? stopIso : undefined
+      });
+
       const updatedJob: Job = {
-        ...job,
+        ...withTimers,
         hourly_rate: effectiveStopRate,
-        active_timer_start: job.active_timer_delegated_task_id === task.id ? undefined : job.active_timer_start,
-        active_timer_task: job.active_timer_delegated_task_id === task.id ? undefined : job.active_timer_task,
-        active_timer_delegated_task_id: job.active_timer_delegated_task_id === task.id ? undefined : job.active_timer_delegated_task_id,
         delegated_tasks: updatedTasks,
         time_logs: updatedLogs,
         total_time_entries: updatedLogs.length,
@@ -620,7 +680,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
             id: `a-${Date.now()}`,
             action: 'Task Timer Stopped',
             details: `Logged ${formatSecondsToReadable(elapsedSeconds)} for "${task.componentTitle}"`,
-            timestamp: new Date().toISOString(),
+            timestamp: stopIso,
             performedBy: currentStaff?.name || 'Staff User'
           },
           ...(job.audit_logs || [])
@@ -634,7 +694,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
       if (!isRevisionTask && (task.status === 'Completed' || task.status === 'Under Review' || Boolean(task.isReviewed) || Boolean(task.completedAt))) {
         return;
       }
-      // Start timer on this task
+      // Start timer on this task strictly for currentStaff (preserving other drafters' concurrent timers)
       const startIso = new Date().toISOString();
       const updatedTasks = (job.delegated_tasks || []).map(t => {
         if (t.id === task.id) {
@@ -648,14 +708,28 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
         return t;
       });
 
+      const staffTarget = currentStaff || { id: 'drafter', name: 'Drafter' };
+      const myKey = getTimerKeyForStaff(staffTarget);
+      const nextActiveMap = removeStaffFromTimerMap(curActiveMap, staffTarget);
+      const nextPausedMap = removeStaffFromTimerMap(curPausedMap, staffTarget);
+      const myEntry: JobActiveTimer = {
+        drafterId: currentStaff?.id,
+        drafterName: currentStaff?.name || 'Drafter',
+        startTime: startIso,
+        task: `Task: ${task.componentTitle}`,
+        delegatedTaskId: task.id
+      };
+      nextActiveMap[myKey] = myEntry;
+      const nextStops = { ...(job.timer_explicit_stops || {}) };
+      delete nextStops[myKey];
+      const withTimers = withUpdatedJobTimers(job, nextActiveMap, nextPausedMap, {
+        explicitStops: nextStops,
+        explicitStopAt: undefined
+      });
+
       const updatedJob: Job = {
-        ...job,
+        ...withTimers,
         hourly_rate: job.hourly_rate || 85,
-        active_timer_start: startIso,
-        active_timer_task: `Task: ${task.componentTitle}`,
-        active_timer_drafter_id: currentStaff?.id,
-        active_timer_drafter_name: currentStaff?.name || 'Drafter',
-        active_timer_delegated_task_id: task.id,
         delegated_tasks: updatedTasks,
         audit_logs: [
           {
@@ -2866,7 +2940,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
 
                   {/* Field 4: Live Current Total ($85/hr) / Square Footage */}
                   <div className={`p-2.5 rounded-xl border ${
-                    canAccessFinancials && job.active_timer_start
+                    canAccessFinancials && getJobActiveTimers(job).length > 0
                       ? 'bg-emerald-50/80 border-emerald-300'
                       : 'bg-slate-50/70 border-slate-200'
                   }`}>
@@ -2874,7 +2948,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       <span className="text-slate-400 block font-semibold">
                         {canAccessFinancials ? `Current Total (@ $${job.hourly_rate || 85}/hr):` : 'Square Footage:'}
                       </span>
-                      {canAccessFinancials && job.active_timer_start && (
+                      {canAccessFinancials && getJobActiveTimers(job).length > 0 && (
                         <span className="inline-flex items-center gap-1 text-[9px] font-mono font-bold text-emerald-700 bg-emerald-100 border border-emerald-300 px-1.5 py-0.2 rounded">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                           LIVE
@@ -2883,7 +2957,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                     </div>
                     <span className={`font-bold font-mono block mt-1 ${
                       canAccessFinancials
-                        ? (job.active_timer_start ? 'text-emerald-700 text-sm' : 'text-slate-900 text-sm')
+                        ? (getJobActiveTimers(job).length > 0 ? 'text-emerald-700 text-sm' : 'text-slate-900 text-sm')
                         : 'font-sans font-medium text-slate-800'
                     }`}>
                       {canAccessFinancials
@@ -3280,7 +3354,11 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       const taskWorkedSec = calculateDelegatedTaskWorkedSeconds(task, job, nowTimestamp);
                       const isTaskTimerRunning = Boolean(
                         task.activeTimerStart ||
-                        (job.active_timer_start && (job.active_timer_delegated_task_id === task.id || (job.active_timer_task && job.active_timer_task.toLowerCase().includes((task.componentTitle || '').toLowerCase()))))
+                        getJobActiveTimers(job).some(
+                          t =>
+                            t.delegatedTaskId === task.id ||
+                            Boolean(t.task && task.componentTitle && t.task.toLowerCase().includes((task.componentTitle || '').toLowerCase()))
+                        )
                       );
 
                       return (
@@ -5296,10 +5374,10 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
               
               {/* Overview Metric Banner */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {/* 1. Total Logged Time */}
+                {/* 1. Project Total Logged Time (All Drafters) */}
                 <div className="bg-slate-900 text-white p-4 rounded-xl border border-slate-800 flex flex-col justify-between">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-mono uppercase text-slate-400 block font-semibold">Total Logged Time</span>
+                    <span className="text-[10px] font-mono uppercase text-slate-400 block font-semibold">Project Total (All Drafters)</span>
                     {canAccessFinancials && (
                       <button
                         type="button"
@@ -5314,7 +5392,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   </div>
                   <div className="flex items-baseline justify-between gap-2 mt-2">
                     <span className="text-xl font-bold font-mono text-emerald-400">
-                      {Boolean(job.active_timer_start)
+                      {getJobActiveTimers(job).length > 0
                         ? formatSecondsToHHMMSS(calculateJobTotalSeconds(job, nowTimestamp))
                         : formatSecondsToReadable(calculateJobTotalSeconds(job, nowTimestamp))}
                     </span>
@@ -5324,6 +5402,11 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       </span>
                     )}
                   </div>
+                  {currentStaff && (
+                    <div className="text-[10px] font-mono text-slate-400 mt-1">
+                      Your Logged Time: <strong className="text-slate-200">{formatSecondsToReadable(calculateStaffSecondsOnJob(job, currentStaff, nowTimestamp).totalSeconds)}</strong>
+                    </div>
+                  )}
                 </div>
 
                 {canAccessFinancials ? (
@@ -5335,7 +5418,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                           Gross Billable Total
                         </span>
                         <div className="flex items-center gap-1.5">
-                          {Boolean(job.active_timer_start) && (
+                          {getJobActiveTimers(job).length > 0 && (
                             <span className="inline-flex items-center gap-1 text-[9px] font-mono font-bold text-emerald-300 bg-emerald-500/20 border border-emerald-400/40 px-1.5 py-0.2 rounded">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                               LIVE
@@ -5348,7 +5431,7 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                       </div>
                       <div className="flex items-baseline justify-between gap-2 mt-2">
                         <div>
-                          <span className={`text-xl font-bold font-mono ${Boolean(job.active_timer_start) ? 'text-emerald-300' : 'text-white'}`}>
+                          <span className={`text-xl font-bold font-mono ${getJobActiveTimers(job).length > 0 ? 'text-emerald-300' : 'text-white'}`}>
                             ${calculateJobGrossInvoiceAmount(job, nowTimestamp).toFixed(2)}
                           </span>
                           {jobCustomChargesTotal > 0 && (
@@ -5756,88 +5839,155 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 </div>
               )}
 
-              {/* Live Timer Controls for this Job */}
-              <div className={`p-4 rounded-xl border space-y-3 ${
-                job.paused_by_break 
-                  ? 'bg-amber-50/60 border-amber-300' 
-                  : job.active_timer_start 
-                  ? 'bg-emerald-50/60 border-emerald-300' 
-                  : 'bg-white border-slate-200'
-              }`}>
-                <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <Clock className={`w-4 h-4 ${
-                      job.active_timer_start ? 'text-emerald-600 animate-spin' : job.paused_by_break ? 'text-amber-600' : 'text-slate-500'
-                    }`} />
-                    <span>Live Timer Control</span>
-                  </span>
-                  {job.active_timer_start && (
-                    <span className="bg-emerald-600 text-white text-[10px] px-2.5 py-0.5 rounded-full font-mono animate-pulse font-bold">
-                      SESSION IN PROGRESS
-                    </span>
-                  )}
-                  {job.paused_by_break && (
-                    <span className="bg-amber-500 text-slate-950 text-[10px] px-2.5 py-0.5 rounded-full font-mono font-bold animate-pulse flex items-center gap-1">
-                      <Coffee className="w-3 h-3 text-slate-950" />
-                      PAUSED (EMPLOYEE ON BREAK)
-                    </span>
-                  )}
-                </h4>
+              {/* Live Timer Controls for this Job (supports concurrent multi-drafter timers) */}
+              {(() => {
+                const allActiveTimers = getJobActiveTimers(job);
+                const myActiveTimer = currentStaff ? getStaffActiveTimerOnJob(job, currentStaff) : undefined;
+                const myPausedTimer = currentStaff ? getStaffPausedTimerOnJob(job, currentStaff) : undefined;
+                const otherActiveTimers = currentStaff ? getOtherActiveTimersOnJob(job, currentStaff) : allActiveTimers;
+                const isMyTimerRunning = Boolean(myActiveTimer);
+                const isMyTimerPaused = !isMyTimerRunning && Boolean(myPausedTimer);
+                const mySessionSec = myActiveTimer?.startTime
+                  ? Math.max(0, Math.floor((nowTimestamp - new Date(myActiveTimer.startTime).getTime()) / 1000))
+                  : 0;
 
-                <div className={`flex items-center justify-between p-3 rounded-lg border ${
-                  job.paused_by_break ? 'bg-amber-100/70 border-amber-200' : 'bg-slate-50 border-slate-200'
-                }`}>
-                  <div>
-                    <span className="text-xs text-slate-500 font-medium block">
-                      {job.paused_by_break ? 'Paused Active Task:' : 'Current Active Task:'}
-                    </span>
-                    <span className="font-bold text-slate-800 text-xs">
-                      {job.paused_timer_task || job.active_timer_task || 'CAD Drafting & Revision Work'}
-                    </span>
-                    {job.paused_by_break && (
-                      <p className="text-[11px] text-amber-800 mt-0.5">
-                        Timer paused while on break. It will automatically resume when you click &quot;Return From Break&quot;.
-                      </p>
-                    )}
-                  </div>
+                return (
+                  <div className={`p-4 rounded-xl border space-y-3 ${
+                    isMyTimerPaused
+                      ? 'bg-amber-50/60 border-amber-300'
+                      : isMyTimerRunning
+                      ? 'bg-emerald-50/60 border-emerald-300'
+                      : otherActiveTimers.length > 0
+                      ? 'bg-sky-50/50 border-sky-200'
+                      : 'bg-white border-slate-200'
+                  }`}>
+                    <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 flex items-center justify-between flex-wrap gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <Clock className={`w-4 h-4 ${
+                          isMyTimerRunning ? 'text-emerald-600 animate-spin' : isMyTimerPaused ? 'text-amber-600' : otherActiveTimers.length > 0 ? 'text-sky-600' : 'text-slate-500'
+                        }`} />
+                        <span>Live Timer Control</span>
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {isMyTimerRunning && (
+                          <span className="bg-emerald-600 text-white text-[10px] px-2.5 py-0.5 rounded-full font-mono animate-pulse font-bold">
+                            YOUR SESSION: {formatSecondsToHHMMSS(mySessionSec)}
+                          </span>
+                        )}
+                        {isMyTimerPaused && (
+                          <span className="bg-amber-500 text-slate-950 text-[10px] px-2.5 py-0.5 rounded-full font-mono font-bold animate-pulse flex items-center gap-1">
+                            <Coffee className="w-3 h-3 text-slate-950" />
+                            YOUR TIMER PAUSED (ON BREAK)
+                          </span>
+                        )}
+                        {otherActiveTimers.length > 0 && (
+                          <span className="bg-sky-100 text-sky-900 border border-sky-300 text-[10px] px-2.5 py-0.5 rounded-full font-mono font-bold">
+                            {otherActiveTimers.length} OTHER DRAFTER{otherActiveTimers.length === 1 ? '' : 'S'} WORKING
+                          </span>
+                        )}
+                      </div>
+                    </h4>
 
-                  <div className="flex items-center gap-2">
-                    {job.active_timer_start ? (
-                      <button
-                        onClick={() => onStopTimer && onStopTimer(job.id)}
-                        className="bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                      >
-                        <Square className="w-3.5 h-3.5 fill-white" />
-                        <span>Stop & Save Session</span>
-                      </button>
-                    ) : job.paused_by_break ? (
-                      <>
-                        <button
-                          onClick={() => onStartTimer && onStartTimer(job.id, job.paused_timer_task)}
-                          className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                        >
-                          <Play className="w-3.5 h-3.5 fill-white" />
-                          <span>Resume Timer</span>
-                        </button>
-                        <button
-                          onClick={() => onStopTimer && onStopTimer(job.id)}
-                          className="bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold px-3 py-2 rounded-lg text-xs cursor-pointer"
-                        >
-                          <span>Clear</span>
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        onClick={() => onStartTimer && onStartTimer(job.id)}
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-white" />
-                        <span>Start Live Timer</span>
-                      </button>
+                    {/* List all drafters who currently have an active timer running on this plan */}
+                    {allActiveTimers.length > 0 && (
+                      <div className="bg-white/90 border border-slate-200 rounded-lg p-2.5 space-y-1.5">
+                        <div className="text-[10px] font-mono font-bold uppercase text-slate-500">
+                          Actively Working on This Plan Now ({allActiveTimers.length})
+                        </div>
+                        <div className="space-y-1">
+                          {allActiveTimers.map((entry, idx) => {
+                            const entrySec = Math.max(0, Math.floor((nowTimestamp - new Date(entry.startTime).getTime()) / 1000));
+                            const isSelf = Boolean(currentStaff && doesTimerEntryMatchStaff(entry, currentStaff));
+                            return (
+                              <div
+                                key={`${entry.drafterId || entry.drafterName}-${idx}`}
+                                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs ${
+                                  isSelf
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                                    : 'bg-sky-50/70 border-sky-200 text-sky-950'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                                  <span className="font-bold truncate">
+                                    {entry.drafterName} {isSelf ? '(You)' : ''}
+                                  </span>
+                                  <span className="text-[11px] text-slate-500 truncate">
+                                    &bull; {entry.task || `Drafting ${job.current_status}`}
+                                  </span>
+                                </div>
+                                <span className="font-mono font-bold text-xs shrink-0">
+                                  {formatSecondsToHHMMSS(entrySec)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
                     )}
+
+                    <div className={`flex items-center justify-between gap-3 p-3 rounded-lg border ${
+                      isMyTimerPaused ? 'bg-amber-100/70 border-amber-200' : 'bg-slate-50 border-slate-200'
+                    }`}>
+                      <div>
+                        <span className="text-xs text-slate-500 font-medium block">
+                          {isMyTimerPaused ? 'Your Paused Task:' : isMyTimerRunning ? 'Your Active Task:' : 'Your Timer Status:'}
+                        </span>
+                        <span className="font-bold text-slate-800 text-xs">
+                          {isMyTimerRunning
+                            ? (myActiveTimer?.task || 'CAD Drafting & Revision Work')
+                            : isMyTimerPaused
+                            ? (myPausedTimer?.task || 'CAD Drafting & Revision Work')
+                            : otherActiveTimers.length > 0
+                            ? 'Not running — you can start your own concurrent timer alongside teammates'
+                            : 'Not running'}
+                        </span>
+                        {isMyTimerPaused && (
+                          <p className="text-[11px] text-amber-800 mt-0.5">
+                            Your timer is paused while on break. It will automatically resume when you click &quot;Return From Break&quot;.
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isMyTimerRunning ? (
+                          <button
+                            onClick={() => onStopTimer && onStopTimer(job.id)}
+                            className="bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          >
+                            <Square className="w-3.5 h-3.5 fill-white" />
+                            <span>Stop & Save Your Session</span>
+                          </button>
+                        ) : isMyTimerPaused ? (
+                          <>
+                            <button
+                              onClick={() => onStartTimer && onStartTimer(job.id, myPausedTimer?.task)}
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                            >
+                              <Play className="w-3.5 h-3.5 fill-white" />
+                              <span>Resume Your Timer</span>
+                            </button>
+                            <button
+                              onClick={() => onStopTimer && onStopTimer(job.id)}
+                              className="bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold px-3 py-2 rounded-lg text-xs cursor-pointer"
+                            >
+                              <span>Clear</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            onClick={() => onStartTimer && onStartTimer(job.id)}
+                            className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-white" />
+                            <span>{otherActiveTimers.length > 0 ? 'Start Your Timer (Join)' : 'Start Live Timer'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Add Manual Time & Additional Billing Entry Form (Strictly Jason, Kyle, and Ethan ONLY) */}
               {canAddManualBilling && (

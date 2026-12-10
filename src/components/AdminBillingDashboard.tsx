@@ -37,7 +37,7 @@ import {
   CartesianGrid 
 } from 'recharts';
 import { Job, JobPhase, JobComment, StaffUser, InvoiceStatus, AppNotification, PayrollEntry, GregDevProjectCard, GregDevTimeEntry } from '../types';
-import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, exportInvoicingCSV } from '../utils/timeUtils';
+import { calculateJobTotalSeconds, calculateJobBillableAmount, calculateJobGrossInvoiceAmount, calculateJobDepositAmount, calculateJobCustomChargesTotal, calculateJobNetInvoiceAmount, formatSecondsToReadable, exportInvoicingCSV, getJobActiveTimers } from '../utils/timeUtils';
 import { Lock, ShieldCheck, CreditCard } from 'lucide-react';
 import { STAFF_USERS, canUserAccessPayroll, canUserViewFinancials, canViewAllProjectCards } from '../data/mockData';
 import { JasonDrafterProjectBoard } from './JasonDrafterProjectBoard';
@@ -1166,7 +1166,7 @@ export const AdminBillingDashboard: React.FC<AdminBillingDashboardProps> = ({
                     const billableAmt = calculateJobBillableAmount(job, nowTimestamp);
                     const grossAmt = calculateJobGrossInvoiceAmount(job, nowTimestamp);
                     const customChargesAmt = calculateJobCustomChargesTotal(job);
-                    const isTimerRunning = Boolean(job.active_timer_start);
+                    const isTimerRunning = getJobActiveTimers(job).length > 0;
                     const effectiveRate = job.hourly_rate || 85;
                     const invoiceStatus = job.invoice_status || 'Uninvoiced';
 
@@ -1382,7 +1382,7 @@ export const AdminBillingDashboard: React.FC<AdminBillingDashboardProps> = ({
           {sortedJobs.map((job) => {
             const daysInPhase = getDaysInPhase(job);
             const lastAct = getLastActivityDetails(job);
-            const isTimerRunning = Boolean(job.active_timer_start);
+            const isTimerRunning = getJobActiveTimers(job).length > 0;
             const effectiveRate = job.hourly_rate || 85;
             const invoiceStatus = job.invoice_status || 'Uninvoiced';
 

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Square, Clock, AlertCircle, Sparkles, MessageSquare, Check, Layers } from 'lucide-react';
 import { Job, StaffUser } from '../types';
-import { formatSecondsToReadable, formatSecondsToHHMMSS } from '../utils/timeUtils';
+import { formatSecondsToReadable, formatSecondsToHHMMSS, getStaffActiveTimerOnJob, getStaffPausedTimerOnJob } from '../utils/timeUtils';
 
 interface StopTimerModalProps {
   isOpen: boolean;
@@ -65,14 +65,16 @@ export const StopTimerModal: React.FC<StopTimerModalProps> = ({
 
   if (!isOpen || !job) return null;
 
-  // Calculate elapsed session seconds
-  const startMs = job.active_timer_start ? new Date(job.active_timer_start).getTime() : currentTick;
-  const elapsedSeconds = job.active_timer_start 
+  // Calculate elapsed session seconds strictly for currentStaff's own timer
+  const myActiveTimer = getStaffActiveTimerOnJob(job, currentStaff);
+  const myPausedTimer = getStaffPausedTimerOnJob(job, currentStaff);
+  const startMs = myActiveTimer?.startTime ? new Date(myActiveTimer.startTime).getTime() : currentTick;
+  const elapsedSeconds = myActiveTimer?.startTime
     ? Math.max(1, Math.floor((currentTick - startMs) / 1000))
-    : (job.paused_elapsed_seconds || 0);
+    : (myPausedTimer?.elapsedSeconds || 0);
 
-  const initialStartingTask = job.active_timer_task || job.paused_timer_task;
-  const drafterName = job.active_timer_drafter_name || currentStaff.name || job.assigned_drafter.split(',')[0];
+  const initialStartingTask = myActiveTimer?.task || myPausedTimer?.task;
+  const drafterName = myActiveTimer?.drafterName || myPausedTimer?.drafterName || currentStaff.name;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
