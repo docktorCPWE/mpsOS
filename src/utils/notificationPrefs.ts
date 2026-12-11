@@ -233,6 +233,7 @@ export function mapNotificationTypeToCategory(
   switch (type) {
     case 'tag_mention':
     case 'tag_reply':
+    case 'broadcast':
       return 'mentions';
     case 'chat_message':
       return 'chat';
@@ -295,12 +296,13 @@ export function doesTextExplicitlyMentionStaff(
 /**
  * Determines whether a notification represents an explicit @mention of the user
  * (used when "Only Notify on @Mentions" focus mode is enabled).
+ * Official Team Broadcasts from Greg Hyatt also always qualify so everyone receives them.
  */
 export function isExplicitMentionNotification(
   notif: Pick<AppNotification, 'type' | 'message'>,
   staff?: Pick<StaffUser, 'name'> | null
 ): boolean {
-  if (notif.type === 'tag_mention') return true;
+  if (notif.type === 'tag_mention' || notif.type === 'broadcast') return true;
   if (notif.type === 'tag_reply' && doesTextExplicitlyMentionStaff(notif.message, staff)) {
     return true;
   }

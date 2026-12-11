@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, BellOff, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown, LifeBuoy, Volume2, VolumeX, Sliders } from 'lucide-react';
+import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTriangle, Layers, Ruler, Building2, DollarSign, Bell, BellOff, Lock, ShieldCheck, Share2, Check, CheckCheck, Trash2, ExternalLink, X, Mail, MessageSquare, AtSign, Database, LogOut, ChevronDown, LifeBuoy, Volume2, VolumeX, Sliders, Megaphone } from 'lucide-react';
 import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard, NotificationPreferences } from '../types';
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
@@ -37,6 +37,7 @@ interface HeaderNavProps {
   onOpenHelpDesk?: () => void;
   unreadHelpDeskCount?: number;
   onJumpToHelpDeskTicket?: (ticketId?: string) => void;
+  onOpenBroadcastMessage?: (broadcastMessageId?: string) => void;
   onToggleChat?: () => void;
   isChatOpen?: boolean;
   unreadChatCount?: number;
@@ -76,6 +77,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onOpenHelpDesk,
   unreadHelpDeskCount = 0,
   onJumpToHelpDeskTicket,
+  onOpenBroadcastMessage,
   onToggleChat,
   isChatOpen = false,
   unreadChatCount = 0,
@@ -180,6 +182,15 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
     onMarkNotificationRead(notif.id);
     if (notif.type === 'help_desk_ticket' && onJumpToHelpDeskTicket) {
       onJumpToHelpDeskTicket(notif.ticketId);
+      setShowNotifDropdown(false);
+      return;
+    }
+    if (notif.type === 'broadcast') {
+      if (onOpenBroadcastMessage && notif.broadcastMessageId) {
+        onOpenBroadcastMessage(notif.broadcastMessageId);
+      } else if (onToggleChat && !isChatOpen) {
+        onToggleChat();
+      }
       setShowNotifDropdown(false);
       return;
     }
@@ -1080,6 +1091,10 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                                 ) : notif.type === 'delegation' || notif.type === 'delegated_task' ? (
                                   <span className="bg-amber-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">
                                     TASK
+                                  </span>
+                                ) : notif.type === 'broadcast' ? (
+                                  <span className="bg-amber-500 text-slate-950 font-mono text-[9px] font-extrabold px-1.5 py-0.5 rounded-full flex items-center gap-0.5 shrink-0">
+                                    <Megaphone className="w-2.5 h-2.5" /> BROADCAST
                                   </span>
                                 ) : notif.type === 'chat_message' ? (
                                   <span className="bg-sky-600/90 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0">

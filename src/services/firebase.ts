@@ -1613,7 +1613,10 @@ export function subscribeToChat(
             mentions: Array.isArray(data.mentions) ? data.mentions : undefined,
             referencedJobNumbers: Array.isArray(data.referencedJobNumbers) ? data.referencedJobNumbers : undefined,
             readByStaffIds: Array.isArray(data.readByStaffIds) ? data.readByStaffIds : [],
-            hiddenByStaffIds: Array.isArray(data.hiddenByStaffIds) ? data.hiddenByStaffIds : []
+            hiddenByStaffIds: Array.isArray(data.hiddenByStaffIds) ? data.hiddenByStaffIds : [],
+            isBroadcast: Boolean(data.isBroadcast),
+            broadcastSubject: typeof data.broadcastSubject === 'string' && data.broadcastSubject.trim() ? data.broadcastSubject : undefined,
+            attachments: Array.isArray(data.attachments) ? data.attachments : undefined
           });
         });
         msgs.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());

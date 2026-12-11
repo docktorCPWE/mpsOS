@@ -9,6 +9,7 @@ import {
   LifeBuoy,
   Sliders,
   ArrowUpRight,
+  Megaphone,
 } from 'lucide-react';
 import { AppNotification } from '../types';
 
@@ -35,6 +36,13 @@ function getToastVisuals(notif: AppNotification) {
         badge: notif.type === 'tag_reply' ? 'Reply' : 'Mention',
         accent: 'border-amber-500/60 bg-amber-500/10',
         badgeClass: 'bg-amber-500/20 text-amber-200 border-amber-400/40',
+      };
+    case 'broadcast':
+      return {
+        icon: <Megaphone className="w-4 h-4 text-amber-300" />,
+        badge: 'Team Broadcast',
+        accent: 'border-amber-400/70 bg-amber-500/15',
+        badgeClass: 'bg-amber-500 text-slate-950 border-amber-400',
       };
     case 'chat_message':
       return {

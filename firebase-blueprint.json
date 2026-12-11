@@ -120,6 +120,9 @@
         "sender_role": { "type": "string", "description": "Sender role title" },
         "content": { "type": "string", "description": "Message content and directives" },
         "hiddenByStaffIds": { "type": "array", "description": "Staff IDs who hid this message from their own view" },
+        "isBroadcast": { "type": "boolean", "description": "Greg Hyatt-only flag indicating an all-users team broadcast announcement" },
+        "broadcastSubject": { "type": "string", "description": "Optional headline for a Greg Hyatt team broadcast", "maxLength": 200 },
+        "attachments": { "type": "array", "description": "Optional screenshot attachments uploaded via chunked cloud attachment pointers (up to 10)" },
         "created_at": { "type": "string", "description": "Timestamp when message was posted" }
       },
       "required": ["id", "job_id", "sender_name", "content"]
@@ -256,14 +259,15 @@
         "message": { "type": "string", "description": "Notification body preview" },
         "timestamp": { "type": "string", "description": "Creation ISO timestamp" },
         "read": { "type": "boolean", "description": "Whether the recipient has read this notification" },
-        "type": { "type": "string", "description": "Notification category such as chat_message, tag_mention, tag_reply, delegation, delegated_task, comment, status_change, roadblock, review_ready, deliverable_uploaded, help_desk_ticket, help_desk_reply" },
+        "type": { "type": "string", "description": "Notification category such as chat_message, broadcast, tag_mention, tag_reply, delegation, delegated_task, comment, status_change, roadblock, review_ready, deliverable_uploaded, help_desk_ticket, help_desk_reply" },
         "jobId": { "type": "string", "description": "Optional related job document ID" },
         "jobNumber": { "type": "string", "description": "Optional related job number" },
         "taskId": { "type": "string", "description": "Optional related delegated task ID" },
         "senderName": { "type": "string", "description": "Name of staff member who triggered the notification" },
         "commentId": { "type": "string", "description": "Optional related job comment ID" },
         "ticketId": { "type": "string", "description": "Optional related Help Desk ticket ID" },
-        "ticketNumber": { "type": "string", "description": "Optional related Help Desk ticket number e.g. HD-1001" }
+        "ticketNumber": { "type": "string", "description": "Optional related Help Desk ticket number e.g. HD-1001" },
+        "broadcastMessageId": { "type": "string", "description": "Optional related Greg Hyatt broadcast message ID in discussions" }
       },
       "required": ["id", "recipientName", "title", "message", "timestamp", "read", "type"]
     },

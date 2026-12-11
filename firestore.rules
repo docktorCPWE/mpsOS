@@ -51,10 +51,44 @@ service cloud.firestore {
         || id.matches('^msg-(ethan|jm|dr)-.*$');
     }
 
+    function isGregBroadcastAuthorized(data) {
+      return (
+        request.auth != null &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() in ['arkcwd@gmail.com', 'greg.hyatt@myplanstore.com']
+      ) || (
+        request.auth == null &&
+        (('senderId' in data && data.senderId == 'staff-greg') ||
+          ('senderName' in data && data.senderName == 'Greg Hyatt'))
+      );
+    }
+
+    function isBroadcastPayload(data) {
+      return ('isBroadcast' in data && data.isBroadcast == true)
+        || ('channelId' in data && data.channelId == 'broadcast');
+    }
+
     // Discussions & internal team chat
     match /discussions/{messageId} {
       allow read: if true;
-      allow create, update: if isValidId(messageId);
+      allow create: if isValidId(messageId) && (
+        !isBroadcastPayload(request.resource.data) ||
+        (
+          isGregBroadcastAuthorized(request.resource.data) &&
+          (!('broadcastSubject' in request.resource.data) || (request.resource.data.broadcastSubject is string && request.resource.data.broadcastSubject.size() <= 200)) &&
+          (!('attachments' in request.resource.data) || (request.resource.data.attachments is list && request.resource.data.attachments.size() <= 10))
+        )
+      );
+      allow update: if isValidId(messageId) && (
+        // Normal updates (readByStaffIds, hiddenByStaffIds, etc.) are allowed for all users,
+        // while creating/promoting a broadcast flag or altering broadcast content is restricted to Greg Hyatt.
+        (
+          isBroadcastPayload(resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readByStaffIds', 'hiddenByStaffIds'])
+        ) ||
+        !isBroadcastPayload(request.resource.data) ||
+        isGregBroadcastAuthorized(request.resource.data)
+      );
       // Block stale cached clients or non-senders from hard-deleting shared chat messages:
       // only allow deleting explicit legacy seed IDs or the verified original sender's own message.
       allow delete: if isValidId(messageId) && (

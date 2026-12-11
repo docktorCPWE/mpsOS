@@ -27,12 +27,15 @@ import {
   ArrowUpRight,
   RotateCcw,
   Volume2,
-  VolumeX
+  VolumeX,
+  Megaphone,
+  Eye
 } from 'lucide-react';
-import { ChatMessage, Job, StaffUser } from '../types';
+import { ChatAttachment, ChatMessage, Job, StaffUser } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser, doesNameMatchStaff } from '../data/mockData';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
+import { ChatScreenshotLightbox, ChatScreenshotThumbnail } from './BroadcastViewerModal';
 
 const MAX_CHAT_MESSAGE_LENGTH = 2500;
 
@@ -59,6 +62,9 @@ interface GeneralChatWidgetProps {
   notificationSoundEnabled?: boolean;
   onlyNotifyOnMentions?: boolean;
   onToggleOnlyNotifyOnMentions?: () => void;
+  isGregOnly?: boolean;
+  onOpenBroadcastModal?: (initialDraft?: string) => void;
+  onViewBroadcast?: (msg: ChatMessage) => void;
 }
 
 interface ChatThread {
@@ -94,7 +100,10 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onOpenNotificationSettings,
   notificationSoundEnabled = true,
   onlyNotifyOnMentions = false,
-  onToggleOnlyNotifyOnMentions
+  onToggleOnlyNotifyOnMentions,
+  isGregOnly = false,
+  onOpenBroadcastModal,
+  onViewBroadcast
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
@@ -109,6 +118,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   const [jobQuery, setJobQuery] = useState('');
   const [collapsedThreadIds, setCollapsedThreadIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteAllRead, setConfirmDeleteAllRead] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
 
   // Multi-message select and bulk delete state
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
@@ -427,6 +437,10 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     m => !isOwnMessage(m) && (m.readByStaffIds || []).includes(currentStaff.id)
   ).length;
   const isViewerGreg = isUserGregHyatt(currentStaff);
+  const canSendBroadcast = Boolean(isGregOnly) && isViewerGreg;
+  const activeRecipientRoster = effectiveStaffList.filter(
+    s => s && s.status !== 'inactive' && !isUserGregHyatt(s)
+  );
   const unreadHelpDeskMsgsCount = userRelevantMessages.filter(
     m => Boolean(m.isHelpDeskTicket || m.channelId === 'help_desk') && !isOwnMessage(m) && !(m.readByStaffIds || []).includes(currentStaff.id)
   ).length;
@@ -452,12 +466,13 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
       ((msg.replyToMessage.senderName || '').toLowerCase().includes(fullLower) ||
         (currentFirstName.length >= 3 && (msg.replyToMessage.senderName || '').toLowerCase().includes(currentFirstName)))
     );
-    return mentionsMe || textMentionsMe || repliedToMe;
+    return mentionsMe || textMentionsMe || repliedToMe || Boolean(msg.isBroadcast || msg.channelId === 'broadcast');
   };
 
   const doesMsgMatchSearch = (msg: ChatMessage, q: string): boolean => {
     if (!q) return true;
     const textMatch = (msg.text || '').toLowerCase().includes(q);
+    const subjectMatch = (msg.broadcastSubject || '').toLowerCase().includes(q);
     const senderMatch = (msg.senderName || '').toLowerCase().includes(q);
     const mentionMatch = (msg.mentions || []).some(m => m.toLowerCase().includes(q));
     const jobMatch = (msg.referencedJobNumbers || []).some(j => j.toLowerCase().includes(q));
@@ -469,7 +484,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
         ((job.customer_name || '').toLowerCase().includes(q) || (job.project_name || '').toLowerCase().includes(q))
       );
     });
-    return textMatch || senderMatch || mentionMatch || jobMatch || customerMatch;
+    return textMatch || subjectMatch || senderMatch || mentionMatch || jobMatch || customerMatch;
   };
 
   // Filter nested threads by search query (matches parent OR any nested reply) and active tab
@@ -830,6 +845,19 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
             </button>
           )}
 
+          {/* Greg Hyatt ONLY: Broadcast to All Users with Screenshot Attachment */}
+          {canSendBroadcast && onOpenBroadcastModal && !isMultiSelectMode && (
+            <button
+              type="button"
+              onClick={() => onOpenBroadcastModal(inputText.trim() || undefined)}
+              className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition flex items-center gap-1 text-[11px] font-extrabold shadow-xs whitespace-nowrap cursor-pointer"
+              title="Greg Hyatt Only: Send a team-wide broadcast message with screenshot attachments to all users"
+            >
+              <Megaphone className="w-3.5 h-3.5 shrink-0" />
+              <span>Broadcast All</span>
+            </button>
+          )}
+
           {/* Multi-Select Messages Mode Toggle */}
           <button
             type="button"
@@ -1122,6 +1150,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
 
             const renderMessageCard = (msg: ChatMessage, isNestedReply: boolean) => {
               const isMe = isOwnMessage(msg);
+              const isBroadcastMsg = Boolean(msg.isBroadcast || msg.channelId === 'broadcast');
               const mentionsMe = doesMsgMentionCurrentUser(msg);
               const isSelected = selectedMessageIds.has(msg.id);
               const isMsgUnread = !isMe && !(msg.readByStaffIds || []).includes(currentStaff.id);
@@ -1142,6 +1171,8 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                   } ${
                     isSelected
                       ? 'bg-blue-600/20 border-2 border-blue-400 ring-2 ring-blue-500/20 shadow-md'
+                      : isBroadcastMsg
+                      ? 'bg-gradient-to-br from-amber-950/50 via-slate-950/90 to-slate-950 border border-amber-500/50 border-l-2 border-l-amber-400 shadow-sm'
                       : isMsgUnread || showThreadGreenDot
                       ? 'bg-emerald-950/20 border border-emerald-500/40 border-l-2 border-l-emerald-400 shadow-xs'
                       : mentionsMe
@@ -1358,10 +1389,81 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                     </div>
                   )}
 
+                  {/* Team Broadcast Banner Bar (Greg Hyatt All-Users Announcement) */}
+                  {isBroadcastMsg && (
+                    <div className={`space-y-1.5 ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} pb-1`}>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500 text-slate-950">
+                            <Megaphone className="w-2.5 h-2.5" />
+                            <span>Team Broadcast • All Users</span>
+                          </span>
+                          {msg.attachments && msg.attachments.length > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-200 bg-amber-500/15 border border-amber-500/40 px-1.5 py-0.5 rounded">
+                              <ImageIcon className="w-2.5 h-2.5 text-amber-400" />
+                              <span>{msg.attachments.length} screenshot{msg.attachments.length > 1 ? 's' : ''}</span>
+                            </span>
+                          )}
+                          {canSendBroadcast && activeRecipientRoster.length > 0 && (() => {
+                            const readByIds = new Set(msg.readByStaffIds || []);
+                            const seenUsers = activeRecipientRoster.filter(u => readByIds.has(u.id));
+                            const unseenUsers = activeRecipientRoster.filter(u => !readByIds.has(u.id));
+                            const tooltip = [
+                              seenUsers.length > 0 ? `Seen by: ${seenUsers.map(u => u.name).join(', ')}` : 'Not yet read by team members',
+                              unseenUsers.length > 0 ? `Pending: ${unseenUsers.map(u => u.name).join(', ')}` : ''
+                            ].filter(Boolean).join(' | ');
+                            return (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-300 bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 rounded"
+                                title={tooltip}
+                              >
+                                <Eye className="w-2.5 h-2.5 text-emerald-400" />
+                                <span>Seen {seenUsers.length}/{activeRecipientRoster.length}</span>
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        {onViewBroadcast && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onViewBroadcast(msg);
+                            }}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-400/40 px-2 py-0.5 rounded-md transition cursor-pointer"
+                            title="Open full broadcast & screenshots"
+                          >
+                            <span>Expand</span>
+                            <ArrowUpRight className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      {msg.broadcastSubject && (
+                        <h4 className="text-xs font-extrabold text-amber-100 leading-snug">
+                          {msg.broadcastSubject}
+                        </h4>
+                      )}
+                    </div>
+                  )}
+
                   {/* Message Body (preserves multi-paragraph line breaks) */}
                   <div className={`text-xs text-slate-200 leading-relaxed whitespace-pre-wrap ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'} break-words`}>
                     {renderMessageContent(msg.text)}
                   </div>
+
+                  {/* Inline Screenshot Attachments (e.g. from Greg's Team Broadcast) */}
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div className={`pt-1.5 grid gap-2 ${msg.attachments.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} ${isMultiSelectMode ? 'pl-14' : isNestedReply ? 'pl-7' : 'pl-8'}`}>
+                      {msg.attachments.map((att) => (
+                        <ChatScreenshotThumbnail
+                          key={att.id}
+                          attachment={att}
+                          compact={msg.attachments!.length > 1}
+                          onClick={(clicked) => setPreviewAttachment(clicked)}
+                        />
+                      ))}
+                    </div>
+                  )}
 
                   {/* Highlighted Tagged Drafters Summary (confirms all tagged team members) */}
                   {(() => {
@@ -1781,6 +1883,18 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
             <span>Link Plan #</span>
           </button>
 
+          {canSendBroadcast && onOpenBroadcastModal && (
+            <button
+              type="button"
+              onClick={() => onOpenBroadcastModal(inputText.trim() || undefined)}
+              className="flex items-center gap-1 px-2 py-0.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 hover:text-amber-100 text-[11px] font-bold rounded-md border border-amber-500/40 transition cursor-pointer"
+              title="Greg Hyatt Only: Broadcast to all users with screenshot attachment(s)"
+            >
+              <Megaphone className="w-3 h-3 text-amber-400" />
+              <span>Broadcast + Image</span>
+            </button>
+          )}
+
           <span className="text-[10px] text-slate-500 ml-auto font-mono hidden sm:inline">
             Enter ↵ send • Shift+Enter new line
           </span>
@@ -1854,6 +1968,12 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Full-Resolution Screenshot Lightbox */}
+      <ChatScreenshotLightbox
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
     </div>
   );
 };

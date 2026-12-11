@@ -324,6 +324,15 @@ export interface HelpDeskTicket {
   chatMessageId?: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  size: string;
+  type: string;
+  url: string;
+  uploadedAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -344,6 +353,10 @@ export interface ChatMessage {
   readByStaffIds: string[]; // staff IDs who have read this message
   hiddenByStaffIds?: string[]; // staff IDs who cleared/hid this message from their own view (never deletes for others)
   channelId?: string;
+  // Greg Hyatt-only Team Broadcast metadata & screenshot attachments
+  isBroadcast?: boolean;
+  broadcastSubject?: string;
+  attachments?: ChatAttachment[];
   // Help Desk routing metadata (private to Greg Hyatt on submission, and private to Greg + submitter on reply)
   isHelpDeskTicket?: boolean;
   helpDeskTicketId?: string;
@@ -412,6 +425,7 @@ export interface AppNotification {
     | 'tag_mention'
     | 'tag_reply'
     | 'chat_message'
+    | 'broadcast'
     | 'help_desk_ticket'
     | 'help_desk_reply';
   jobId?: string;
@@ -419,6 +433,7 @@ export interface AppNotification {
   taskId?: string;
   ticketId?: string;
   ticketNumber?: string;
+  broadcastMessageId?: string;
   senderName?: string;
   commentId?: string;
   projectDetails?: {

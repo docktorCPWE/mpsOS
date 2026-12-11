@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Job, JobActiveTimer, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, TaskAttachment, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
+import { Megaphone, Image as ImageIcon, CheckCheck, ArrowUpRight } from 'lucide-react';
+import { Job, JobActiveTimer, JobPhase, EmailTemplate, PinnedLocation, TimeLog, JobComment, StaffUser, AppNotification, DelegatedWorkItem, TaskAttachment, ChatAttachment, ChatMessage, TimeCardShift, TimeCardBreak, GregDevProjectCard, GregDevTimeEntry, PayrollEntry, DeliverableFile, HelpDeskTicket, HelpDeskTicketType, HelpDeskTicketStatus, HelpDeskAttachment, HelpDeskReply, NotificationPreferences } from './types';
 import { getStoredJobs, saveStoredJobs, resetStoredJobs, getStoredChatMessages, saveStoredChatMessages, getStoredPendingChatOutbox, saveStoredPendingChatOutbox, getStoredPendingJobComments, saveStoredPendingJobComments, STAFF_USERS, INITIAL_NOTIFICATIONS, isMessageRelevantForUser, doesNameMatchStaff, getStoredStaff, saveStoredStaff, resetStoredStaff, getStoredTimeCards, saveStoredTimeCards, resetStoredTimeCards, isStaffExemptFromClock, getStoredNotifications, saveStoredNotifications, addDismissedNotificationId, getDismissedNotificationIds, canUserCreateJob, getStoredActiveStaffId, saveStoredActiveStaffId, getStoredPayrollEntries, saveStoredPayrollEntries, resetStoredPayrollEntries, getStoredPreferredLayout, saveStoredPreferredLayout, canUserDeleteDelegatedItem, canUserEditDelegation, isStaffDeleted, isLegacyMockStaffDoc, addDeletedStaffId, removeDeletedStaffId, canViewTeamProfiles, canSwitchStaffAccounts, canUserManageStaff, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from './data/mockData';
 import { extractMentionedStaff, doesNotificationMatchStaff } from './utils/mentionUtils';
 import { initNotificationAudioUnlock, playNotificationSound } from './utils/notificationSound';
@@ -106,6 +107,8 @@ import { GregDevProjectCardsSection } from './components/GregDevProjectCardsSect
 import { GregDevTimeReviewModal } from './components/GregDevTimeReviewModal';
 import { HelpDeskModal, generateNextHelpDeskTicketNumber } from './components/HelpDeskModal';
 import { GregHelpDeskBoardsSection, formatHelpDeskReplyWithInstructions } from './components/GregHelpDeskBoardsSection';
+import { GregBroadcastModal } from './components/GregBroadcastModal';
+import { BroadcastViewerModal } from './components/BroadcastViewerModal';
 import { NotificationSettingsModal } from './components/NotificationSettingsModal';
 import { LiveNotificationToasts, LiveToastItem } from './components/LiveNotificationToasts';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -208,6 +211,9 @@ export default function App() {
   });
   const [isHelpDeskModalOpen, setIsHelpDeskModalOpen] = useState(false);
   const [highlightedHelpDeskTicketId, setHighlightedHelpDeskTicketId] = useState<string | null>(null);
+  const [isGregBroadcastModalOpen, setIsGregBroadcastModalOpen] = useState(false);
+  const [broadcastInitialDraft, setBroadcastInitialDraft] = useState('');
+  const [activeBroadcastViewerMsg, setActiveBroadcastViewerMsg] = useState<ChatMessage | null>(null);
   const [isNotificationSettingsOpen, setIsNotificationSettingsOpen] = useState(false);
   const [liveToasts, setLiveToasts] = useState<LiveToastItem[]>([]);
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() =>
@@ -218,6 +224,7 @@ export default function App() {
   const devCardsRef = useRef<GregDevProjectCard[]>(devCards);
   const devEntriesRef = useRef<GregDevTimeEntry[]>(devEntries);
   const jobsRef = useRef<Job[]>(jobs);
+  const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
   const pendingDevCardMutationRef = useRef<Record<string, { atMs: number; card: GregDevProjectCard }>>({});
   const pendingJobTimerMutationRef = useRef<Record<string, Record<string, {
     atMs: number;
@@ -2143,10 +2150,31 @@ export default function App() {
     setLiveToasts(prev => prev.filter(t => t.id !== toastId));
   }, []);
 
+  // Keep chatMessagesRef synchronized for notification click handlers
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages;
+  }, [chatMessages]);
+
+  const handleOpenBroadcastMessage = useCallback((broadcastMessageId?: string) => {
+    if (broadcastMessageId) {
+      const found = chatMessagesRef.current.find(m => m.id === broadcastMessageId);
+      if (found) {
+        setActiveBroadcastViewerMsg(found);
+        return;
+      }
+    }
+    setIsChatOpen(true);
+  }, []);
+
   // Unified click handler for live toast banners and OS browser push notifications
   const handleOpenNotificationTarget = useCallback((notif: AppNotification) => {
     if (!notif.id.startsWith('toast-chat-') && !notif.id.startsWith('test-notif-')) {
       handleMarkNotificationRead(notif.id);
+    }
+
+    if (notif.type === 'broadcast') {
+      handleOpenBroadcastMessage(notif.broadcastMessageId);
+      return;
     }
 
     if (notif.type === 'help_desk_ticket') {
@@ -2320,7 +2348,7 @@ export default function App() {
 
     if (newlyArrived.length > 0) {
       const hasMentionOrHelpDesk = newlyArrived.some(
-        n => n.type === 'tag_mention' || n.type === 'tag_reply' || n.type === 'help_desk_ticket' || n.type === 'help_desk_reply'
+        n => n.type === 'tag_mention' || n.type === 'tag_reply' || n.type === 'help_desk_ticket' || n.type === 'help_desk_reply' || n.type === 'broadcast'
       );
       if (hasMentionOrHelpDesk) {
         recentMentionAlertAtRef.current = Date.now();
@@ -2365,8 +2393,8 @@ export default function App() {
       const tsMs = new Date(msg.timestamp || 0).getTime();
       if (Number.isFinite(tsMs) && tsMs > 0 && nowMs - tsMs > 120_000) continue;
 
-      // Help Desk messages always emit a dedicated AppNotification — skip duplicate chat alert
-      if (msg.isHelpDeskTicket || msg.channelId === 'help_desk') continue;
+      // Help Desk and Team Broadcast messages always emit a dedicated AppNotification — skip duplicate chat alert
+      if (msg.isHelpDeskTicket || msg.channelId === 'help_desk' || msg.isBroadcast || msg.channelId === 'broadcast') continue;
 
       const explicitlyMentionsMe =
         (msg.mentions || []).some(m => doesNameMatchStaff(m, owner)) ||
@@ -4478,10 +4506,141 @@ export default function App() {
     );
   }).length;
 
-  // Strictly Greg Hyatt view check for Issue Tracker & Suggestions boards
+  // Strictly Greg Hyatt view check for Issue Tracker, Suggestions boards, and Team Broadcasts
   const isGregOnlyView =
     isUserGregHyatt(currentStaff) &&
     (!authenticatedStaff || isUserGregHyatt(authenticatedStaff));
+
+  // Unread Team Broadcasts sent by Greg Hyatt for the current user (newest first)
+  const unreadBroadcastMessages = chatMessages
+    .filter(m => {
+      if (!(m.isBroadcast || m.channelId === 'broadcast')) return false;
+      const isOwn =
+        m.senderId === currentStaff.id ||
+        Boolean(m.senderAuthUid && currentStaff.authUid && m.senderAuthUid === currentStaff.authUid) ||
+        doesNameMatchStaff(m.senderName, currentStaff);
+      if (isOwn) return false;
+      if (Array.isArray(m.hiddenByStaffIds) && m.hiddenByStaffIds.includes(currentStaff.id)) return false;
+      return !(m.readByStaffIds || []).includes(currentStaff.id);
+    })
+    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+
+  // Mark a broadcast message read AND clear any matching broadcast notification in the bell
+  const handleMarkBroadcastRead = (messageId: string) => {
+    handleMarkChatRead([messageId]);
+    const matchingNotifs = notifications.filter(
+      n => !n.read && n.type === 'broadcast' && n.broadcastMessageId === messageId && doesNotificationMatchStaff(n, currentStaff)
+    );
+    matchingNotifs.forEach(n => handleMarkNotificationRead(n.id));
+  };
+
+  // Greg Hyatt ONLY: Send a team-wide broadcast with optional screenshot attachments to ALL active users
+  const handleSendBroadcastMessage = async (payload: {
+    subject: string;
+    message: string;
+    attachments: ChatAttachment[];
+  }): Promise<{ message: ChatMessage; recipientCount: number }> => {
+    if (!isGregOnlyView) {
+      throw new Error('Restricted: Only Greg Hyatt can send team-wide broadcasts.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const baseTs = Date.now();
+    const lookupRoster = staffList.length > 0 ? staffList : STAFF_USERS;
+
+    // Deduplicate all active recipients excluding Greg Hyatt
+    const seenKeys = new Set<string>();
+    const activeRecipients = lookupRoster.filter(s => {
+      if (!s || s.status === 'inactive') return false;
+      if (isUserGregHyatt(s)) return false;
+      const key = (s.email || s.id || s.name).toLowerCase().trim();
+      if (!key || seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      return true;
+    });
+
+    const trimmedSubject = (payload.subject || '').trim().slice(0, 200);
+    const trimmedText = (payload.message || '').trim().slice(0, 4000);
+    const cleanAttachments = Array.isArray(payload.attachments) ? payload.attachments.slice(0, 10) : [];
+
+    const newMsg: ChatMessage = {
+      id: `msg-broadcast-${baseTs}-${Math.random().toString(36).slice(2, 6)}`,
+      senderId: currentStaff.id,
+      ...(authUser?.uid ? { senderAuthUid: authUser.uid } : currentStaff.authUid ? { senderAuthUid: currentStaff.authUid } : {}),
+      senderName: currentStaff.name,
+      senderRole: currentStaff.title || 'Owner & Principal Architect',
+      text: trimmedText,
+      timestamp: nowIso,
+      mentions: ['Everyone'],
+      readByStaffIds: [currentStaff.id],
+      hiddenByStaffIds: [],
+      channelId: 'broadcast',
+      isBroadcast: true,
+      ...(trimmedSubject ? { broadcastSubject: trimmedSubject } : {}),
+      ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {})
+    };
+
+    pendingChatSendRef.current[newMsg.id] = {
+      atMs: baseTs,
+      message: newMsg,
+      retryCount: 0,
+      lastRetryAtMs: baseTs
+    };
+    saveStoredPendingChatOutbox(pendingChatSendRef.current);
+    setSyncingChatMessageIds(prev => (prev.includes(newMsg.id) ? prev : [...prev, newMsg.id]));
+
+    setChatMessages(prev => {
+      if (prev.some(m => m.id === newMsg.id)) return prev;
+      const updated = [...prev, newMsg];
+      saveStoredChatMessages(updated);
+      return updated;
+    });
+
+    try {
+      await saveChatMessageToFirestore(newMsg);
+      setSyncingChatMessageIds(prev => prev.filter(id => id !== newMsg.id));
+      setFailedChatMessageIds(prev => prev.filter(id => id !== newMsg.id));
+    } catch (err) {
+      console.warn('[Firestore] Error saving broadcast message:', err);
+      const pendingEntry = pendingChatSendRef.current[newMsg.id];
+      if (pendingEntry) pendingEntry.failed = true;
+      setSyncingChatMessageIds(prev => prev.filter(id => id !== newMsg.id));
+      setFailedChatMessageIds(prev => (prev.includes(newMsg.id) ? prev : [...prev, newMsg.id]));
+      throw err;
+    }
+
+    // Dispatch a real-time cross-device broadcast notification to EVERY active team member
+    const attachTag =
+      cleanAttachments.length > 0
+        ? ` [${cleanAttachments.length} screenshot${cleanAttachments.length > 1 ? 's' : ''} attached]`
+        : '';
+    const snippet = `${trimmedText.slice(0, 140)}${trimmedText.length > 140 ? '...' : ''}${attachTag}`;
+    const notifTitle = trimmedSubject
+      ? `Team Broadcast from Greg Hyatt: ${trimmedSubject}`
+      : 'Team Broadcast from Greg Hyatt';
+
+    const broadcastNotifications: AppNotification[] = activeRecipients.map((recipient, idx) => ({
+      id: `notif-broadcast-${baseTs}-${idx}-${recipient.id}`,
+      recipientName: recipient.name,
+      recipientEmail: recipient.email || '',
+      title: notifTitle,
+      message: snippet,
+      timestamp: nowIso,
+      read: false,
+      type: 'broadcast',
+      broadcastMessageId: newMsg.id,
+      senderName: currentStaff.name
+    }));
+
+    if (broadcastNotifications.length > 0) {
+      handleDispatchNotifications(broadcastNotifications);
+    }
+
+    return {
+      message: newMsg,
+      recipientCount: activeRecipients.length
+    };
+  };
 
   // Unread Help Desk indicator count:
   // - For Greg Hyatt: unread submitted tickets (readByGreg === false)
@@ -6707,6 +6866,7 @@ export default function App() {
         onOpenHelpDesk={() => setIsHelpDeskModalOpen(true)}
         unreadHelpDeskCount={unreadHelpDeskCount}
         onJumpToHelpDeskTicket={handleJumpToHelpDeskTicket}
+        onOpenBroadcastMessage={handleOpenBroadcastMessage}
         onToggleChat={() => {
           setIsChatOpen(prev => !prev);
         }}
@@ -6903,6 +7063,71 @@ export default function App() {
           onOpenNewTicketModal={() => setIsHelpDeskModalOpen(true)}
         />
       )}
+
+      {/* Unread Team Broadcast Announcement Banner from Greg Hyatt (visible to all recipients until read) */}
+      {userRole !== 'customer' && unreadBroadcastMessages.length > 0 && (() => {
+        const latestBroadcast = unreadBroadcastMessages[0];
+        const shotCount = latestBroadcast.attachments?.length || 0;
+        return (
+          <div className="bg-gradient-to-r from-amber-950 via-slate-900 to-amber-950/90 border-b border-amber-500/50 text-amber-50 shadow-md">
+            <div className="w-full px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center text-amber-300 shrink-0">
+                  <Megaphone className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 shrink-0">
+                      Team Broadcast from Greg Hyatt
+                    </span>
+                    {unreadBroadcastMessages.length > 1 && (
+                      <span className="text-[10px] font-mono font-bold text-amber-200 bg-amber-500/15 border border-amber-400/40 px-1.5 py-0.5 rounded">
+                        +{unreadBroadcastMessages.length - 1} more unread
+                      </span>
+                    )}
+                    {shotCount > 0 && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-200 bg-slate-900/80 border border-amber-500/40 px-1.5 py-0.5 rounded">
+                        <ImageIcon className="w-3 h-3 text-amber-400" />
+                        <span>{shotCount} screenshot{shotCount > 1 ? 's' : ''}</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-100 mt-0.5 truncate">
+                    {latestBroadcast.broadcastSubject ? (
+                      <>
+                        <strong className="text-amber-200">{latestBroadcast.broadcastSubject}:</strong>{' '}
+                        {latestBroadcast.text}
+                      </>
+                    ) : (
+                      latestBroadcast.text
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveBroadcastViewerMsg(latestBroadcast)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold shadow-xs transition cursor-pointer"
+                >
+                  <span>{shotCount > 0 ? 'View Message & Screenshot' : 'Read Broadcast'}</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleMarkBroadcastRead(latestBroadcast.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-semibold border border-slate-700 transition cursor-pointer"
+                  title="Mark broadcast as read"
+                >
+                  <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Mark Read</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Main OS View Switcher */}
       <main className="flex-1">
@@ -7158,6 +7383,47 @@ export default function App() {
               : notificationPrefs.categories,
           });
         }}
+        isGregOnly={isGregOnlyView}
+        onOpenBroadcastModal={
+          isGregOnlyView
+            ? (draft) => {
+                setBroadcastInitialDraft(draft || '');
+                setIsGregBroadcastModalOpen(true);
+              }
+            : undefined
+        }
+        onViewBroadcast={(msg) => setActiveBroadcastViewerMsg(msg)}
+      />
+
+      {/* MODAL: Greg Hyatt ONLY Team Broadcast Composer */}
+      {isGregOnlyView && (
+        <GregBroadcastModal
+          isOpen={isGregBroadcastModalOpen}
+          onClose={() => {
+            setIsGregBroadcastModalOpen(false);
+            setBroadcastInitialDraft('');
+          }}
+          currentStaff={currentStaff}
+          staffList={staffList}
+          isGregOnly={isGregOnlyView}
+          initialDraft={broadcastInitialDraft}
+          onSendBroadcast={handleSendBroadcastMessage}
+          onOpenChatAfterSend={() => setIsChatOpen(true)}
+        />
+      )}
+
+      {/* MODAL: Team Broadcast & Screenshot Reader */}
+      <BroadcastViewerModal
+        message={activeBroadcastViewerMsg}
+        onClose={() => setActiveBroadcastViewerMsg(null)}
+        isUnread={Boolean(
+          activeBroadcastViewerMsg &&
+            !doesNameMatchStaff(activeBroadcastViewerMsg.senderName, currentStaff) &&
+            activeBroadcastViewerMsg.senderId !== currentStaff.id &&
+            !(activeBroadcastViewerMsg.readByStaffIds || []).includes(currentStaff.id)
+        )}
+        onMarkAsRead={(messageId) => handleMarkBroadcastRead(messageId)}
+        onOpenInChat={() => setIsChatOpen(true)}
       />
 
       {/* MODAL: Help Desk Ticket Submission Modal */}

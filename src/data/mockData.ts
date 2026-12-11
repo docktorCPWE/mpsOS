@@ -553,6 +553,11 @@ export function isMessageRelevantForUser(
     Boolean(msg.senderAuthUid && staff.authUid && msg.senderAuthUid === staff.authUid) ||
     doesNameMatchStaff(msg.senderName, staff);
 
+  // Team Broadcast messages sent by Greg Hyatt are always delivered to ALL studio users
+  if (msg.isBroadcast || msg.channelId === 'broadcast') {
+    return true;
+  }
+
   // Help Desk Ticket messages are strictly private:
   // - Submissions go to Greg Hyatt AND remain visible to the person who submitted them.
   // - Replies from Greg go directly back to the person who submitted the ticket (and remain visible to Greg).
