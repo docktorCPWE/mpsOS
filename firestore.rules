@@ -32,10 +32,33 @@ service cloud.firestore {
       }
     }
 
+    function staffRateUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['hourlyRate', 'hourly_rate', 'hourlyRateUpdatedAt']);
+    }
+
+    function isValidStaffRateMutation() {
+      return ('hourlyRate' in request.resource.data)
+        && request.resource.data.hourlyRate is number
+        && request.resource.data.hourlyRate >= 0
+        && ('hourly_rate' in request.resource.data)
+        && request.resource.data.hourly_rate is number
+        && request.resource.data.hourly_rate == request.resource.data.hourlyRate
+        && ('hourlyRateUpdatedAt' in request.resource.data)
+        && request.resource.data.hourlyRateUpdatedAt is int
+        && request.resource.data.hourlyRateUpdatedAt > 0
+        && (
+          !('hourlyRateUpdatedAt' in resource.data)
+          || !(resource.data.hourlyRateUpdatedAt is int)
+          || request.resource.data.hourlyRateUpdatedAt > resource.data.hourlyRateUpdatedAt
+        );
+    }
+
     // Staff user profiles & drafter roster
     match /staff/{staffId} {
       allow read: if true;
-      allow create, update: if isValidId(staffId);
+      allow create: if isValidId(staffId)
+        && (!('hourlyRate' in request.resource.data) || (request.resource.data.hourlyRate is number && request.resource.data.hourlyRate >= 0));
+      allow update: if isValidId(staffId) && (staffRateUnchanged() || isValidStaffRateMutation());
       allow delete: if isValidId(staffId);
     }
 

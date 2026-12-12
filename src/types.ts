@@ -239,6 +239,7 @@ export interface StaffUser {
   role: 'admin' | 'drafter_lead' | 'drafter';
   department?: StaffDepartment;
   hourlyRate?: number;
+  hourlyRateUpdatedAt?: number;
   status?: 'active' | 'inactive';
   joinedDate?: string;
   

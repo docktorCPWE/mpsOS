@@ -51,6 +51,7 @@ interface StaffManagementModalProps {
   onSwitchToStaff?: (staff: StaffUser) => void;
   onAddStaff: (newStaff: StaffUser) => void | Promise<void>;
   onUpdateStaff: (updatedStaff: StaffUser) => void | Promise<void>;
+  onPatchStaffFields?: (staffId: string, fields: Partial<StaffUser>) => void | Promise<void>;
   onDeleteStaff: (staffId: string) => void;
   onResetStaff: () => void;
 }
@@ -190,6 +191,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
   onSwitchToStaff,
   onAddStaff,
   onUpdateStaff,
+  onPatchStaffFields,
   onDeleteStaff,
   onResetStaff
 }) => {
@@ -348,7 +350,8 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
       return;
     }
 
-    const baseRecord: Partial<StaffUser> = isCreatingNew ? {} : (editingStaff || {});
+    const rawBaseRecord: Partial<StaffUser> & { hourly_rate?: unknown } = isCreatingNew ? {} : (editingStaff || {});
+    const { hourly_rate: _discardLegacyRate, ...baseRecord } = rawBaseRecord;
     const trimmedRate = String(formData.hourlyRate ?? '').trim();
     if (trimmedRate === '') {
       setFormError('Please enter a valid hourly billing rate (0 or greater) before saving.');
@@ -388,10 +391,10 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     try {
       if (isCreatingNew) {
         await Promise.resolve(onAddStaff(payload));
-        showToast(`Added ${payload.name} to My Plan Store OS staff roster.`);
+        showToast(`Added ${payload.name} ($${safeRate}/hr) to My Plan Store OS staff roster.`);
       } else {
         await Promise.resolve(onUpdateStaff(payload));
-        showToast(`Saved permissions & profile for ${payload.name}.`);
+        showToast(`Saved & verified profile for ${payload.name} ($${safeRate}/hr).`);
       }
 
       setIsCreatingNew(false);
@@ -399,7 +402,7 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
       setFormError(null);
     } catch (err) {
       console.error('[StaffManagementModal] Failed to save staff profile:', err);
-      setFormError('Could not save changes to the cloud database. Please check your connection and click Save Changes again.');
+      setFormError('Could not verify saved changes in the cloud database. Please check your connection and click Save Changes again.');
     } finally {
       setIsSavingForm(false);
     }
@@ -417,12 +420,13 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
       return;
     }
 
-    const updated: StaffUser = {
-      ...staff,
-      [permKey]: !Boolean(staff[permKey])
-    };
+    const nextValue = !Boolean(staff[permKey]);
     try {
-      await Promise.resolve(onUpdateStaff(updated));
+      if (onPatchStaffFields) {
+        await Promise.resolve(onPatchStaffFields(staff.id, { [permKey]: nextValue }));
+      } else {
+        await Promise.resolve(onUpdateStaff({ ...staff, [permKey]: nextValue }));
+      }
       showToast(`Saved permission update for ${staff.name}.`);
     } catch (err) {
       console.error('[StaffManagementModal] Quick toggle failed:', err);
@@ -439,7 +443,11 @@ export const StaffManagementModal: React.FC<StaffManagementModalProps> = ({
     }
     const newStatus = staff.status === 'inactive' ? 'active' : 'inactive';
     try {
-      await Promise.resolve(onUpdateStaff({ ...staff, status: newStatus }));
+      if (onPatchStaffFields) {
+        await Promise.resolve(onPatchStaffFields(staff.id, { status: newStatus }));
+      } else {
+        await Promise.resolve(onUpdateStaff({ ...staff, status: newStatus }));
+      }
       showToast(`${staff.name} is now ${newStatus}`);
     } catch (err) {
       console.error('[StaffManagementModal] Status toggle failed:', err);

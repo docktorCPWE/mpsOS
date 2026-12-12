@@ -791,7 +791,7 @@ export function exportGregDevTimeEntriesCSV(
       safe(endFormatted),
       safe(hhmmss),
       safe(totalHours),
-      safe(`$${e.hourlyRate || 150}.00`),
+      safe(`$${(typeof e.hourlyRate === 'number' && Number.isFinite(e.hourlyRate) ? e.hourlyRate : 150).toFixed(2)}`),
       safe(`$${e.billableAmount.toFixed(2)}`),
       safe(e.notes || ''),
       safe(e.createdAt || '')

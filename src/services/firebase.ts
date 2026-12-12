@@ -22,6 +22,7 @@ import {
   setDoc,
   deleteDoc,
   getDocs,
+  getDocsFromServer,
   writeBatch,
   query,
   orderBy,
@@ -1428,27 +1429,39 @@ export async function seedInitialJobsToFirestore(initialJobs: Job[]): Promise<vo
 // STAFF SYNCHRONIZATION
 // ----------------------------------------------------
 
-function normalizeStaffDoc(rawData: Record<string, any>, docId: string): StaffUser {
-  const rawRate = rawData.hourlyRate !== undefined ? rawData.hourlyRate : rawData.hourly_rate;
-  let normalizedRate: number | undefined = undefined;
+function parseValidHourlyRate(rawRate: unknown): number | undefined {
   if (typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0) {
-    normalizedRate = rawRate;
-  } else if (typeof rawRate === 'string' && rawRate.trim() !== '') {
+    return Math.round(rawRate * 100) / 100;
+  }
+  if (typeof rawRate === 'string' && rawRate.trim() !== '') {
     const parsed = Number(rawRate.trim());
     if (Number.isFinite(parsed) && parsed >= 0) {
-      normalizedRate = parsed;
+      return Math.round(parsed * 100) / 100;
     }
   }
+  return undefined;
+}
+
+function normalizeStaffDoc(rawData: Record<string, any>, docId: string): StaffUser {
+  const { hourly_rate: legacyHourlyRate, ...restRaw } = rawData || {};
+  const normalizedRate =
+    parseValidHourlyRate(restRaw.hourlyRate) ?? parseValidHourlyRate(legacyHourlyRate);
+  const rawUpdatedAt = restRaw.hourlyRateUpdatedAt;
+  const normalizedRateUpdatedAt =
+    typeof rawUpdatedAt === 'number' && Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0
+      ? Math.floor(rawUpdatedAt)
+      : undefined;
 
   return {
-    ...(rawData as StaffUser),
+    ...(restRaw as StaffUser),
     id: docId,
-    ...(normalizedRate !== undefined ? { hourlyRate: normalizedRate } : {})
+    ...(normalizedRate !== undefined ? { hourlyRate: normalizedRate } : {}),
+    ...(normalizedRateUpdatedAt !== undefined ? { hourlyRateUpdatedAt: normalizedRateUpdatedAt } : {})
   };
 }
 
 export function subscribeToStaff(
-  onUpdate: (staff: StaffUser[]) => void,
+  onUpdate: (staff: StaffUser[], meta: { fromCache: boolean; hasPendingWrites: boolean }) => void,
   onSeedNeeded: () => void
 ): () => void {
   const path = 'staff';
@@ -1456,14 +1469,21 @@ export function subscribeToStaff(
     const unsub = onSnapshot(
       collection(db, path),
       (snapshot) => {
+        const meta = {
+          fromCache: snapshot.metadata.fromCache,
+          hasPendingWrites: snapshot.metadata.hasPendingWrites
+        };
         if (snapshot.empty) {
-          onSeedNeeded();
+          // Never trigger destructive seeding from an empty local cache snapshot
+          if (!meta.fromCache) {
+            onSeedNeeded();
+          }
         } else {
           const staff: StaffUser[] = [];
           snapshot.forEach((docSnap) => {
             staff.push(normalizeStaffDoc(docSnap.data() as Record<string, any>, docSnap.id));
           });
-          onUpdate(staff);
+          onUpdate(staff, meta);
         }
       },
       (error) => {
@@ -1477,24 +1497,51 @@ export function subscribeToStaff(
   }
 }
 
-export async function saveStaffToFirestore(staffUser: StaffUser): Promise<void> {
+export async function saveStaffToFirestore(
+  staffUser: StaffUser,
+  options?: { expectedHourlyRate?: number; rateChanged?: boolean }
+): Promise<void> {
   const rawId = String(staffUser.id || '').trim();
   const safeDocId = /^[a-zA-Z0-9_\-#]+$/.test(rawId) && rawId.length <= 128
     ? rawId
     : `staff-${rawId.replace(/[^a-zA-Z0-9_\-#]/g, '-').replace(/-+/g, '-').slice(0, 80) || Date.now()}`;
   const path = `staff/${safeDocId}`;
-  // Strip any undefined optional properties and keep hourlyRate / hourly_rate synchronized as finite numbers
-  const rawRate = staffUser.hourlyRate;
-  const parsedRate =
-    typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0
-      ? rawRate
-      : typeof rawRate === 'string' && String(rawRate).trim() !== '' && Number.isFinite(Number(rawRate)) && Number(rawRate) >= 0
-      ? Number(rawRate)
+  // Strip any stale legacy hourly_rate property and keep hourlyRate / hourly_rate synchronized as finite numbers
+  const { hourly_rate: _discardLegacyRate, ...cleanUser } = staffUser as StaffUser & { hourly_rate?: unknown };
+  const parsedRate = parseValidHourlyRate(cleanUser.hourlyRate);
+  const docRef = doc(db, 'staff', safeDocId);
+
+  // If the hourly rate is being updated, ensure hourlyRateUpdatedAt is strictly monotonic against server state
+  let rateUpdatedAt =
+    typeof cleanUser.hourlyRateUpdatedAt === 'number' &&
+    Number.isFinite(cleanUser.hourlyRateUpdatedAt) &&
+    cleanUser.hourlyRateUpdatedAt > 0
+      ? Math.floor(cleanUser.hourlyRateUpdatedAt)
       : undefined;
+
+  if (options?.rateChanged && parsedRate !== undefined) {
+    try {
+      const existingSnap = await getDocFromServer(docRef);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data() as Record<string, any>;
+        const serverTs =
+          typeof existingData.hourlyRateUpdatedAt === 'number' && Number.isFinite(existingData.hourlyRateUpdatedAt)
+            ? Math.floor(existingData.hourlyRateUpdatedAt)
+            : 0;
+        rateUpdatedAt = Math.max(Date.now(), rateUpdatedAt || 0, serverTs + 1);
+      } else {
+        rateUpdatedAt = Math.max(Date.now(), rateUpdatedAt || 0);
+      }
+    } catch {
+      rateUpdatedAt = Math.max(Date.now(), rateUpdatedAt || 0);
+    }
+  }
+
   const payloadWithRate: Record<string, any> = {
-    ...staffUser,
+    ...cleanUser,
     id: safeDocId,
-    ...(parsedRate !== undefined ? { hourlyRate: parsedRate, hourly_rate: parsedRate } : {})
+    ...(parsedRate !== undefined ? { hourlyRate: parsedRate, hourly_rate: parsedRate } : {}),
+    ...(rateUpdatedAt !== undefined ? { hourlyRateUpdatedAt: rateUpdatedAt } : {})
   };
   const sanitized = JSON.parse(JSON.stringify(payloadWithRate));
   const retryDelaysMs = [0, 400, 1100];
@@ -1505,7 +1552,18 @@ export async function saveStaffToFirestore(staffUser: StaffUser): Promise<void> 
       await new Promise(resolve => setTimeout(resolve, retryDelaysMs[attempt]));
     }
     try {
-      await setDoc(doc(db, 'staff', safeDocId), sanitized, { merge: true });
+      await setDoc(docRef, sanitized, { merge: true });
+      if (options?.expectedHourlyRate !== undefined) {
+        const verifySnap = await getDocFromServer(docRef);
+        const verifiedStaff = verifySnap.exists()
+          ? normalizeStaffDoc(verifySnap.data() as Record<string, any>, verifySnap.id)
+          : null;
+        if (!verifiedStaff || verifiedStaff.hourlyRate !== options.expectedHourlyRate) {
+          throw new Error(
+            `Server verification mismatch for ${safeDocId}: expected hourlyRate=${options.expectedHourlyRate}, got=${verifiedStaff?.hourlyRate}`
+          );
+        }
+      }
       return;
     } catch (err) {
       lastError = err;
@@ -1518,7 +1576,8 @@ export async function saveStaffToFirestore(staffUser: StaffUser): Promise<void> 
 
 export async function updateStaffFieldsInFirestore(
   staffId: string,
-  fields: Record<string, any>
+  fields: Record<string, any>,
+  options?: { throwOnError?: boolean }
 ): Promise<void> {
   if (!db || !staffId) return;
   const rawId = String(staffId).trim();
@@ -1528,15 +1587,30 @@ export async function updateStaffFieldsInFirestore(
     await setDoc(doc(db, 'staff', rawId), sanitized, { merge: true });
   } catch (err) {
     console.warn(`[Firestore] Targeted staff field update failed for ${rawId}:`, err);
+    if (options?.throwOnError) {
+      throw err;
+    }
   }
 }
 
 export async function seedStaffToFirestore(staffList: StaffUser[]): Promise<void> {
   const path = 'staff';
   try {
+    // Safety guard: verify on the live server that the staff collection is genuinely empty before seeding
+    const serverCheck = await getDocsFromServer(collection(db, path));
+    if (!serverCheck.empty) {
+      console.log(`[Firestore] Staff collection already has ${serverCheck.size} server docs. Skipping seed to preserve custom rates.`);
+      return;
+    }
+    const nowMs = Date.now();
     const batch = writeBatch(db);
     for (const staff of staffList) {
-      batch.set(doc(db, 'staff', staff.id), staff);
+      const rate = parseValidHourlyRate(staff.hourlyRate);
+      const docPayload = JSON.parse(JSON.stringify({
+        ...staff,
+        ...(rate !== undefined ? { hourlyRate: rate, hourly_rate: rate, hourlyRateUpdatedAt: nowMs } : {})
+      }));
+      batch.set(doc(db, 'staff', staff.id), docPayload);
     }
     await batch.commit();
     console.log(`[Firestore] Successfully seeded ${staffList.length} staff users to cloud database.`);
@@ -2335,7 +2409,12 @@ export async function syncAuthToStaffUser(
   // so manually pre-created staff records link cleanly with zero duplicates!
   if (db) {
     try {
-      const staffSnap = await getDocs(collection(db, 'staff'));
+      let staffSnap;
+      try {
+        staffSnap = await getDocsFromServer(collection(db, 'staff'));
+      } catch {
+        staffSnap = await getDocs(collection(db, 'staff'));
+      }
       let uidMatch: StaffUser | undefined;
       let emailMatch: StaffUser | undefined;
       let directIdMatch: StaffUser | undefined;
@@ -2486,16 +2565,29 @@ export async function syncAuthToStaffUser(
   }
 
   // Create fresh active staff profile for new or re-registering user immediately
+  const newStaffId = isOwnerEmail
+    ? 'staff-greg'
+    : isKyle
+    ? 'staff-kyle'
+    : isJason
+    ? 'staff-jason'
+    : isDrew
+    ? 'staff-drew'
+    : isEthan
+    ? 'staff-ethan'
+    : directStaffId;
+
   const newStaff: StaffUser = {
-    id: isKyle ? 'staff-kyle' : isJason ? 'staff-jason' : isDrew ? 'staff-drew' : isEthan ? 'staff-ethan' : directStaffId,
+    id: newStaffId,
     authUid: user.uid,
     emailVerified: isVerified,
-    name: resolvedDisplayName || (isKyle ? 'Kyle Edmonson' : isJason ? 'Jason Barnett' : isDrew ? 'Drew Lupkey' : isEthan ? 'Ethan Pierce' : user.email?.split('@')[0] || 'Staff Member'),
+    name: resolvedDisplayName || (isOwnerEmail ? 'Greg Hyatt' : isKyle ? 'Kyle Edmonson' : isJason ? 'Jason Barnett' : isDrew ? 'Drew Lupkey' : isEthan ? 'Ethan Pierce' : user.email?.split('@')[0] || 'Staff Member'),
     email: userEmail,
-    title: isOwnerEmail ? 'System Owner & Principal' : isKyle ? 'Lead Project Manager & Senior Drafter' : isJason ? 'Project Manager & Operations' : isDrew ? 'Admin & Billing Specialist' : isEthan ? 'Junior Drafter & CAD Specialist' : 'Architectural Drafter',
+    title: isOwnerEmail ? 'Owner & Principal Architect' : isKyle ? 'Lead Project Manager & Senior Drafter' : isJason ? 'Project Manager & Operations' : isDrew ? 'Admin & Billing Specialist' : isEthan ? 'Junior Drafter & CAD Specialist' : 'Architectural Drafter',
     role: isOwnerEmail || isJason || isDrew ? 'admin' : isKyle ? 'drafter_lead' : 'drafter',
-    department: isOwnerEmail || isKyle ? 'Management' : isJason ? 'Operations' : isDrew ? 'Finance' : 'Drafting',
+    department: isOwnerEmail ? 'Architecture' : isKyle ? 'Management' : isJason ? 'Operations' : isDrew ? 'Finance' : 'Drafting',
     hourlyRate: isOwnerEmail ? 150 : isJason ? 120 : isKyle ? 110 : isDrew ? 90 : 75,
+    hourlyRateUpdatedAt: Date.now(),
     status: 'active',
     joinedDate: new Date().toISOString().split('T')[0],
     canAccessFinancials: isOwnerEmail || isKyle || isJason || isDrew || isEthan,
@@ -2514,7 +2606,33 @@ export async function syncAuthToStaffUser(
   if (isVerified) {
     clearPendingSignupName(userEmail);
   }
-  await saveStaffToFirestore(newStaff);
+  // Only persist a brand-new default profile if we verified on Firestore that this doc does not already exist
+  if (checkedFirestore && db) {
+    try {
+      const existingCheck = await getDocFromServer(doc(db, 'staff', newStaff.id));
+      if (existingCheck.exists()) {
+        const existingStaff = normalizeStaffDoc(existingCheck.data() as Record<string, any>, existingCheck.id);
+        await updateStaffFieldsInFirestore(existingStaff.id, {
+          authUid: user.uid,
+          emailVerified: isVerified,
+          isOnline: !isInitialSignup || isVerified,
+          lastSeenAt: nowIso,
+          ...((!isInitialSignup || isVerified) ? { lastLoginAt: nowIso } : {})
+        });
+        return {
+          ...existingStaff,
+          authUid: user.uid,
+          emailVerified: isVerified,
+          isOnline: !isInitialSignup || isVerified,
+          lastSeenAt: nowIso
+        };
+      }
+    } catch (err) {
+      console.warn('[Firestore] Could not verify non-existence before creating new staff doc; skipping default write:', err);
+      return newStaff;
+    }
+    await saveStaffToFirestore(newStaff);
+  }
   return newStaff;
 }
 
@@ -2542,8 +2660,8 @@ export function subscribeToDevTimeEntries(callback: (entries: GregDevTimeEntry[]
           endTime: d.end_time || d.endTime || new Date().toISOString(),
           durationSeconds: d.duration_seconds || d.durationSeconds || 0,
           notes: d.notes || '',
-          hourlyRate: d.hourly_rate || d.hourlyRate || 150,
-          billableAmount: d.billable_amount || d.billableAmount || 0,
+          hourlyRate: parseValidHourlyRate(d.hourly_rate) ?? parseValidHourlyRate(d.hourlyRate) ?? 150,
+          billableAmount: typeof d.billable_amount === 'number' ? d.billable_amount : (typeof d.billableAmount === 'number' ? d.billableAmount : 0),
           shiftId: d.shift_id || d.shiftId,
           createdAt: d.created_at || d.createdAt || new Date().toISOString()
         });

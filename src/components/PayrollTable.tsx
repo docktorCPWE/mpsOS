@@ -780,7 +780,7 @@ export const PayrollTable: React.FC<PayrollTableProps> = ({
                   <option value="" disabled>Select an employee from directory...</option>
                   {staffList.map((staff) => (
                     <option key={staff.id} value={staff.id}>
-                      {staff.name} — {staff.title} ({staff.department || 'Drafting'}) [${staff.hourlyRate || 75}/hr]
+                      {staff.name} — {staff.title} ({staff.department || 'Drafting'}) [${typeof staff.hourlyRate === 'number' && Number.isFinite(staff.hourlyRate) ? staff.hourlyRate : 75}/hr]
                     </option>
                   ))}
                 </select>

@@ -246,7 +246,7 @@ export default function App() {
   const pendingChatDeleteRef = useRef<Record<string, number>>({});
   const pendingChatHideRef = useRef<Record<string, { atMs: number; staffId: string; mode?: 'hide' | 'unhide' }>>({});
   const pendingChatReadRef = useRef<Record<string, { atMs: number; staffId: string }>>({});
-  const pendingStaffMutationRef = useRef<Record<string, { atMs: number; staff: StaffUser }>>({});
+  const pendingStaffMutationRef = useRef<Record<string, { atMs: number; staff: StaffUser; settled?: boolean }>>({});
   const authenticatedStaffRef = useRef<StaffUser | null>(authenticatedStaff);
   const healedZombieTokensRef = useRef<Set<string>>(new Set());
   const lastDevCardHealAtRef = useRef<Record<string, number>>({});
@@ -254,6 +254,9 @@ export default function App() {
   const hasActiveWorkOrShiftRef = useRef<boolean>(false);
   const hasSeededTimeCardsRef = useRef<boolean>(false);
   const staffListRef = useRef<StaffUser[]>(staffList);
+  useEffect(() => {
+    staffListRef.current = staffList;
+  }, [staffList]);
   const lastActivityRef = useRef<number>(Date.now());
   const lastHeartbeatSentAtRef = useRef<number>(0);
   const sessionLoginAtRef = useRef<number>(Date.now());
@@ -477,6 +480,7 @@ export default function App() {
     }
     setChatMessages(getStoredChatMessages());
     const storedStaff = getStoredStaff();
+    staffListRef.current = storedStaff;
     setStaffList(storedStaff);
     const activeStaffId = getStoredActiveStaffId();
     const matchingStaff = (activeStaffId && storedStaff.find(s => s.id === activeStaffId || s.name.toLowerCase() === activeStaffId.toLowerCase() || (s.name.toLowerCase().includes('kyle') && activeStaffId.toLowerCase().includes('kyle')))) ||
@@ -931,13 +935,15 @@ export default function App() {
     );
 
     const unsubscribeStaff = subscribeToStaff(
-      (cloudStaff) => {
+      (cloudStaff, meta) => {
         if (cloudStaff && cloudStaff.length > 0) {
           const now = Date.now();
           const activeCloudStaff = cloudStaff.filter(s => !isLegacyMockStaffDoc(s));
           activeCloudStaff.forEach(s => {
             removeDeletedStaffId({ id: s.id, email: s.email });
           });
+
+          const isServerConfirmedSnapshot = Boolean(meta && !meta.fromCache && !meta.hasPendingWrites);
 
           const staffEditableFieldsMatch = (a: StaffUser, b: StaffUser): boolean => (
             a.name === b.name &&
@@ -967,12 +973,18 @@ export default function App() {
             const pending = pendingStaffMutationRef.current[cloudItem.id];
             if (!pending) return cloudItem;
 
-            if (staffEditableFieldsMatch(cloudItem, pending.staff) || (now - pending.atMs) > 25000) {
+            const isConfirmedMatch =
+              Boolean(pending.settled) &&
+              isServerConfirmedSnapshot &&
+              staffEditableFieldsMatch(cloudItem, pending.staff);
+            const isExpired = (now - pending.atMs) > 30000;
+
+            if (isConfirmedMatch || isExpired) {
               delete pendingStaffMutationRef.current[cloudItem.id];
               return cloudItem;
             }
 
-            // Preserve in-flight profile/permission edits while keeping latest cloud presence/auth fields
+            // Preserve in-flight profile/permission/rate edits while keeping latest cloud presence/auth fields
             return {
               ...cloudItem,
               ...pending.staff,
@@ -987,10 +999,10 @@ export default function App() {
           });
 
           // Retain newly added staff records that are still in flight to Firestore
-          const pendingEntries = Object.entries(pendingStaffMutationRef.current) as Array<[string, { atMs: number; staff: StaffUser }]>;
+          const pendingEntries = Object.entries(pendingStaffMutationRef.current) as Array<[string, { atMs: number; staff: StaffUser; settled?: boolean }]>;
           for (const [pendingId, pendingEntry] of pendingEntries) {
             if (!seenIds.has(pendingId)) {
-              if ((now - pendingEntry.atMs) <= 25000) {
+              if ((now - pendingEntry.atMs) <= 30000) {
                 reconciledCloud.push(pendingEntry.staff);
                 seenIds.add(pendingId);
               } else {
@@ -1000,12 +1012,21 @@ export default function App() {
           }
 
           // Ensure all active non-deleted core staff (Greg, Kyle, Jason, Drew, Ethan) exist in roster
+          // Skip core fallback injection on incomplete cached snapshots so hardcoded defaults never appear
           const merged = [...reconciledCloud];
-          for (const core of STAFF_USERS) {
-            if (isStaffDeleted(core)) continue;
-            const exists = merged.some(s => s.id === core.id || s.name.toLowerCase() === core.name.toLowerCase() || (core.name.toLowerCase().includes('kyle') && s.name.toLowerCase().includes('kyle')));
-            if (!exists) {
-              merged.push(core);
+          if (!meta?.fromCache) {
+            for (const core of STAFF_USERS) {
+              if (isStaffDeleted(core)) continue;
+              const coreEmail = (core.email || '').toLowerCase().trim();
+              const exists = merged.some(s =>
+                s.id === core.id ||
+                (coreEmail && s.email && s.email.toLowerCase().trim() === coreEmail) ||
+                s.name.toLowerCase() === core.name.toLowerCase() ||
+                (core.name.toLowerCase().includes('kyle') && s.name.toLowerCase().includes('kyle'))
+              );
+              if (!exists) {
+                merged.push(core);
+              }
             }
           }
 
@@ -1451,10 +1472,15 @@ export default function App() {
       if (user && user.emailVerified) {
         try {
           const matched = await syncAuthToStaffUser(user, staffListRef.current);
-          const layoutPref = matched.preferredLayout || getStoredPreferredLayout(matched.id || matched.email);
-          const hydratedStaff = { ...matched, preferredLayout: layoutPref };
+          const pendingMatch = pendingStaffMutationRef.current[matched.id];
+          const reconciledMatched =
+            pendingMatch && (Date.now() - pendingMatch.atMs) <= 30000
+              ? { ...matched, ...pendingMatch.staff, id: matched.id }
+              : matched;
+          const layoutPref = reconciledMatched.preferredLayout || getStoredPreferredLayout(reconciledMatched.id || reconciledMatched.email);
+          const hydratedStaff = { ...reconciledMatched, preferredLayout: layoutPref };
           sessionLoginAtRef.current = Date.now();
-          initialForceLogoutAtRef.current = matched.forceLogoutAt || null;
+          initialForceLogoutAtRef.current = reconciledMatched.forceLogoutAt || null;
           setAuthenticatedStaff(hydratedStaff);
           setCurrentStaff(hydratedStaff);
           saveStoredActiveStaffId(hydratedStaff.id);
@@ -1471,6 +1497,7 @@ export default function App() {
                     : s
                 )
               : [...prev, hydratedStaff];
+            staffListRef.current = next;
             saveStoredStaff(next);
             return next;
           });
@@ -3060,7 +3087,16 @@ export default function App() {
             const endMs = Date.now();
             const durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
             const hours = durationSeconds / 3600;
-            const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
+            const liveStaffForRate =
+              staffListRef.current.find(s => s.id === currentStaff.id) ||
+              staffListRef.current.find(s => s.email && currentStaff.email && s.email.toLowerCase().trim() === currentStaff.email.toLowerCase().trim()) ||
+              currentStaff;
+            const rate =
+              typeof liveStaffForRate.hourlyRate === 'number' && Number.isFinite(liveStaffForRate.hourlyRate) && liveStaffForRate.hourlyRate >= 0
+                ? liveStaffForRate.hourlyRate
+                : typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) && currentStaff.hourlyRate >= 0
+                ? currentStaff.hourlyRate
+                : 150;
             const billableAmount = Number((hours * rate).toFixed(2));
 
             const log: GregDevTimeEntry = {
@@ -3550,7 +3586,16 @@ export default function App() {
           const curEndMs = Date.now();
           additionalSec = Math.max(1, Math.floor((curEndMs - startMs) / 1000));
           const hours = additionalSec / 3600;
-          const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
+          const liveStaffForRate =
+            staffListRef.current.find(s => s.id === currentStaff.id) ||
+            staffListRef.current.find(s => s.email && currentStaff.email && s.email.toLowerCase().trim() === currentStaff.email.toLowerCase().trim()) ||
+            currentStaff;
+          const rate =
+            typeof liveStaffForRate.hourlyRate === 'number' && Number.isFinite(liveStaffForRate.hourlyRate) && liveStaffForRate.hourlyRate >= 0
+              ? liveStaffForRate.hourlyRate
+              : typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) && currentStaff.hourlyRate >= 0
+              ? currentStaff.hourlyRate
+              : 150;
           const billableAmount = Number((hours * rate).toFixed(2));
 
           const log: GregDevTimeEntry = {
@@ -3726,7 +3771,16 @@ export default function App() {
     if (hasValidStart && currentCard.activeTimerStart) {
       durationSeconds = Math.max(1, Math.floor((endMs - startMs) / 1000));
       const hours = durationSeconds / 3600;
-      const rate = typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) ? currentStaff.hourlyRate : 150;
+      const liveStaffForRate =
+        staffListRef.current.find(s => s.id === currentStaff.id) ||
+        staffListRef.current.find(s => s.email && currentStaff.email && s.email.toLowerCase().trim() === currentStaff.email.toLowerCase().trim()) ||
+        currentStaff;
+      const rate =
+        typeof liveStaffForRate.hourlyRate === 'number' && Number.isFinite(liveStaffForRate.hourlyRate) && liveStaffForRate.hourlyRate >= 0
+          ? liveStaffForRate.hourlyRate
+          : typeof currentStaff.hourlyRate === 'number' && Number.isFinite(currentStaff.hourlyRate) && currentStaff.hourlyRate >= 0
+          ? currentStaff.hourlyRate
+          : 150;
       const billableAmount = Number((hours * rate).toFixed(2));
       const todayStr = getLocalDateString(new Date(endMs));
 
@@ -3899,16 +3953,21 @@ export default function App() {
 
   // Staff Management handlers
   const handleAddStaff = async (newStaff: StaffUser): Promise<void> => {
+    const nowMs = Date.now();
+    const { hourly_rate: _discardLegacyRate, ...restNewStaff } = newStaff as StaffUser & { hourly_rate?: unknown };
+    const safeRate =
+      typeof restNewStaff.hourlyRate === 'number' && Number.isFinite(restNewStaff.hourlyRate) && restNewStaff.hourlyRate >= 0
+        ? Math.round(restNewStaff.hourlyRate * 100) / 100
+        : 0;
     const cleanStaff: StaffUser = {
-      ...newStaff,
-      email: (newStaff.email || '').trim().toLowerCase(),
-      name: (newStaff.name || '').trim(),
-      hourlyRate: typeof newStaff.hourlyRate === 'number' && Number.isFinite(newStaff.hourlyRate) && newStaff.hourlyRate >= 0
-        ? newStaff.hourlyRate
-        : 0
+      ...restNewStaff,
+      email: (restNewStaff.email || '').trim().toLowerCase(),
+      name: (restNewStaff.name || '').trim(),
+      hourlyRate: safeRate,
+      hourlyRateUpdatedAt: nowMs
     };
     removeDeletedStaffId({ id: cleanStaff.id, email: cleanStaff.email });
-    pendingStaffMutationRef.current[cleanStaff.id] = { atMs: Date.now(), staff: cleanStaff };
+    pendingStaffMutationRef.current[cleanStaff.id] = { atMs: nowMs, staff: cleanStaff, settled: false };
 
     setStaffList(prev => {
       const exists = prev.some(s => s.id === cleanStaff.id);
@@ -3921,7 +3980,10 @@ export default function App() {
     });
 
     try {
-      await saveStaffToFirestore(cleanStaff);
+      await saveStaffToFirestore(cleanStaff, { expectedHourlyRate: cleanStaff.hourlyRate, rateChanged: true });
+      if (pendingStaffMutationRef.current[cleanStaff.id]?.atMs === nowMs) {
+        pendingStaffMutationRef.current[cleanStaff.id].settled = true;
+      }
     } catch (err) {
       delete pendingStaffMutationRef.current[cleanStaff.id];
       console.error('[Firestore] Error saving staff:', err);
@@ -3930,27 +3992,30 @@ export default function App() {
   };
 
   const handleUpdateStaff = async (updatedStaff: StaffUser): Promise<void> => {
-    const normalizedEmail = (updatedStaff.email || '').trim().toLowerCase();
-    const normalizedName = (updatedStaff.name || '').trim().toLowerCase();
+    const { hourly_rate: _discardLegacyRate, ...cleanIncoming } = updatedStaff as StaffUser & { hourly_rate?: unknown };
+    const normalizedEmail = (cleanIncoming.email || '').trim().toLowerCase();
+    const normalizedName = (cleanIncoming.name || '').trim().toLowerCase();
+    const rawRate = cleanIncoming.hourlyRate;
     const cleanHourlyRate =
-      typeof updatedStaff.hourlyRate === 'number' && Number.isFinite(updatedStaff.hourlyRate) && updatedStaff.hourlyRate >= 0
-        ? updatedStaff.hourlyRate
-        : Number.isFinite(Number(updatedStaff.hourlyRate)) && Number(updatedStaff.hourlyRate) >= 0
-        ? Number(updatedStaff.hourlyRate)
+      typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0
+        ? Math.round(rawRate * 100) / 100
+        : typeof rawRate === 'string' && String(rawRate).trim() !== '' && Number.isFinite(Number(rawRate)) && Number(rawRate) >= 0
+        ? Math.round(Number(rawRate) * 100) / 100
         : undefined;
     const prevList = staffListRef.current;
+    const nowMs = Date.now();
 
     // Match exact document ID first, plus any duplicate doc sharing the exact same authUid,
     // non-empty email, or exact full name (without conflicting distinct email) so stale
     // duplicate docs in Firestore can never revert hourly rate or permission changes.
-    const docsToPersist: StaffUser[] = [];
+    const docsToPersist: Array<{ doc: StaffUser; rateChanged: boolean; expectedRate?: number }> = [];
     let matchedPrimary = false;
 
     const nextList = prevList.map(s => {
       const sEmail = (s.email || '').trim().toLowerCase();
       const sName = (s.name || '').trim().toLowerCase();
-      const idMatch = s.id === updatedStaff.id;
-      const uidMatch = Boolean(updatedStaff.authUid) && Boolean(s.authUid) && s.authUid === updatedStaff.authUid;
+      const idMatch = s.id === cleanIncoming.id;
+      const uidMatch = Boolean(cleanIncoming.authUid) && Boolean(s.authUid) && s.authUid === cleanIncoming.authUid;
       const emailMatch = Boolean(normalizedEmail) && Boolean(sEmail) && sEmail === normalizedEmail;
       const nameDuplicateMatch =
         Boolean(normalizedName) &&
@@ -3959,22 +4024,35 @@ export default function App() {
 
       if (idMatch || uidMatch || emailMatch || nameDuplicateMatch) {
         if (idMatch) matchedPrimary = true;
+        const { hourly_rate: _discardExistingLegacy, ...cleanExisting } = s as StaffUser & { hourly_rate?: unknown };
+        const nextRate = cleanHourlyRate !== undefined ? cleanHourlyRate : cleanExisting.hourlyRate;
+        const prevRate = typeof cleanExisting.hourlyRate === 'number' && Number.isFinite(cleanExisting.hourlyRate) ? cleanExisting.hourlyRate : undefined;
+        const rateChanged = nextRate !== undefined && (prevRate !== nextRate || !cleanExisting.hourlyRateUpdatedAt);
+        const nextRateUpdatedAt = rateChanged
+          ? Math.max(nowMs, (cleanExisting.hourlyRateUpdatedAt || 0) + 1)
+          : cleanExisting.hourlyRateUpdatedAt;
+
         const mergedRecord: StaffUser = {
-          ...s,
-          ...updatedStaff,
-          id: s.id,
-          email: normalizedEmail || s.email,
-          hourlyRate: cleanHourlyRate !== undefined ? cleanHourlyRate : s.hourlyRate,
+          ...cleanExisting,
+          ...cleanIncoming,
+          id: cleanExisting.id,
+          email: normalizedEmail || cleanExisting.email,
+          ...(nextRate !== undefined ? { hourlyRate: nextRate } : {}),
+          ...(nextRateUpdatedAt !== undefined ? { hourlyRateUpdatedAt: nextRateUpdatedAt } : {}),
           // Never drop live account/session metadata during a profile or permission edit
-          authUid: updatedStaff.authUid || s.authUid,
-          emailVerified: updatedStaff.emailVerified ?? s.emailVerified,
-          isOnline: updatedStaff.isOnline ?? s.isOnline,
-          lastSeenAt: updatedStaff.lastSeenAt || s.lastSeenAt,
-          lastLoginAt: updatedStaff.lastLoginAt || s.lastLoginAt,
-          forceLogoutAt: updatedStaff.forceLogoutAt || s.forceLogoutAt,
-          joinedDate: updatedStaff.joinedDate || s.joinedDate
+          authUid: cleanIncoming.authUid || cleanExisting.authUid,
+          emailVerified: cleanIncoming.emailVerified ?? cleanExisting.emailVerified,
+          isOnline: cleanIncoming.isOnline ?? cleanExisting.isOnline,
+          lastSeenAt: cleanIncoming.lastSeenAt || cleanExisting.lastSeenAt,
+          lastLoginAt: cleanIncoming.lastLoginAt || cleanExisting.lastLoginAt,
+          forceLogoutAt: cleanIncoming.forceLogoutAt || cleanExisting.forceLogoutAt,
+          joinedDate: cleanIncoming.joinedDate || cleanExisting.joinedDate
         };
-        docsToPersist.push(mergedRecord);
+        docsToPersist.push({
+          doc: mergedRecord,
+          rateChanged,
+          expectedRate: nextRate
+        });
         return mergedRecord;
       }
       return s;
@@ -3982,23 +4060,26 @@ export default function App() {
 
     if (!matchedPrimary) {
       const fallbackRecord: StaffUser = {
-        ...updatedStaff,
-        email: normalizedEmail || updatedStaff.email,
-        ...(cleanHourlyRate !== undefined ? { hourlyRate: cleanHourlyRate } : {})
+        ...cleanIncoming,
+        email: normalizedEmail || cleanIncoming.email,
+        ...(cleanHourlyRate !== undefined ? { hourlyRate: cleanHourlyRate, hourlyRateUpdatedAt: nowMs } : {})
       };
-      docsToPersist.push(fallbackRecord);
+      docsToPersist.push({
+        doc: fallbackRecord,
+        rateChanged: cleanHourlyRate !== undefined,
+        expectedRate: cleanHourlyRate
+      });
       if (!nextList.some(s => s.id === fallbackRecord.id)) {
         nextList.push(fallbackRecord);
       }
     }
 
-    const nowMs = Date.now();
-    docsToPersist.forEach(docItem => {
+    docsToPersist.forEach(({ doc: docItem }) => {
       removeDeletedStaffId({ id: docItem.id, email: docItem.email });
-      pendingStaffMutationRef.current[docItem.id] = { atMs: nowMs, staff: docItem };
+      pendingStaffMutationRef.current[docItem.id] = { atMs: nowMs, staff: docItem, settled: false };
     });
 
-    const primaryUpdated = docsToPersist.find(d => d.id === updatedStaff.id) || docsToPersist[0];
+    const primaryUpdated = (docsToPersist.find(d => d.doc.id === cleanIncoming.id) || docsToPersist[0]).doc;
 
     staffListRef.current = nextList;
     setStaffList(nextList);
@@ -4023,12 +4104,61 @@ export default function App() {
     }
 
     try {
-      await Promise.all(docsToPersist.map(docItem => saveStaffToFirestore(docItem)));
+      await Promise.all(
+        docsToPersist.map(({ doc: docItem, rateChanged, expectedRate }) =>
+          saveStaffToFirestore(docItem, { expectedHourlyRate: expectedRate, rateChanged })
+        )
+      );
+      docsToPersist.forEach(({ doc: docItem }) => {
+        if (pendingStaffMutationRef.current[docItem.id]?.atMs === nowMs) {
+          pendingStaffMutationRef.current[docItem.id].settled = true;
+        }
+      });
     } catch (err) {
-      docsToPersist.forEach(docItem => {
+      docsToPersist.forEach(({ doc: docItem }) => {
         delete pendingStaffMutationRef.current[docItem.id];
       });
       console.error('[Firestore] Error updating staff:', err);
+      throw err;
+    }
+  };
+
+  // Targeted non-rate field update (for permission matrix toggles, status toggles, etc.)
+  // Never sends hourlyRate so unrelated toggles can never touch or overwrite a saved rate.
+  const handlePatchStaffFields = async (staffId: string, fields: Partial<StaffUser>): Promise<void> => {
+    const {
+      hourlyRate: _ignoreRate,
+      hourlyRateUpdatedAt: _ignoreRateTs,
+      ...safeFields
+    } = fields;
+    const prevList = staffListRef.current;
+    const target = prevList.find(s => s.id === staffId);
+    if (!target) return;
+
+    const nowMs = Date.now();
+    const mergedTarget: StaffUser = { ...target, ...safeFields, id: target.id };
+    pendingStaffMutationRef.current[target.id] = { atMs: nowMs, staff: mergedTarget, settled: false };
+
+    const nextList = prevList.map(s => (s.id === target.id ? mergedTarget : s));
+    staffListRef.current = nextList;
+    setStaffList(nextList);
+    saveStoredStaff(nextList);
+
+    if (currentStaff.id === target.id) {
+      setCurrentStaff(prev => ({ ...prev, ...safeFields }));
+    }
+    if (authenticatedStaffRef.current?.id === target.id) {
+      setAuthenticatedStaff(prev => (prev ? { ...prev, ...safeFields } : prev));
+    }
+
+    try {
+      await updateStaffFieldsInFirestore(target.id, safeFields as Record<string, any>, { throwOnError: true });
+      if (pendingStaffMutationRef.current[target.id]?.atMs === nowMs) {
+        pendingStaffMutationRef.current[target.id].settled = true;
+      }
+    } catch (err) {
+      delete pendingStaffMutationRef.current[target.id];
+      console.error('[Firestore] Error patching staff fields:', err);
       throw err;
     }
   };
@@ -4091,6 +4221,7 @@ export default function App() {
       }
     }
     const updated = staffList.filter(s => s.id !== staffId);
+    staffListRef.current = updated;
     setStaffList(updated);
     saveStoredStaff(updated);
     if (currentStaff.id === staffId && updated.length > 0) {
@@ -4101,7 +4232,22 @@ export default function App() {
   };
 
   const handleResetStaff = () => {
-    const reset = resetStoredStaff();
+    const prevById = new Map<string, StaffUser>(staffListRef.current.map(s => [s.id, s] as [string, StaffUser]));
+    const resetBase = resetStoredStaff();
+    // Preserve any existing custom hourly rates when resetting default role permissions
+    const reset = resetBase.map(baseStaff => {
+      const prev = prevById.get(baseStaff.id);
+      if (prev && typeof prev.hourlyRate === 'number' && Number.isFinite(prev.hourlyRate) && prev.hourlyRate >= 0) {
+        return {
+          ...baseStaff,
+          hourlyRate: prev.hourlyRate,
+          ...(prev.hourlyRateUpdatedAt ? { hourlyRateUpdatedAt: prev.hourlyRateUpdatedAt } : {})
+        };
+      }
+      return baseStaff;
+    });
+    staffListRef.current = reset;
+    saveStoredStaff(reset);
     setStaffList(reset);
     const matching = reset.find(s => s.id === currentStaff.id) || reset[0];
     setCurrentStaff(matching);
@@ -6757,10 +6903,15 @@ export default function App() {
           setIsDemoModeBypassed(false);
           try {
             const matched = await syncAuthToStaffUser(user, staffListRef.current);
-            const layoutPref = matched.preferredLayout || getStoredPreferredLayout(matched.id || matched.email);
-            const hydrated = { ...matched, preferredLayout: layoutPref };
+            const pendingMatch = pendingStaffMutationRef.current[matched.id];
+            const reconciledMatched =
+              pendingMatch && (Date.now() - pendingMatch.atMs) <= 30000
+                ? { ...matched, ...pendingMatch.staff, id: matched.id }
+                : matched;
+            const layoutPref = reconciledMatched.preferredLayout || getStoredPreferredLayout(reconciledMatched.id || reconciledMatched.email);
+            const hydrated = { ...reconciledMatched, preferredLayout: layoutPref };
             sessionLoginAtRef.current = Date.now();
-            initialForceLogoutAtRef.current = matched.forceLogoutAt || null;
+            initialForceLogoutAtRef.current = reconciledMatched.forceLogoutAt || null;
             setAuthenticatedStaff(hydrated);
             setCurrentStaff(hydrated);
             saveStoredActiveStaffId(hydrated.id);
@@ -6777,6 +6928,7 @@ export default function App() {
                       : s
                   )
                 : [...prev, hydrated];
+              staffListRef.current = next;
               saveStoredStaff(next);
               return next;
             });
@@ -7455,6 +7607,7 @@ export default function App() {
         }}
         onAddStaff={handleAddStaff}
         onUpdateStaff={handleUpdateStaff}
+        onPatchStaffFields={handlePatchStaffFields}
         onDeleteStaff={handleDeleteStaff}
         onResetStaff={handleResetStaff}
       />

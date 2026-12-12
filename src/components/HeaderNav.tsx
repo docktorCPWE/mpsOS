@@ -1243,7 +1243,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
               </button>
               <button
                 onClick={() => {
-                  const greg = STAFF_USERS.find(s => s.name === 'Greg Hyatt');
+                  const greg =
+                    visibleStaffRoster.find(s => s.id === 'staff-greg' || s.name.toLowerCase().includes('greg hyatt')) ||
+                    STAFF_USERS.find(s => s.name === 'Greg Hyatt');
                   if (greg) handleStaffChange(greg);
                   setUserRole('admin');
                   setRestrictedModalOpen(false);
