@@ -35,6 +35,7 @@ import {
   isShiftForStaff
 } from '../utils/timeCardExport';
 import { formatSecondsToHHMMSS, getStaffActiveTimerOnJob, getStaffPausedTimerOnJob } from '../utils/timeUtils';
+import { TeamWorkingLiveStrip } from './TeamPresencePanel';
 
 interface TimeClockBarProps {
   currentStaff: StaffUser;
@@ -52,6 +53,7 @@ interface TimeClockBarProps {
   onClockOut: (notes?: string) => void;
   onSignOutCurrentDevice?: () => void;
   onOpenTimeCardModal: (initialStaffId?: string) => void;
+  onQuickMessageStaff?: (staffName: string) => void;
   pausedJobsNotice?: { jobNumbers: string[]; devProjects?: string[]; remoteSignedOut?: boolean; type: 'paused' | 'resumed' | 'clock_out_stopped' } | null;
   onClearPausedNotice?: () => void;
 }
@@ -72,6 +74,7 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
   onClockOut,
   onSignOutCurrentDevice,
   onOpenTimeCardModal,
+  onQuickMessageStaff,
   pausedJobsNotice,
   onClearPausedNotice
 }) => {
@@ -259,7 +262,8 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
       )}
 
       {/* Main Time Clock Strip Container */}
-      <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 shadow-md p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 shadow-md p-3.5 sm:p-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         
         {/* Left: Punch Status & Live Ticker / Jason Exemption Info */}
         {isJason ? (
@@ -654,6 +658,19 @@ export const TimeClockBar: React.FC<TimeClockBarProps> = ({
           )}
 
         </div>
+        </div>
+
+        {/* Always-Visible Live Team Availability Strip (Visible to EVERY staff member) */}
+        <TeamWorkingLiveStrip
+          staffList={staffList}
+          currentStaff={currentStaff}
+          authenticatedStaff={authenticatedStaff}
+          jobs={jobs}
+          timeCards={timeCards}
+          devCards={devCards}
+          nowTimestamp={nowMs}
+          onQuickMessageStaff={onQuickMessageStaff}
+        />
 
       </div>
 

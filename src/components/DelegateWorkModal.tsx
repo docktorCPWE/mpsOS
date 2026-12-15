@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { X, Send, Paperclip, FileText, CheckCircle2, UserCheck, AlertCircle, Calendar, Sparkles, Upload, FileCheck, Trash2, ArrowRight, Loader2, RefreshCw } from 'lucide-react';
-import { Job, DelegatedWorkItem, TaskAttachment, StaffUser } from '../types';
+import { X, Send, Paperclip, FileText, CheckCircle2, UserCheck, AlertCircle, AlertTriangle, Calendar, Sparkles, Upload, FileCheck, Trash2, ArrowRight, Loader2, RefreshCw, Coffee } from 'lucide-react';
+import { Job, DelegatedWorkItem, TaskAttachment, StaffUser, TimeCardShift, GregDevProjectCard } from '../types';
 import { STAFF_USERS } from '../data/mockData';
 import { processFileForAttachment } from '../utils/attachmentUtils';
+import { getStaffAvailabilityStatus } from '../utils/timeUtils';
+import { AvailabilityDot, AvailabilityBadge } from './TeamPresencePanel';
 
 interface DelegateWorkModalProps {
   isOpen: boolean;
@@ -11,6 +13,10 @@ interface DelegateWorkModalProps {
   currentStaff: StaffUser;
   authenticatedStaff?: StaffUser | null;
   staffList?: StaffUser[];
+  timeCards?: TimeCardShift[];
+  jobs?: Job[];
+  devCards?: GregDevProjectCard[];
+  nowTimestamp?: number;
   onDelegateTask: (task: DelegatedWorkItem, notifyDrafter: boolean) => void;
 }
 
@@ -56,25 +62,45 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
   currentStaff,
   authenticatedStaff = null,
   staffList,
+  timeCards = [],
+  jobs = [],
+  devCards = [],
+  nowTimestamp = Date.now(),
   onDelegateTask,
 }) => {
   const delegatorStaff = authenticatedStaff && authenticatedStaff.canDelegate ? authenticatedStaff : currentStaff;
   const availableStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
+  const allJobsForPresence = jobs.length > 0 ? jobs : [job];
 
-  // Categorize staff: Drafters & CAD Specialists vs Management & Operations
-  const drafters = availableStaff.filter(
-    s => s.role === 'drafter' || 
-         s.role === 'drafter_lead' || 
-         s.department === 'Drafting' || 
-         s.department === 'Architecture' ||
-         s.department === 'Engineering' ||
-         (s.title || '').toLowerCase().includes('draft') ||
-         (s.title || '').toLowerCase().includes('cad')
-  );
+  const getAvailability = (staff: StaffUser) =>
+    getStaffAvailabilityStatus(staff, allJobsForPresence, timeCards, devCards, nowTimestamp);
 
-  const otherStaff = availableStaff.filter(
-    s => !drafters.some(d => d.id === s.id)
-  );
+  // Categorize staff: Drafters & CAD Specialists vs Management & Operations (sorted with actively working first)
+  const drafters = availableStaff
+    .filter(
+      s => s.role === 'drafter' || 
+           s.role === 'drafter_lead' || 
+           s.department === 'Drafting' || 
+           s.department === 'Architecture' ||
+           s.department === 'Engineering' ||
+           (s.title || '').toLowerCase().includes('draft') ||
+           (s.title || '').toLowerCase().includes('cad')
+    )
+    .sort((a, b) => {
+      const rankDiff = getAvailability(a).sortRank - getAvailability(b).sortRank;
+      return rankDiff !== 0 ? rankDiff : a.name.localeCompare(b.name);
+    });
+
+  const otherStaff = availableStaff
+    .filter(s => !drafters.some(d => d.id === s.id))
+    .sort((a, b) => {
+      const rankDiff = getAvailability(a).sortRank - getAvailability(b).sortRank;
+      return rankDiff !== 0 ? rankDiff : a.name.localeCompare(b.name);
+    });
+
+  const activelyWorkingStaff = availableStaff
+    .filter(s => s.status !== 'inactive' && getAvailability(s).isActivelyWorking)
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   // Helper to check if a staff member matches the current delegator
   const isSameStaffMember = (staff: StaffUser, other: StaffUser) => {
@@ -510,19 +536,37 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
                 required
               >
                 <optgroup label="Staff Drafters & Detailers">
-                  {drafters.map((staff) => (
-                    <option key={staff.id} value={staff.name}>
-                      {staff.name} ({staff.title || (staff.role === 'drafter_lead' ? 'Lead Drafter' : 'Drafter')})
-                    </option>
-                  ))}
+                  {drafters.map((staff) => {
+                    const avail = getAvailability(staff);
+                    const icon =
+                      avail.state === 'working'
+                        ? '● '
+                        : avail.state === 'on_break'
+                        ? '☕ '
+                        : '○ ';
+                    return (
+                      <option key={staff.id} value={staff.name}>
+                        {icon}{staff.name} — {avail.optionSuffix}
+                      </option>
+                    );
+                  })}
                 </optgroup>
                 {otherStaff.length > 0 && (
                   <optgroup label="Management & Operations">
-                    {otherStaff.map((staff) => (
-                      <option key={staff.id} value={staff.name}>
-                        {staff.name} ({staff.title || staff.role})
-                      </option>
-                    ))}
+                    {otherStaff.map((staff) => {
+                      const avail = getAvailability(staff);
+                      const icon =
+                        avail.state === 'working'
+                          ? '● '
+                          : avail.state === 'on_break'
+                          ? '☕ '
+                          : '○ ';
+                      return (
+                        <option key={staff.id} value={staff.name}>
+                          {icon}{staff.name} — {avail.optionSuffix}
+                        </option>
+                      );
+                    })}
                   </optgroup>
                 )}
               </select>
@@ -571,6 +615,81 @@ export const DelegateWorkModal: React.FC<DelegateWorkModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Real-Time Assignee Working Status & Offline Advisory */}
+          {(() => {
+            const selectedStaffObj = availableStaff.find(
+              s => s.name.trim().toLowerCase() === assignedTo.trim().toLowerCase()
+            );
+            if (!selectedStaffObj) return null;
+            const selectedAvail = getAvailability(selectedStaffObj);
+            const otherWorkingAlternatives = activelyWorkingStaff.filter(
+              s => s.id !== selectedStaffObj.id
+            );
+
+            if (selectedAvail.isActivelyWorking) {
+              return (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AvailabilityDot state="working" size="sm" />
+                    <span className="truncate">
+                      <strong>{selectedStaffObj.name}</strong> is actively clocked in &amp; working ({selectedAvail.detail}).
+                    </span>
+                  </div>
+                  <AvailabilityBadge availability={selectedAvail} compact tone="light" />
+                </div>
+              );
+            }
+
+            return (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    {selectedAvail.state === 'on_break' ? (
+                      <Coffee className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    )}
+                    <div className="text-xs leading-snug">
+                      <span className="font-bold block">
+                        {selectedStaffObj.name} is {selectedAvail.notWorkingReason}
+                      </span>
+                      <span className="text-[11px] text-amber-800">
+                        They will still receive the task when they log in and clock in, or you can assign it to someone working right now:
+                      </span>
+                    </div>
+                  </div>
+                  <AvailabilityBadge availability={selectedAvail} compact tone="light" />
+                </div>
+
+                {otherWorkingAlternatives.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-200/80">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 mr-0.5">
+                      Working Now (Click to Assign):
+                    </span>
+                    {otherWorkingAlternatives.map(alt => (
+                      <button
+                        key={alt.id}
+                        type="button"
+                        onClick={() => {
+                          userPickedDrafterRef.current = true;
+                          setAssignedTo(alt.name);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-[11px] font-bold transition cursor-pointer shadow-2xs"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        <span>{alt.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-amber-800 italic pt-1 border-t border-amber-200/80">
+                    No other team members are clocked in right now.
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Description of Needed Work */}
           <div>

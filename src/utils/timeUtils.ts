@@ -1,6 +1,13 @@
 import { Job, JobActiveTimer, JobPausedTimer, DelegatedWorkItem, StaffUser, GregDevProjectCard, TimeCardShift, TimeLog } from '../types';
-import { isStaffCurrentlyOnline } from '../data/mockData';
-import { isShiftForStaff } from './timeCardExport';
+import {
+  isStaffCurrentlyOnline,
+  ONLINE_PRESENCE_TTL_MS,
+  ACTIVE_SESSION_MAX_AGE_MS,
+  formatRelativeLastSeen,
+  isLegacyMockStaffDoc,
+  isStaffDeleted
+} from '../data/mockData';
+import { isShiftForStaff, formatTimeOnly, calculateShiftWorkSeconds } from './timeCardExport';
 
 /** Standard hourly billing rate applied when any drafter runs a timer on a job */
 export const STANDARD_DRAFTING_HOURLY_RATE = 85;
@@ -890,6 +897,266 @@ export function isStaffOnlineWithActivity(
     hasActiveShift: Boolean(activeShift),
     activeShiftStart: activeShift?.clockInTime
   });
+}
+
+export type StaffAvailabilityState = 'working' | 'on_break' | 'online_idle' | 'offline';
+
+export interface StaffAvailabilityInfo {
+  state: StaffAvailabilityState;
+  /** True ONLY when the person is actively clocked in (not on break) or actively running a work timer */
+  isActivelyWorking: boolean;
+  /** True when clocked in, on break, running a timer, or has a fresh browser session */
+  isOnline: boolean;
+  isClockedIn: boolean;
+  isOnBreak: boolean;
+  hasRunningTimer: boolean;
+  /** Concise status pill label */
+  label: string;
+  /** Short descriptor for select options & tooltips */
+  optionSuffix: string;
+  /** Secondary contextual detail (e.g., "Clocked in 8:05 AM", "Lunch • 12m", "Not clocked in", "Last seen 2h ago") */
+  detail: string;
+  /** Human-friendly warning shown before messaging or assigning a task to someone not actively working */
+  notWorkingReason?: string;
+  activeShift?: TimeCardShift;
+  shiftElapsedSeconds: number;
+  breakElapsedSeconds: number;
+  breakNote?: string;
+  activeWork: StaffActiveWorkSummary;
+  /** Lower rank sorts higher: 0 = working+timer, 1 = clocked in, 2 = on break, 3 = online not clocked in, 4 = offline */
+  sortRank: number;
+}
+
+export interface TeamAvailabilityEntry {
+  staff: StaffUser;
+  availability: StaffAvailabilityInfo;
+}
+
+export interface TeamAvailabilitySummary {
+  entries: TeamAvailabilityEntry[];
+  working: TeamAvailabilityEntry[];
+  onBreak: TeamAvailabilityEntry[];
+  onlineIdle: TeamAvailabilityEntry[];
+  offline: TeamAvailabilityEntry[];
+  workingCount: number;
+  onBreakCount: number;
+  onlineIdleCount: number;
+  offlineCount: number;
+  onlineCount: number;
+  totalCount: number;
+}
+
+/**
+ * Computes a team member's real-time working availability by combining active shift clock-in/break
+ * status, running project/task/dev timers, and live browser session heartbeat.
+ */
+export function getStaffAvailabilityStatus(
+  staff: StaffUser | null | undefined,
+  jobs: Job[],
+  timeCards: TimeCardShift[],
+  devCards: GregDevProjectCard[] = [],
+  nowTimestamp: number = Date.now()
+): StaffAvailabilityInfo {
+  const emptyWork: StaffActiveWorkSummary = { activeItem: null, assignedJobsCount: 0, openTasksCount: 0 };
+  if (!staff) {
+    return {
+      state: 'offline',
+      isActivelyWorking: false,
+      isOnline: false,
+      isClockedIn: false,
+      isOnBreak: false,
+      hasRunningTimer: false,
+      label: 'Offline',
+      optionSuffix: 'Offline',
+      detail: 'Offline',
+      notWorkingReason: 'currently offline and not clocked in',
+      shiftElapsedSeconds: 0,
+      breakElapsedSeconds: 0,
+      activeWork: emptyWork,
+      sortRank: 4
+    };
+  }
+
+  // Find a fresh active shift (within 16h so forgotten shifts from prior days don't appear active)
+  const matchingShift = timeCards.find(tc => {
+    if (!isShiftForStaff(tc, staff)) return false;
+    if (tc.status !== 'clocked_in' && tc.status !== 'on_break') return false;
+    if (!tc.clockInTime) return true;
+    const startMs = new Date(tc.clockInTime).getTime();
+    return Number.isNaN(startMs) || (nowTimestamp - startMs) <= ACTIVE_SESSION_MAX_AGE_MS;
+  });
+
+  const activeWork = getStaffActiveWork(staff, jobs, devCards, nowTimestamp);
+  const rawRunningTimer = Boolean(activeWork.activeItem && !activeWork.activeItem.isPaused);
+  const hasRunningTimer = Boolean(
+    rawRunningTimer &&
+      (!activeWork.activeItem?.startTime ||
+        (() => {
+          const sMs = new Date(activeWork.activeItem!.startTime!).getTime();
+          return Number.isNaN(sMs) || (nowTimestamp - sMs) <= ACTIVE_SESSION_MAX_AGE_MS;
+        })())
+  );
+
+  const isHeartbeatOnline = Boolean(
+    staff.isOnline &&
+      staff.lastSeenAt &&
+      (() => {
+        const seenMs = new Date(staff.lastSeenAt!).getTime();
+        return !Number.isNaN(seenMs) && (nowTimestamp - seenMs) <= ONLINE_PRESENCE_TTL_MS;
+      })()
+  );
+
+  const isOnBreak = matchingShift?.status === 'on_break';
+  const isClockedIn = matchingShift?.status === 'clocked_in';
+
+  const openBreak = isOnBreak ? (matchingShift?.breaks || []).find(b => !b.endTime) : undefined;
+  const breakNote = openBreak?.note?.trim() || undefined;
+  const breakElapsedSeconds = openBreak?.startTime
+    ? Math.max(0, Math.floor((nowTimestamp - new Date(openBreak.startTime).getTime()) / 1000))
+    : 0;
+  const shiftElapsedSeconds = matchingShift ? calculateShiftWorkSeconds(matchingShift, nowTimestamp) : 0;
+
+  if (isOnBreak && matchingShift) {
+    const breakMins = Math.max(1, Math.floor(breakElapsedSeconds / 60));
+    const breakTimeStr = openBreak?.startTime ? formatTimeOnly(openBreak.startTime) : '';
+    const detail = breakNote
+      ? `${breakNote} • ${breakMins}m`
+      : breakTimeStr
+      ? `Break since ${breakTimeStr} (${breakMins}m)`
+      : `On break (${breakMins}m)`;
+    return {
+      state: 'on_break',
+      isActivelyWorking: false,
+      isOnline: true,
+      isClockedIn: false,
+      isOnBreak: true,
+      hasRunningTimer: false,
+      label: 'On Break',
+      optionSuffix: breakNote ? `On Break — ${breakNote}` : 'On Break',
+      detail,
+      notWorkingReason: breakNote
+        ? `currently on break (${breakNote}, ${breakMins}m)`
+        : `currently on break (${breakMins}m)`,
+      activeShift: matchingShift,
+      shiftElapsedSeconds,
+      breakElapsedSeconds,
+      breakNote,
+      activeWork,
+      sortRank: 2
+    };
+  }
+
+  if (isClockedIn || hasRunningTimer) {
+    const clockInStr = matchingShift?.clockInTime ? formatTimeOnly(matchingShift.clockInTime) : '';
+    const detail = clockInStr
+      ? `Clocked in ${clockInStr}`
+      : hasRunningTimer
+      ? 'Active timer running'
+      : 'Clocked in & working';
+    return {
+      state: 'working',
+      isActivelyWorking: true,
+      isOnline: true,
+      isClockedIn,
+      isOnBreak: false,
+      hasRunningTimer,
+      label: 'Working',
+      optionSuffix: isClockedIn ? 'Clocked In & Working' : 'Actively Working',
+      detail,
+      activeShift: matchingShift,
+      shiftElapsedSeconds,
+      breakElapsedSeconds: 0,
+      activeWork,
+      sortRank: hasRunningTimer ? 0 : 1
+    };
+  }
+
+  if (isHeartbeatOnline) {
+    return {
+      state: 'online_idle',
+      isActivelyWorking: false,
+      isOnline: true,
+      isClockedIn: false,
+      isOnBreak: false,
+      hasRunningTimer: false,
+      label: 'Not Clocked In',
+      optionSuffix: 'Logged In — Not Clocked In',
+      detail: 'Logged in • Not clocked in',
+      notWorkingReason: 'logged in right now, but not actively clocked in to work',
+      shiftElapsedSeconds: 0,
+      breakElapsedSeconds: 0,
+      activeWork,
+      sortRank: 3
+    };
+  }
+
+  const lastSeenLabel = staff.lastSeenAt ? formatRelativeLastSeen(staff.lastSeenAt, nowTimestamp) : '';
+  return {
+    state: 'offline',
+    isActivelyWorking: false,
+    isOnline: false,
+    isClockedIn: false,
+    isOnBreak: false,
+    hasRunningTimer: false,
+    label: 'Offline',
+    optionSuffix: 'Offline',
+    detail: lastSeenLabel && lastSeenLabel !== 'No recent session' ? `Seen ${lastSeenLabel}` : 'Clocked out / Offline',
+    notWorkingReason:
+      lastSeenLabel && lastSeenLabel !== 'No recent session'
+        ? `currently offline & not clocked in (last seen ${lastSeenLabel})`
+        : 'currently offline & not clocked in',
+    shiftElapsedSeconds: 0,
+    breakElapsedSeconds: 0,
+    activeWork,
+    sortRank: 4
+  };
+}
+
+/**
+ * Returns the full studio team sorted by real-time availability (Actively Working first)
+ * along with live status buckets and counts.
+ */
+export function getTeamAvailabilityRoster(
+  staffList: StaffUser[],
+  jobs: Job[],
+  timeCards: TimeCardShift[],
+  devCards: GregDevProjectCard[] = [],
+  nowTimestamp: number = Date.now()
+): TeamAvailabilitySummary {
+  const activeRoster = (staffList || []).filter(
+    s => s && s.status !== 'inactive' && !isLegacyMockStaffDoc(s) && !isStaffDeleted(s)
+  );
+
+  const entries: TeamAvailabilityEntry[] = activeRoster
+    .map(staff => ({
+      staff,
+      availability: getStaffAvailabilityStatus(staff, jobs, timeCards, devCards, nowTimestamp)
+    }))
+    .sort((a, b) => {
+      if (a.availability.sortRank !== b.availability.sortRank) {
+        return a.availability.sortRank - b.availability.sortRank;
+      }
+      return (a.staff.name || '').localeCompare(b.staff.name || '');
+    });
+
+  const working = entries.filter(e => e.availability.state === 'working');
+  const onBreak = entries.filter(e => e.availability.state === 'on_break');
+  const onlineIdle = entries.filter(e => e.availability.state === 'online_idle');
+  const offline = entries.filter(e => e.availability.state === 'offline');
+
+  return {
+    entries,
+    working,
+    onBreak,
+    onlineIdle,
+    offline,
+    workingCount: working.length,
+    onBreakCount: onBreak.length,
+    onlineIdleCount: onlineIdle.length,
+    offlineCount: offline.length,
+    onlineCount: working.length + onBreak.length + onlineIdle.length,
+    totalCount: entries.length
+  };
 }
 
 export const JOB_TIMER_INTENTS_STORAGE_KEY = 'myplanstore_job_timer_intents_v1';

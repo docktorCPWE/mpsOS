@@ -3,10 +3,11 @@ import { Compass, Users, LayoutDashboard, UserCheck, Plus, RefreshCw, AlertTrian
 import { Job, StaffUser, AppNotification, TimeCardShift, GregDevProjectCard, NotificationPreferences } from '../types';
 import { STAFF_USERS, canViewAllProjectCards, canViewTeamProfiles, canSwitchStaffAccounts, isJobArchived, canUserManageStaff, canUserCreateJob, isStaffDeleted, isLegacyMockStaffDoc, formatRelativeLastSeen, isFinancialRestrictedStaff, canUserViewFinancials } from '../data/mockData';
 import { formatTimeOnly, isShiftForStaff } from '../utils/timeCardExport';
-import { getStaffActiveWork, formatSecondsToHHMMSS, isStaffOnlineWithActivity } from '../utils/timeUtils';
+import { getStaffActiveWork, formatSecondsToHHMMSS, isStaffOnlineWithActivity, getTeamAvailabilityRoster } from '../utils/timeUtils';
 import { doesNotificationMatchStaff } from '../utils/mentionUtils';
 import { getBrowserPushPermission, requestBrowserPushPermission, BrowserPushPermissionStatus } from '../utils/browserPush';
 import { isPushPromptDismissed, setPushPromptDismissed } from '../utils/notificationPrefs';
+import { TeamAvailabilityPopover } from './TeamPresencePanel';
 import { User as FirebaseUser } from 'firebase/auth';
 
 interface HeaderNavProps {
@@ -39,6 +40,7 @@ interface HeaderNavProps {
   onJumpToHelpDeskTicket?: (ticketId?: string) => void;
   onOpenBroadcastMessage?: (broadcastMessageId?: string) => void;
   onToggleChat?: () => void;
+  onQuickMessageStaff?: (staffName: string) => void;
   isChatOpen?: boolean;
   unreadChatCount?: number;
   notificationPreferences?: NotificationPreferences;
@@ -79,6 +81,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onJumpToHelpDeskTicket,
   onOpenBroadcastMessage,
   onToggleChat,
+  onQuickMessageStaff,
   isChatOpen = false,
   unreadChatCount = 0,
   notificationPreferences,
@@ -90,6 +93,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
 }) => {
   const [showStaffDropdown, setShowStaffDropdown] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const [showTeamPresencePopover, setShowTeamPresencePopover] = useState(false);
   const [notifFilterTab, setNotifFilterTab] = useState<'unread' | 'all'>('unread');
   const [restrictedModalOpen, setRestrictedModalOpen] = useState(false);
   const [pushPermStatus, setPushPermStatus] = useState<BrowserPushPermissionStatus>(() => getBrowserPushPermission());
@@ -97,6 +101,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
 
   const staffDropdownRef = useRef<HTMLDivElement>(null);
   const notifDropdownRef = useRef<HTMLDivElement>(null);
+  const teamPresenceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (showNotifDropdown) {
@@ -113,6 +118,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
       }
       if (notifDropdownRef.current && !notifDropdownRef.current.contains(target)) {
         setShowNotifDropdown(false);
+      }
+      if (teamPresenceRef.current && !teamPresenceRef.current.contains(target)) {
+        setShowTeamPresencePopover(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -147,6 +155,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
     ? staffList.filter(s => !isLegacyMockStaffDoc(s))
     : STAFF_USERS.filter(s => !isStaffDeleted(s));
   const onlineStaffCount = visibleStaffRoster.filter(s => isStaffOnlineWithActivity(s, jobs, timeCards, devCards, nowTimestamp)).length;
+  const teamAvailability = getTeamAvailabilityRoster(visibleStaffRoster, jobs, timeCards, devCards, nowTimestamp);
 
   const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
   const canSeeFinancials = canUserViewFinancials(currentStaff);
@@ -322,8 +331,70 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
               })()
             )}
 
-            {/* Right: Active Staff User Switcher & Sign Out (Identity Section) */}
+            {/* Right: Who's Working Indicator, Active Staff User Switcher & Sign Out */}
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              {/* Universal "Who's Working" Live Team Availability Popover (Visible to EVERY staff member) */}
+              {userRole !== 'customer' && (
+                <div ref={teamPresenceRef} className="relative shrink-0">
+                  <button
+                    id="whos-working-presence-btn"
+                    type="button"
+                    onClick={() => {
+                      setShowTeamPresencePopover(prev => !prev);
+                      setShowStaffDropdown(false);
+                      setShowNotifDropdown(false);
+                    }}
+                    className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold border transition shadow-xs cursor-pointer select-none ${
+                      showTeamPresencePopover
+                        ? 'bg-emerald-950/90 border-emerald-400/80 text-emerald-100 ring-2 ring-emerald-500/25'
+                        : teamAvailability.workingCount > 0
+                        ? 'bg-emerald-950/50 hover:bg-emerald-950/85 border-emerald-500/45 hover:border-emerald-400/70 text-emerald-200'
+                        : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 hover:border-slate-600 text-slate-300'
+                    }`}
+                    title={`See who is actively clocked in & working right now (${teamAvailability.workingCount} working, ${teamAvailability.onBreakCount} on break)`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        teamAvailability.workingCount > 0
+                          ? 'bg-emerald-400 shadow-[0_0_7px_rgba(52,211,153,0.95)] animate-pulse'
+                          : 'bg-slate-500'
+                      }`}
+                    />
+                    <span className="hidden md:inline">Who&apos;s Working</span>
+                    <span className="font-mono text-[11px] bg-slate-950/70 border border-emerald-500/35 text-emerald-300 px-1.5 py-0.2 rounded-full">
+                      {teamAvailability.workingCount}/{teamAvailability.totalCount}
+                    </span>
+                    {teamAvailability.onBreakCount > 0 && (
+                      <span
+                        className="hidden sm:inline-flex items-center font-mono text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/35 px-1.5 py-0.2 rounded-full"
+                        title={`${teamAvailability.onBreakCount} on break`}
+                      >
+                        {teamAvailability.onBreakCount} brk
+                      </span>
+                    )}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-emerald-300/80 transition-transform duration-200 ${
+                        showTeamPresencePopover ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {showTeamPresencePopover && (
+                    <TeamAvailabilityPopover
+                      staffList={visibleStaffRoster}
+                      currentStaff={currentStaff}
+                      authenticatedStaff={authenticatedStaff}
+                      jobs={jobs}
+                      timeCards={timeCards}
+                      devCards={devCards}
+                      nowTimestamp={nowTimestamp}
+                      onQuickMessageStaff={onQuickMessageStaff}
+                      onClose={() => setShowTeamPresencePopover(false)}
+                    />
+                  )}
+                </div>
+              )}
+
               {/* Active Staff User Switcher (Team visibility for Greg, Kyle, Jason, Drew, Ethan) */}
               <div ref={staffDropdownRef} className="relative shrink-0">
                 <button
@@ -333,6 +404,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                     if (!canSeeAllProfiles) return;
                     setShowStaffDropdown(prev => !prev);
                     setShowNotifDropdown(false);
+                    setShowTeamPresencePopover(false);
                   }}
                   className={`flex items-center gap-2 border px-2.5 sm:px-3 py-1.5 rounded-xl text-xs transition shadow-xs text-left select-none ${
                     !canSeeAllProfiles

@@ -163,6 +163,11 @@ export default function App() {
   const [syncingChatMessageIds, setSyncingChatMessageIds] = useState<string[]>([]);
   const [failedChatMessageIds, setFailedChatMessageIds] = useState<string[]>([]);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatPrefillMentionName, setChatPrefillMentionName] = useState<string | null>(null);
+  const handleQuickMessageStaff = (staffName: string) => {
+    setChatPrefillMentionName(staffName);
+    setIsChatOpen(true);
+  };
   const [timeCards, setTimeCards] = useState<TimeCardShift[]>([]);
   const [pausedJobsNotice, setPausedJobsNotice] = useState<{ jobNumbers: string[]; devProjects?: string[]; remoteSignedOut?: boolean; type: 'paused' | 'resumed' | 'clock_out_stopped' } | null>(null);
   const [remoteLogoutNotice, setRemoteLogoutNotice] = useState<string | null>(null);
@@ -7022,6 +7027,7 @@ export default function App() {
         onToggleChat={() => {
           setIsChatOpen(prev => !prev);
         }}
+        onQuickMessageStaff={handleQuickMessageStaff}
         isChatOpen={isChatOpen}
         unreadChatCount={unreadChatCount}
         notificationPreferences={notificationPrefs}
@@ -7167,6 +7173,7 @@ export default function App() {
             setTimeCardModalStaffId(staffId || currentStaff.id);
             setIsTimeCardModalOpen(true);
           }}
+          onQuickMessageStaff={handleQuickMessageStaff}
           pausedJobsNotice={pausedJobsNotice}
           onClearPausedNotice={() => setPausedJobsNotice(null)}
         />
@@ -7383,6 +7390,8 @@ export default function App() {
           onDeleteJob={handleDeleteJob}
           currentStaff={currentStaff}
           staffList={staffList}
+          timeCards={timeCards}
+          devCards={devCards}
           initialTab={jobDetailInitialTab}
           initialHighlightCommentId={jobDetailHighlightCommentId}
           nowTimestamp={nowTimestamp}
@@ -7417,6 +7426,10 @@ export default function App() {
           currentStaff={currentStaff}
           authenticatedStaff={authenticatedStaff}
           staffList={staffList}
+          timeCards={timeCards}
+          jobs={jobs}
+          devCards={devCards}
+          nowTimestamp={nowTimestamp}
           onDelegateTask={handleDelegateTask}
         />
       )}
@@ -7430,6 +7443,10 @@ export default function App() {
           job={taskToEditDelegation.job}
           currentStaff={currentStaff}
           staffList={staffList}
+          timeCards={timeCards}
+          jobs={jobs}
+          devCards={devCards}
+          nowTimestamp={nowTimestamp}
           onSaveDelegationEdit={handleEditDelegatedTask}
         />
       )}
@@ -7545,6 +7562,11 @@ export default function App() {
             : undefined
         }
         onViewBroadcast={(msg) => setActiveBroadcastViewerMsg(msg)}
+        timeCards={timeCards}
+        devCards={devCards}
+        nowTimestamp={nowTimestamp}
+        prefillMentionName={chatPrefillMentionName}
+        onClearPrefillMention={() => setChatPrefillMentionName(null)}
       />
 
       {/* MODAL: Greg Hyatt ONLY Team Broadcast Composer */}

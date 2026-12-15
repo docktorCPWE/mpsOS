@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, AlertTriangle, CheckCircle2, Clock, FileText, Send, Plus, Trash2, Mail, ShieldAlert, Layers, User, Phone, MapPin, DollarSign, Calendar, RefreshCw, Play, Square, Download, FileSpreadsheet, History, Image, Upload, Paperclip, Sparkles, Maximize2, ExternalLink, FileCode, Edit3, Share2, ListTodo, Lock, RotateCcw, CheckCircle, Archive, Coffee, Receipt, AtSign, Reply, Bell, Users, CornerDownRight, MessageSquare, ChevronDown, Check, Tag, Building, Eye, List, LayoutGrid, Loader2 } from 'lucide-react';
-import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, TaskAttachment, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge, JobActiveTimer } from '../types';
+import { Job, JobPhase, DeliverableFile, EmailTemplate, TimeLog, JobVersionSnapshot, JobComment, DelegatedWorkItem, TaskAttachment, StaffUser, AdditionalBillingCategory, InvoiceStatus, AppNotification, CustomJobCharge, JobActiveTimer, TimeCardShift, GregDevProjectCard } from '../types';
 import { BlueprintCanvas } from './BlueprintCanvas';
 import {
   calculateJobTotalSeconds,
@@ -26,7 +26,8 @@ import {
   withUpdatedJobTimers,
   doesSingleDrafterNameMatch,
   doesTimerEntryMatchStaff,
-  doesTimeLogMatchDelegatedTask
+  doesTimeLogMatchDelegatedTask,
+  getStaffAvailabilityStatus
 } from '../utils/timeUtils';
 import { RequestRevisionModal } from './RequestRevisionModal';
 import { isJobArchived, STAFF_USERS, canUserDeleteDelegatedItem, canUserEditDelegation, canUserAddCustomJobCharge, canUserAddManualBillingEntry, isFinancialRestrictedStaff } from '../data/mockData';
@@ -36,6 +37,7 @@ import { deleteFileFromJobInFirestore } from '../services/firebase';
 import { downloadFileFromUrl, createBlobUrlFromDataUrl, openFileInNewTab, processFileForAttachment, isCloudFileUrl } from '../utils/attachmentUtils';
 import { UniversalFileViewerModal } from './UniversalFileViewerModal';
 import { FileThumbnailPreview } from './FileThumbnailPreview';
+import { AvailabilityDot, AvailabilityBadge } from './TeamPresencePanel';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
 import { formatJobSqFt } from '../utils/sqFtUtils';
 
@@ -68,6 +70,10 @@ interface JobDetailModalProps {
   onDeleteJob?: (jobId: string) => void;
   currentStaff?: StaffUser;
   staffList?: StaffUser[];
+  allJobs?: Job[];
+  timeCards?: TimeCardShift[];
+  devCards?: GregDevProjectCard[];
+  onUpdateCustomerContact?: (jobId: string, contact: { customer_name?: string; customer_email?: string; customer_phone?: string }) => void;
   initialTab?: 'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time';
   initialHighlightCommentId?: string;
   nowTimestamp?: number;
@@ -103,10 +109,16 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
   onDeleteJob,
   currentStaff,
   staffList = [],
+  allJobs = [],
+  timeCards = [],
+  devCards = [],
   initialTab = 'overview',
   initialHighlightCommentId,
   nowTimestamp,
 }) => {
+  const jobsForPresence = allJobs.length > 0 ? allJobs : [job];
+  const getStaffAvail = (staff: StaffUser) =>
+    getStaffAvailabilityStatus(staff, jobsForPresence, timeCards, devCards, nowTimestamp || Date.now());
   const isFinRestricted = isFinancialRestrictedStaff(currentStaff);
   const canAccessFinancials = !isFinRestricted && Boolean(canAccessFinancialsProp);
   const [activeTab, setActiveTab] = useState<'overview' | 'canvas' | 'deliverables' | 'comments' | 'audit' | 'time'>(() =>
@@ -2500,22 +2512,29 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                         s.name.toLowerCase().includes(mentionQuery.toLowerCase()) ||
                         s.role.toLowerCase().includes(mentionQuery.toLowerCase())
                       )
-                      .map(staff => (
+                      .map(staff => ({ staff, avail: getStaffAvail(staff) }))
+                      .sort((a, b) => a.avail.sortRank - b.avail.sortRank || a.staff.name.localeCompare(b.staff.name))
+                      .map(({ staff, avail }) => (
                         <button
                           key={staff.id}
                           type="button"
                           onClick={() => handleSelectMentionSuggestion(staff)}
-                          className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600 text-xs transition flex items-center justify-between group cursor-pointer"
+                          className={`w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600 text-xs transition flex items-center justify-between gap-2 group cursor-pointer ${
+                            avail.state === 'offline' ? 'opacity-75 hover:opacity-100' : ''
+                          }`}
                         >
-                          <div className="flex items-center gap-2">
-                            <span className="w-5 h-5 rounded-full bg-slate-700 group-hover:bg-blue-500 text-[10px] flex items-center justify-center font-bold">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="relative w-5 h-5 rounded-full bg-slate-700 group-hover:bg-blue-500 text-[10px] flex items-center justify-center font-bold shrink-0">
                               {staff.name.charAt(0)}
+                              <AvailabilityDot
+                                state={avail.state}
+                                size="xs"
+                                className="absolute -bottom-0.5 -right-0.5 border border-slate-900"
+                              />
                             </span>
-                            <span className="font-bold text-white group-hover:text-white">{staff.name}</span>
+                            <span className="font-bold text-white group-hover:text-white truncate">{staff.name}</span>
                           </div>
-                          <span className="text-[10px] font-mono text-slate-400 group-hover:text-blue-200 uppercase">
-                            {staff.role}
-                          </span>
+                          <AvailabilityBadge availability={avail} compact />
                         </button>
                       ))}
                     {availableStaff.filter(s => !mentionQuery || s.name.toLowerCase().includes(mentionQuery.toLowerCase())).length === 0 && (
@@ -2550,64 +2569,104 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                 </div>
               )}
 
-              {/* Active Tagged Staff Recipients Pill Bar */}
-              {selectedTaggedStaff.length > 0 && (
-                <div className="bg-slate-100 border border-slate-200 p-1.5 rounded-xl flex items-center gap-2 flex-wrap text-xs">
-                  <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1 shrink-0">
-                    <Bell className="w-3.5 h-3.5 text-blue-600" />
-                    <span>Carrying details & notification to:</span>
-                  </span>
-                  {selectedTaggedStaff.map(staff => (
-                    <span
-                      key={staff.id}
-                      className="inline-flex items-center gap-1 bg-blue-600 text-white font-bold text-xs px-2.5 py-0.5 rounded-full shadow-2xs"
-                    >
-                      <span>@{staff.name}</span>
+              {/* Active Tagged Staff Recipients Pill Bar + Offline/Not-Working Advisory */}
+              {selectedTaggedStaff.length > 0 && (() => {
+                const unavailableTagged = selectedTaggedStaff
+                  .filter(s => !currentStaff || s.id !== currentStaff.id)
+                  .map(s => ({ staff: s, avail: getStaffAvail(s) }))
+                  .filter(item => !item.avail.isActivelyWorking);
+
+                return (
+                  <div className="space-y-1.5">
+                    <div className="bg-slate-100 border border-slate-200 p-1.5 rounded-xl flex items-center gap-2 flex-wrap text-xs">
+                      <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1 shrink-0">
+                        <Bell className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Carrying details &amp; notification to:</span>
+                      </span>
+                      {selectedTaggedStaff.map(staff => {
+                        const avail = getStaffAvail(staff);
+                        return (
+                          <span
+                            key={staff.id}
+                            className="inline-flex items-center gap-1.5 bg-blue-600 text-white font-bold text-xs px-2.5 py-0.5 rounded-full shadow-2xs"
+                            title={`${staff.name}: ${avail.optionSuffix}`}
+                          >
+                            <AvailabilityDot state={avail.state} size="xs" />
+                            <span>@{staff.name}</span>
+                            <span className="text-[9px] font-mono opacity-85">({avail.label})</span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedTaggedStaff(prev => prev.filter(s => s.id !== staff.id))}
+                              className="hover:text-red-200 transition p-0.5 cursor-pointer"
+                              title="Remove tag"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
                       <button
                         type="button"
-                        onClick={() => setSelectedTaggedStaff(prev => prev.filter(s => s.id !== staff.id))}
-                        className="hover:text-red-200 transition p-0.5 cursor-pointer"
-                        title="Remove tag"
+                        onClick={() => setSelectedTaggedStaff([])}
+                        className="text-[10px] text-slate-500 hover:text-red-600 font-semibold underline ml-auto cursor-pointer"
                       >
-                        <X className="w-3 h-3" />
+                        Clear all
                       </button>
-                    </span>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setSelectedTaggedStaff([])}
-                    className="text-[10px] text-slate-500 hover:text-red-600 font-semibold underline ml-auto cursor-pointer"
-                  >
-                    Clear all
-                  </button>
-                </div>
-              )}
+                    </div>
 
-              {/* Quick Tag Shortcuts Bar */}
+                    {unavailableTagged.length > 0 && (
+                      <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px]">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>
+                          {unavailableTagged.length === 1 ? (
+                            <>
+                              <strong>{unavailableTagged[0].staff.name}</strong> is {unavailableTagged[0].avail.notWorkingReason}. They may not see this note until they clock in.
+                            </>
+                          ) : (
+                            <>
+                              <strong>{unavailableTagged.map(u => u.staff.name.split(' ')[0]).join(', ')}</strong> are not actively clocked in &amp; working right now.
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Quick Tag Shortcuts Bar (Sorted with Actively Working teammates first + live dots) */}
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1 mr-1">
                   <AtSign className="w-3 h-3 text-blue-500" /> Tag:
                 </span>
 
                 {/* Prominent Quick-Tag Buttons for Primary Leads + Drafters */}
-                {availableStaff.slice(0, 5).map(staff => {
-                  const isSelected = selectedTaggedStaff.some(s => s.id === staff.id);
-                  return (
-                    <button
-                      key={staff.id}
-                      type="button"
-                      onClick={() => handleToggleTagStaff(staff)}
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-lg transition border flex items-center gap-1 shadow-2xs cursor-pointer ${
-                        isSelected
-                          ? 'bg-blue-600 text-white border-blue-700'
-                          : 'bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 border-slate-200'
-                      }`}
-                    >
-                      <span>@{staff.name.split(' ')[0]}</span>
-                      {isSelected && <Check className="w-3 h-3" />}
-                    </button>
-                  );
-                })}
+                {[...availableStaff]
+                  .map(staff => ({ staff, avail: getStaffAvail(staff) }))
+                  .sort((a, b) => a.avail.sortRank - b.avail.sortRank || a.staff.name.localeCompare(b.staff.name))
+                  .slice(0, 5)
+                  .map(({ staff, avail }) => {
+                    const isSelected = selectedTaggedStaff.some(s => s.id === staff.id);
+                    return (
+                      <button
+                        key={staff.id}
+                        type="button"
+                        onClick={() => handleToggleTagStaff(staff)}
+                        title={`${staff.name} — ${avail.optionSuffix} (${avail.detail})`}
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-lg transition border flex items-center gap-1.5 shadow-2xs cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-700'
+                            : avail.isActivelyWorking
+                            ? 'bg-emerald-50/70 hover:bg-emerald-100/80 text-emerald-950 border-emerald-300'
+                            : 'bg-white hover:bg-blue-50 text-slate-600 hover:text-blue-700 border-slate-200'
+                        }`}
+                      >
+                        <AvailabilityDot state={avail.state} size="xs" />
+                        <span>@{staff.name.split(' ')[0]}</span>
+                        {isSelected && <Check className="w-3 h-3" />}
+                      </button>
+                    );
+                  })}
 
                 {/* Tag Team Member Dropdown for remaining staff */}
                 <div className="relative">
@@ -2621,30 +2680,36 @@ const JobDetailModalContent: React.FC<JobDetailModalProps & { job: Job }> = ({
                   </button>
 
                   {showTagDropdown && (
-                    <div className="absolute left-0 top-full mt-1.5 w-56 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-50 space-y-0.5">
+                    <div className="absolute left-0 top-full mt-1.5 w-64 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-50 space-y-0.5">
                       <div className="px-2 py-1 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">
                         Select Drafter / Lead to Tag
                       </div>
                       <div className="max-h-48 overflow-y-auto space-y-0.5">
-                        {availableStaff.map(staff => {
-                          const isSelected = selectedTaggedStaff.some(s => s.id === staff.id);
-                          return (
-                            <button
-                              key={staff.id}
-                              type="button"
-                              onClick={() => {
-                                handleToggleTagStaff(staff);
-                                setShowTagDropdown(false);
-                              }}
-                              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition flex items-center justify-between cursor-pointer ${
-                                isSelected ? 'bg-blue-50 text-blue-900 font-bold' : 'hover:bg-slate-50 text-slate-700'
-                              }`}
-                            >
-                              <span>{staff.name}</span>
-                              <span className="text-[10px] text-slate-400 font-mono">{staff.role}</span>
-                            </button>
-                          );
-                        })}
+                        {[...availableStaff]
+                          .map(staff => ({ staff, avail: getStaffAvail(staff) }))
+                          .sort((a, b) => a.avail.sortRank - b.avail.sortRank || a.staff.name.localeCompare(b.staff.name))
+                          .map(({ staff, avail }) => {
+                            const isSelected = selectedTaggedStaff.some(s => s.id === staff.id);
+                            return (
+                              <button
+                                key={staff.id}
+                                type="button"
+                                onClick={() => {
+                                  handleToggleTagStaff(staff);
+                                  setShowTagDropdown(false);
+                                }}
+                                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition flex items-center justify-between gap-2 cursor-pointer ${
+                                  isSelected ? 'bg-blue-50 text-blue-900 font-bold' : 'hover:bg-slate-50 text-slate-700'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                  <AvailabilityDot state={avail.state} size="xs" />
+                                  <span className="truncate">{staff.name}</span>
+                                </span>
+                                <AvailabilityBadge availability={avail} compact tone="light" />
+                              </button>
+                            );
+                          })}
                       </div>
                     </div>
                   )}

@@ -29,12 +29,17 @@ import {
   Volume2,
   VolumeX,
   Megaphone,
-  Eye
+  Eye,
+  Users,
+  Coffee,
+  AlertTriangle
 } from 'lucide-react';
-import { ChatAttachment, ChatMessage, Job, StaffUser } from '../types';
+import { ChatAttachment, ChatMessage, Job, StaffUser, TimeCardShift, GregDevProjectCard } from '../types';
 import { STAFF_USERS, isMessageRelevantForUser, doesNameMatchStaff } from '../data/mockData';
 import { extractMentionedStaff, splitTextWithStaffMentions } from '../utils/mentionUtils';
 import { isUserGregHyatt } from '../utils/gregDevTimeService';
+import { getStaffAvailabilityStatus, getTeamAvailabilityRoster } from '../utils/timeUtils';
+import { AvailabilityDot, AvailabilityBadge } from './TeamPresencePanel';
 import { ChatScreenshotLightbox, ChatScreenshotThumbnail } from './BroadcastViewerModal';
 
 const MAX_CHAT_MESSAGE_LENGTH = 2500;
@@ -65,6 +70,11 @@ interface GeneralChatWidgetProps {
   isGregOnly?: boolean;
   onOpenBroadcastModal?: (initialDraft?: string) => void;
   onViewBroadcast?: (msg: ChatMessage) => void;
+  timeCards?: TimeCardShift[];
+  devCards?: GregDevProjectCard[];
+  nowTimestamp?: number;
+  prefillMentionName?: string | null;
+  onClearPrefillMention?: () => void;
 }
 
 interface ChatThread {
@@ -103,7 +113,12 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   onToggleOnlyNotifyOnMentions,
   isGregOnly = false,
   onOpenBroadcastModal,
-  onViewBroadcast
+  onViewBroadcast,
+  timeCards = [],
+  devCards = [],
+  nowTimestamp = Date.now(),
+  prefillMentionName = null,
+  onClearPrefillMention
 }) => {
   const effectiveStaffList = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const [inputText, setInputText] = useState('');
@@ -114,6 +129,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   const [isExpanded, setIsExpanded] = useState(false);
   const [showMentionPicker, setShowMentionPicker] = useState(false);
   const [showJobPicker, setShowJobPicker] = useState(false);
+  const [showTeamRosterInChat, setShowTeamRosterInChat] = useState(false);
   const [mentionQuery, setMentionQuery] = useState('');
   const [jobQuery, setJobQuery] = useState('');
   const [collapsedThreadIds, setCollapsedThreadIds] = useState<Record<string, boolean>>({});
@@ -129,6 +145,31 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const jobSearchInputRef = useRef<HTMLInputElement>(null);
   const mentionSearchInputRef = useRef<HTMLInputElement>(null);
+
+  // Real-time team working availability summary
+  const teamAvailability = useMemo(
+    () => getTeamAvailabilityRoster(effectiveStaffList, jobs, timeCards, devCards, nowTimestamp),
+    [effectiveStaffList, jobs, timeCards, devCards, nowTimestamp]
+  );
+
+  // Support clicking a teammate from the "Who's Working" header/bar to open chat with @Name prefilled
+  useEffect(() => {
+    if (!isOpen || !prefillMentionName) return;
+    const cleanName = prefillMentionName.trim();
+    if (!cleanName) return;
+    setInputText(prev => {
+      const mentionToken = `@${cleanName} `;
+      if (prev.toLowerCase().includes(`@${cleanName.toLowerCase()}`)) {
+        return prev;
+      }
+      const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+      return `${prev}${needsSpace ? ' ' : ''}${mentionToken}`.slice(0, MAX_CHAT_MESSAGE_LENGTH);
+    });
+    onClearPrefillMention?.();
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 60);
+  }, [isOpen, prefillMentionName]);
 
   // Auto scroll to bottom on new messages or when opened (without wiping unread green dots!)
   useEffect(() => {
@@ -581,12 +622,23 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
     }));
   };
 
-  // Filtered staff for @ autocomplete
-  const filteredStaff = effectiveStaffList.filter(s => {
-    if (!mentionQuery) return true;
-    const q = mentionQuery.toLowerCase();
-    return s.name.toLowerCase().includes(q) || s.title.toLowerCase().includes(q) || s.email.toLowerCase().includes(q);
-  });
+  // Filtered staff for @ autocomplete — sorted so actively clocked-in & working teammates appear first
+  const filteredStaff = effectiveStaffList
+    .filter(s => {
+      if (!mentionQuery) return true;
+      const q = mentionQuery.toLowerCase();
+      return s.name.toLowerCase().includes(q) || s.title.toLowerCase().includes(q) || s.email.toLowerCase().includes(q);
+    })
+    .map(staff => ({
+      staff,
+      availability: getStaffAvailabilityStatus(staff, jobs, timeCards, devCards, nowTimestamp)
+    }))
+    .sort((a, b) => {
+      if (a.availability.sortRank !== b.availability.sortRank) {
+        return a.availability.sortRank - b.availability.sortRank;
+      }
+      return (a.staff.name || '').localeCompare(b.staff.name || '');
+    });
 
   // Filtered jobs for # autocomplete
   const filteredJobs = jobs.filter(j => {
@@ -878,6 +930,82 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
             <CheckSquare className="w-3.5 h-3.5 shrink-0" />
             <span>{isMultiSelectMode ? 'Cancel' : 'Select'}</span>
           </button>
+        </div>
+
+        {/* Live "Who's Working" Compact Bar inside Studio Chat (Click any teammate to @mention) */}
+        <div className="pt-2 border-t border-slate-800/80">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 shrink-0">
+                <span className={`w-1.5 h-1.5 rounded-full ${teamAvailability.workingCount > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+                <span>Working ({teamAvailability.workingCount}):</span>
+              </span>
+              {teamAvailability.working.length === 0 ? (
+                <span className="text-[10px] text-slate-500 italic truncate">None clocked in right now</span>
+              ) : (
+                teamAvailability.working.map(({ staff, availability }) => (
+                  <button
+                    key={staff.id}
+                    type="button"
+                    onClick={() => handleInsertMention(staff.name)}
+                    title={`${staff.name} — ${availability.detail} (Click to @mention)`}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-600/40 text-emerald-200 hover:text-white text-[10px] font-semibold transition cursor-pointer shrink-0"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    <span>{staff.name.split(' ')[0]}</span>
+                  </button>
+                ))
+              )}
+              {teamAvailability.onBreak.map(({ staff, availability }) => (
+                <button
+                  key={staff.id}
+                  type="button"
+                  onClick={() => handleInsertMention(staff.name)}
+                  title={`${staff.name} — ${availability.detail} (On Break — Click to @mention)`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-950/60 hover:bg-amber-900/70 border border-amber-600/40 text-amber-200 text-[10px] font-medium transition cursor-pointer shrink-0"
+                >
+                  <Coffee className="w-2.5 h-2.5 text-amber-400" />
+                  <span>{staff.name.split(' ')[0]}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowTeamRosterInChat(prev => !prev)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 text-[10px] font-semibold transition cursor-pointer shrink-0"
+              title="View full team clock-in & availability list"
+            >
+              <Users className="w-2.5 h-2.5 text-slate-400" />
+              <span>{showTeamRosterInChat ? 'Hide' : 'All'}</span>
+            </button>
+          </div>
+
+          {showTeamRosterInChat && (
+            <div className="mt-2 max-h-40 overflow-y-auto bg-slate-900/95 border border-slate-800 rounded-xl p-1.5 space-y-1">
+              {teamAvailability.entries.map(({ staff, availability }) => (
+                <button
+                  key={staff.id}
+                  type="button"
+                  onClick={() => {
+                    handleInsertMention(staff.name);
+                    setShowTeamRosterInChat(false);
+                  }}
+                  className="w-full text-left px-2 py-1 rounded-lg hover:bg-slate-800 flex items-center justify-between gap-2 transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AvailabilityDot state={availability.state} size="xs" title={availability.optionSuffix} />
+                    <span className={`text-[11px] font-semibold truncate ${availability.state === 'offline' ? 'text-slate-400' : 'text-white'}`}>
+                      {staff.name}
+                    </span>
+                    <span className="text-[9px] text-slate-500 truncate hidden sm:inline">
+                      {availability.detail}
+                    </span>
+                  </div>
+                  <AvailabilityBadge availability={availability} compact />
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1212,26 +1340,44 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                         </button>
                       )}
 
-                      {/* Avatar with pulsing green dot when this message or an associated nested reply is new */}
-                      <div className="relative shrink-0">
-                        <div
-                          className={`${isNestedReply ? 'w-5 h-5 text-[9px]' : 'w-6 h-6 text-[10px]'} rounded-lg flex items-center justify-center font-extrabold shadow-xs ${getStaffAvatarColor(
-                            msg.senderName
-                          )}`}
-                        >
-                          {getStaffInitials(msg.senderName)}
-                        </div>
-                        {(isMsgUnread || showThreadGreenDot) && (
-                          <span
-                            className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-slate-950 shadow-[0_0_8px_rgba(52,211,153,0.95)] animate-pulse"
-                            title={
-                              showThreadGreenDot && unreadReplyCount > 0
-                                ? `${unreadReplyCount} new nested repl${unreadReplyCount === 1 ? 'y' : 'ies'} in this thread`
-                                : 'New unread message'
-                            }
-                          />
-                        )}
-                      </div>
+                      {/* Avatar with live working status dot + pulsing green dot when message is unread */}
+                      {(() => {
+                        const senderStaff = effectiveStaffList.find(
+                          s => s.id === msg.senderId || doesNameMatchStaff(msg.senderName, s)
+                        );
+                        const senderAvail = senderStaff
+                          ? getStaffAvailabilityStatus(senderStaff, jobs, timeCards, devCards, nowTimestamp)
+                          : null;
+                        return (
+                          <div className="relative shrink-0">
+                            <div
+                              className={`${isNestedReply ? 'w-5 h-5 text-[9px]' : 'w-6 h-6 text-[10px]'} rounded-lg flex items-center justify-center font-extrabold shadow-xs ${getStaffAvatarColor(
+                                msg.senderName
+                              )}`}
+                            >
+                              {getStaffInitials(msg.senderName)}
+                            </div>
+                            {senderAvail && (
+                              <AvailabilityDot
+                                state={senderAvail.state}
+                                size="xs"
+                                className="absolute -bottom-0.5 -right-0.5 border border-slate-950"
+                                title={`${msg.senderName}: ${senderAvail.optionSuffix}`}
+                              />
+                            )}
+                            {(isMsgUnread || showThreadGreenDot) && (
+                              <span
+                                className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-slate-950 shadow-[0_0_8px_rgba(52,211,153,0.95)] animate-pulse"
+                                title={
+                                  showThreadGreenDot && unreadReplyCount > 0
+                                    ? `${unreadReplyCount} new nested repl${unreadReplyCount === 1 ? 'y' : 'ies'} in this thread`
+                                    : 'New unread message'
+                                }
+                              />
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <span className="text-xs font-bold text-slate-200 truncate">{msg.senderName}</span>
                       {msg.senderRole && !isNestedReply && (
@@ -1637,7 +1783,7 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                   if (e.key === 'Enter') {
                     if (filteredStaff.length > 0) {
                       e.preventDefault();
-                      handleInsertMention(filteredStaff[0].name);
+                      handleInsertMention(filteredStaff[0].staff.name);
                     } else if (matchesEveryone) {
                       e.preventDefault();
                       handleInsertMention('Everyone');
@@ -1699,25 +1845,35 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
                       </button>
                     </div>
                   ) : (
-                    filteredStaff.map((staff) => (
+                    filteredStaff.map(({ staff, availability }) => (
                 <button
                   key={staff.id}
                   type="button"
                   onClick={() => handleInsertMention(staff.name)}
-                  className="w-full text-left p-1.5 hover:bg-blue-600/20 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer group"
+                  className={`w-full text-left p-1.5 hover:bg-blue-600/20 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer group ${
+                    availability.state === 'offline' ? 'opacity-75 hover:opacity-100' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <div className={`w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-bold shrink-0 ${getStaffAvatarColor(staff.name)}`}>
-                      {getStaffInitials(staff.name)}
+                    <div className="relative shrink-0">
+                      <div className={`w-6 h-6 rounded-md flex items-center justify-center text-[9px] font-bold ${getStaffAvatarColor(staff.name)}`}>
+                        {getStaffInitials(staff.name)}
+                      </div>
+                      <AvailabilityDot
+                        state={availability.state}
+                        size="xs"
+                        className="absolute -bottom-0.5 -right-0.5 border border-slate-950"
+                        title={availability.optionSuffix}
+                      />
                     </div>
-                    <div className="truncate">
+                    <div className="min-w-0 truncate">
                       <span className="text-xs font-semibold text-white group-hover:text-blue-300 block leading-tight truncate">{staff.name}</span>
-                      <span className="text-[10px] text-slate-400 block truncate">{staff.title}</span>
+                      <span className="text-[10px] text-slate-400 block truncate">
+                        {availability.detail}
+                      </span>
                     </div>
                   </div>
-                  <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded font-mono shrink-0">
-                    @{staff.name}
-                  </span>
+                  <AvailabilityBadge availability={availability} compact />
                 </button>
                     ))
                   )}
@@ -1900,31 +2056,91 @@ export const GeneralChatWidget: React.FC<GeneralChatWidgetProps> = ({
           </span>
         </div>
 
-        {/* Live preview of tagged drafters detected in current draft */}
+        {/* Live preview of tagged drafters & offline/not-working recipient advisory */}
         {(() => {
           const hasEveryoneTag = /(?:^|[\s(])@(?:everyone|all|team)\b/i.test(inputText);
           const draftTagged = inputText.includes('@')
             ? extractMentionedStaff(inputText, effectiveStaffList)
             : [];
-          if (!hasEveryoneTag && draftTagged.length === 0) return null;
+
+          // Also check the sender of the message being replied to (if not self)
+          const replyTargetStaff = replyingTo
+            ? effectiveStaffList.find(
+                s =>
+                  s.id !== currentStaff.id &&
+                  (s.id === replyingTo.senderId || doesNameMatchStaff(replyingTo.senderName, s))
+              )
+            : undefined;
+
+          const recipientsToCheck: StaffUser[] = [...draftTagged];
+          if (replyTargetStaff && !recipientsToCheck.some(s => s.id === replyTargetStaff.id)) {
+            recipientsToCheck.push(replyTargetStaff);
+          }
+
+          const unavailableRecipients = recipientsToCheck
+            .filter(s => s.id !== currentStaff.id)
+            .map(s => ({
+              staff: s,
+              availability: getStaffAvailabilityStatus(s, jobs, timeCards, devCards, nowTimestamp)
+            }))
+            .filter(item => !item.availability.isActivelyWorking);
+
+          if (!hasEveryoneTag && draftTagged.length === 0 && unavailableRecipients.length === 0) return null;
+
           return (
-            <div className="flex flex-wrap items-center gap-1 mb-2 px-2 py-1 bg-slate-900/90 border border-slate-800 rounded-lg">
-              <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Will notify:</span>
-              {hasEveryoneTag && (
-                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 border border-indigo-400/50 text-[10px] font-bold">
-                  <AtSign className="w-2.5 h-2.5" />
-                  Everyone (Entire Team)
-                </span>
+            <div className="space-y-1.5 mb-2">
+              {(hasEveryoneTag || draftTagged.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1 px-2 py-1 bg-slate-900/90 border border-slate-800 rounded-lg">
+                  <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Will notify:</span>
+                  {hasEveryoneTag && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 border border-indigo-400/50 text-[10px] font-bold">
+                      <AtSign className="w-2.5 h-2.5" />
+                      Everyone ({teamAvailability.workingCount} working now)
+                    </span>
+                  )}
+                  {draftTagged.map(s => {
+                    const avail = getStaffAvailabilityStatus(s, jobs, timeCards, devCards, nowTimestamp);
+                    return (
+                      <span
+                        key={s.id}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                          avail.isActivelyWorking
+                            ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
+                            : avail.state === 'on_break'
+                            ? 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                            : 'bg-slate-800 text-slate-300 border-slate-600'
+                        }`}
+                        title={`${s.name}: ${avail.optionSuffix}`}
+                      >
+                        <AvailabilityDot state={avail.state} size="xs" />
+                        <span>@{s.name}</span>
+                        <span className="text-[9px] font-mono opacity-80">({avail.label})</span>
+                      </span>
+                    );
+                  })}
+                </div>
               )}
-              {draftTagged.map(s => (
-                <span
-                  key={s.id}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200 border border-blue-400/40 text-[10px] font-bold"
-                >
-                  <AtSign className="w-2.5 h-2.5" />
-                  {s.name}
-                </span>
-              ))}
+
+              {unavailableRecipients.length > 0 && (
+                <div className="flex items-start gap-2 px-2.5 py-1.5 rounded-lg bg-amber-950/60 border border-amber-500/45 text-[11px] text-amber-200">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 leading-snug">
+                    {unavailableRecipients.length === 1 ? (
+                      <>
+                        <strong className="text-amber-100">{unavailableRecipients[0].staff.name}</strong> is{' '}
+                        {unavailableRecipients[0].availability.notWorkingReason}. They may not see this message until they clock in.
+                      </>
+                    ) : (
+                      <>
+                        <strong className="text-amber-100">
+                          {unavailableRecipients.map(r => r.staff.name.split(' ')[0]).join(', ')}
+                        </strong>{' '}
+                        are not actively clocked in &amp; working right now and may not respond immediately.
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           );
         })()}

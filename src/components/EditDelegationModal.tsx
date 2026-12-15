@@ -10,9 +10,13 @@ import {
   Send,
   Calendar,
   Sparkles,
+  AlertTriangle,
+  Coffee,
 } from 'lucide-react';
-import { Job, DelegatedWorkItem, StaffUser } from '../types';
+import { Job, DelegatedWorkItem, StaffUser, TimeCardShift, GregDevProjectCard } from '../types';
 import { STAFF_USERS, isStaffDeleted, isLegacyMockStaffDoc } from '../data/mockData';
+import { getStaffAvailabilityStatus } from '../utils/timeUtils';
+import { AvailabilityDot, AvailabilityBadge } from './TeamPresencePanel';
 
 export interface EditDelegationUpdates {
   assignedTo: string;
@@ -43,6 +47,10 @@ interface EditDelegationModalProps {
   job: Job;
   currentStaff: StaffUser;
   staffList?: StaffUser[];
+  timeCards?: TimeCardShift[];
+  jobs?: Job[];
+  devCards?: GregDevProjectCard[];
+  nowTimestamp?: number;
   onSaveDelegationEdit: (
     jobId: string,
     taskId: string,
@@ -58,25 +66,46 @@ export const EditDelegationModal: React.FC<EditDelegationModalProps> = ({
   job,
   currentStaff,
   staffList,
+  timeCards = [],
+  jobs = [],
+  devCards = [],
+  nowTimestamp = Date.now(),
   onSaveDelegationEdit,
 }) => {
   const rawStaff = staffList && staffList.length > 0 ? staffList : STAFF_USERS;
   const availableStaff = rawStaff.filter(
     s => s.status !== 'inactive' && !isStaffDeleted(s) && !isLegacyMockStaffDoc(s)
   );
+  const allJobsForPresence = jobs.length > 0 ? jobs : [job];
+  const getAvailability = (staff: StaffUser) =>
+    getStaffAvailabilityStatus(staff, allJobsForPresence, timeCards, devCards, nowTimestamp);
 
-  const drafters = availableStaff.filter(
-    s =>
-      s.role === 'drafter' ||
-      s.role === 'drafter_lead' ||
-      s.department === 'Drafting' ||
-      s.department === 'Architecture' ||
-      s.department === 'Engineering' ||
-      (s.title || '').toLowerCase().includes('draft') ||
-      (s.title || '').toLowerCase().includes('cad')
-  );
+  const drafters = availableStaff
+    .filter(
+      s =>
+        s.role === 'drafter' ||
+        s.role === 'drafter_lead' ||
+        s.department === 'Drafting' ||
+        s.department === 'Architecture' ||
+        s.department === 'Engineering' ||
+        (s.title || '').toLowerCase().includes('draft') ||
+        (s.title || '').toLowerCase().includes('cad')
+    )
+    .sort((a, b) => {
+      const rankDiff = getAvailability(a).sortRank - getAvailability(b).sortRank;
+      return rankDiff !== 0 ? rankDiff : a.name.localeCompare(b.name);
+    });
 
-  const otherStaff = availableStaff.filter(s => !drafters.some(d => d.id === s.id));
+  const otherStaff = availableStaff
+    .filter(s => !drafters.some(d => d.id === s.id))
+    .sort((a, b) => {
+      const rankDiff = getAvailability(a).sortRank - getAvailability(b).sortRank;
+      return rankDiff !== 0 ? rankDiff : a.name.localeCompare(b.name);
+    });
+
+  const activelyWorkingStaff = availableStaff
+    .filter(s => getAvailability(s).isActivelyWorking)
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   // Resolve current assignee to canonical roster name if available so the select matches cleanly
   const resolveCanonicalAssignee = (rawName: string): string => {
@@ -233,26 +262,92 @@ export const EditDelegationModal: React.FC<EditDelegationModalProps> = ({
                 <option value={assignedTo}>{assignedTo} (Current)</option>
               )}
               <optgroup label="Staff Drafters & Detailers">
-                {drafters.map((staff) => (
-                  <option key={staff.id} value={staff.name}>
-                    {staff.name}
-                    {staff.name.toLowerCase() === originalAssigneeCanonical.toLowerCase() ? ' (Current Assignee)' : ''}
-                    {staff.title ? ` — ${staff.title}` : ''}
-                  </option>
-                ))}
+                {drafters.map((staff) => {
+                  const avail = getAvailability(staff);
+                  const icon = avail.state === 'working' ? '● ' : avail.state === 'on_break' ? '☕ ' : '○ ';
+                  return (
+                    <option key={staff.id} value={staff.name}>
+                      {icon}{staff.name}
+                      {staff.name.toLowerCase() === originalAssigneeCanonical.toLowerCase() ? ' (Current)' : ''}
+                      {` — ${avail.optionSuffix}`}
+                    </option>
+                  );
+                })}
               </optgroup>
               {otherStaff.length > 0 && (
                 <optgroup label="Management & Operations">
-                  {otherStaff.map((staff) => (
-                    <option key={staff.id} value={staff.name}>
-                      {staff.name}
-                      {staff.name.toLowerCase() === originalAssigneeCanonical.toLowerCase() ? ' (Current Assignee)' : ''}
-                      {staff.title ? ` — ${staff.title}` : ''}
-                    </option>
-                  ))}
+                  {otherStaff.map((staff) => {
+                    const avail = getAvailability(staff);
+                    const icon = avail.state === 'working' ? '● ' : avail.state === 'on_break' ? '☕ ' : '○ ';
+                    return (
+                      <option key={staff.id} value={staff.name}>
+                        {icon}{staff.name}
+                        {staff.name.toLowerCase() === originalAssigneeCanonical.toLowerCase() ? ' (Current)' : ''}
+                        {` — ${avail.optionSuffix}`}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               )}
             </select>
+
+            {/* Live Selected Assignee Availability Notice */}
+            {(() => {
+              const selectedStaffObj = availableStaff.find(
+                s => s.name.trim().toLowerCase() === assignedTo.trim().toLowerCase()
+              );
+              if (!selectedStaffObj) return null;
+              const selectedAvail = getAvailability(selectedStaffObj);
+              const workingAlternatives = activelyWorkingStaff.filter(s => s.id !== selectedStaffObj.id);
+
+              if (selectedAvail.isActivelyWorking) {
+                return (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AvailabilityDot state="working" size="sm" />
+                      <span className="truncate">
+                        <strong>{selectedStaffObj.name}</strong> is actively clocked in &amp; working ({selectedAvail.detail}).
+                      </span>
+                    </div>
+                    <AvailabilityBadge availability={selectedAvail} compact tone="light" />
+                  </div>
+                );
+              }
+
+              return (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      {selectedAvail.state === 'on_break' ? (
+                        <Coffee className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      )}
+                      <span className="text-[11px] leading-snug">
+                        <strong>{selectedStaffObj.name}</strong> is {selectedAvail.notWorkingReason}.
+                      </span>
+                    </div>
+                    <AvailabilityBadge availability={selectedAvail} compact tone="light" />
+                  </div>
+                  {workingAlternatives.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-amber-200/80">
+                      <span className="text-[10px] font-bold text-amber-800 mr-0.5">Working now:</span>
+                      {workingAlternatives.map(alt => (
+                        <button
+                          key={alt.id}
+                          type="button"
+                          onClick={() => setAssignedTo(alt.name)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 text-[10px] font-bold cursor-pointer"
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          <span>{alt.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Reassignment Transfer Preview when assignee is changed */}
             {isAssigneeChanged && (
